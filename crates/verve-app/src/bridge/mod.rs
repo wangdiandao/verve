@@ -13,6 +13,6 @@ pub use commands::{
 pub use store::{DomainChanged, UiStore};
 pub use telemetry_lease::{TelemetrySource, UiTelemetryLease};
 pub use terminal_proxy::{
-    LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4, format_terminal_proxy_command,
-    resolve_terminal_proxy_host, select_primary_lan_ipv4,
+    DEFAULT_NO_PROXY, LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4,
+    format_terminal_proxy_command, resolve_terminal_proxy_host, select_primary_lan_ipv4,
 };

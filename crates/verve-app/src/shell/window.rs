@@ -1428,6 +1428,7 @@ impl AppShell {
         let weak_toggle = cx.weak_entity();
         let weak_restart = cx.weak_entity();
         let weak_exit_ip = cx.weak_entity();
+        let store_copy = self.store.clone();
         let cmds_copy = self.commands.clone();
         let cmds_theme = self.commands.clone();
         let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
@@ -1492,13 +1493,20 @@ impl AppShell {
             )
             .leading(|| symbol_icon(Symbol::TERMINAL).size(px(18.0)))
             .on_activate(move |_, cx| {
-                let cmd = format_terminal_proxy_command(
-                    TerminalShell::default_for_platform(),
-                    LOOPBACK_PROXY_HOST,
-                    mixed_port,
+                let shell = TerminalShell::resolve_preferred(
+                    store_copy
+                        .read(cx)
+                        .settings()
+                        .local
+                        .terminal_shell
+                        .as_deref(),
                 );
+                let cmd = format_terminal_proxy_command(shell, LOOPBACK_PROXY_HOST, mixed_port);
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                cmds_copy.notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+                cmds_copy.notify_info(
+                    rust_i18n::t!("overview.terminal_proxy.copied", shell = shell.label())
+                        .into_owned(),
+                );
             }),
             MenuItem::new("kernel-menu-theme", theme_label)
                 .leading(move || symbol_icon(theme_icon_symbol).size(px(18.0)))
@@ -1876,6 +1884,7 @@ impl AppShell {
         let tun_enabled = runtime.tun_enabled;
         let mixed_port = runtime.mixed_port;
         let kernel_running = runtime.kernel_running;
+        let store_palette = self.store.clone();
         let mode_icon = |mode: ProxyMode| {
             if runtime.proxy_mode == mode {
                 IconName::Check
@@ -2061,13 +2070,20 @@ impl AppShell {
                 });
             }
             "network:copy-terminal-proxy" => {
-                let cmd = format_terminal_proxy_command(
-                    TerminalShell::default_for_platform(),
-                    LOOPBACK_PROXY_HOST,
-                    mixed_port,
+                let shell = TerminalShell::resolve_preferred(
+                    store_palette
+                        .read(cx)
+                        .settings()
+                        .local
+                        .terminal_shell
+                        .as_deref(),
                 );
+                let cmd = format_terminal_proxy_command(shell, LOOPBACK_PROXY_HOST, mixed_port);
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                commands.notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+                commands.notify_info(
+                    rust_i18n::t!("overview.terminal_proxy.copied", shell = shell.label())
+                        .into_owned(),
+                );
             }
             "kernel:toggle" => {
                 if kernel_running {

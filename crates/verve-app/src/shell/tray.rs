@@ -504,15 +504,21 @@ impl TrayController {
                 self.commands.close_connection(None);
             }
             TrayRichAction::CopyTerminalProxyCommand => {
-                let port = self.store.read(cx).runtime().mixed_port;
-                let command = format_terminal_proxy_command(
-                    TerminalShell::default_for_platform(),
-                    LOOPBACK_PROXY_HOST,
-                    port,
-                );
+                let (port, shell) = {
+                    let store = self.store.read(cx);
+                    (
+                        store.runtime().mixed_port,
+                        TerminalShell::resolve_preferred(
+                            store.settings().local.terminal_shell.as_deref(),
+                        ),
+                    )
+                };
+                let command = format_terminal_proxy_command(shell, LOOPBACK_PROXY_HOST, port);
                 cx.write_to_clipboard(ClipboardItem::new_string(command));
-                self.commands
-                    .notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+                self.commands.notify_info(
+                    rust_i18n::t!("overview.terminal_proxy.copied", shell = shell.label())
+                        .into_owned(),
+                );
             }
             TrayRichAction::OpenDataDir | TrayRichAction::OpenLogsDir => {
                 let logs = action == TrayRichAction::OpenLogsDir;

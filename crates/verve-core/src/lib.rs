@@ -14,6 +14,7 @@ mod service_ipc;
 mod snapshot;
 mod subscription;
 mod telemetry;
+pub mod terminal_proxy;
 mod updater;
 
 pub use client_import::{
@@ -71,6 +72,10 @@ pub use subscription::{
 pub use telemetry::{
     DEFAULT_CLOSED_CONNECTIONS_CAPACITY, DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY,
     TelemetryHub, TelemetryLease,
+};
+pub use terminal_proxy::{
+    DEFAULT_NO_PROXY, LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4,
+    format_terminal_proxy_command, resolve_terminal_proxy_host, select_primary_lan_ipv4,
 };
 pub use updater::{
     DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, DEFAULT_GITHUB_REPO_URL,

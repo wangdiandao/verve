@@ -33,8 +33,45 @@ use super::{
     style_editorial_chip,
 };
 
-const MAX_INLINE_QUICK_NODES: usize = 24;
+/// Maximum number of inline quick-switch node chips shown inside the expanded Overview outbound row.
+pub const MAX_INLINE_QUICK_NODES: usize = 24;
 const MAX_PROFILE_TRIGGER_CHARS: usize = 32;
+
+/// Selects up to `limit` members for the Overview inline node quick-switch panel.
+///
+/// Preserves the original group order when `members.len() <= limit` or when `current_now` is
+/// already within the first `limit` items. When `members.len() > limit` and `current_now` sits at
+/// index `>= limit`, pins the active node first without duplication and fills the remaining
+/// `limit - 1` slots from the start of the group.
+#[must_use]
+pub fn select_inline_quick_nodes<'a>(
+    members: &'a [String],
+    current_now: Option<&str>,
+    limit: usize,
+) -> Vec<&'a str> {
+    if limit == 0 || members.is_empty() {
+        return Vec::new();
+    }
+    if members.len() <= limit {
+        return members.iter().map(String::as_str).collect();
+    }
+    if let Some(active_name) = current_now
+        && let Some(pos) = members.iter().position(|name| name == active_name)
+        && pos >= limit
+    {
+        let mut out = Vec::with_capacity(limit);
+        out.push(members[pos].as_str());
+        out.extend(
+            members
+                .iter()
+                .map(String::as_str)
+                .filter(|name| *name != active_name)
+                .take(limit - 1),
+        );
+        return out;
+    }
+    members.iter().take(limit).map(String::as_str).collect()
+}
 
 fn truncate_display_label(label: &str, max_chars: usize) -> String {
     let mut chars = label.chars();
@@ -486,6 +523,7 @@ impl OverviewView {
 
         let probe_commands = self.commands.clone();
         let probe_target = current_now.clone();
+        let probe_delay_url = delay_url.clone();
         let probe_tooltip = rust_i18n::t!(
             "overview.outbound.probe_tooltip",
             node = current_display.as_str()
@@ -503,7 +541,7 @@ impl OverviewView {
             .loading(current_testing)
             .on_activate(move |_, _| {
                 if let Some(node) = probe_target.as_ref() {
-                    probe_commands.test_delay(node.clone(), delay_url.clone(), delay_timeout);
+                    probe_commands.test_delay(node.clone(), probe_delay_url.clone(), delay_timeout);
                 }
             }),
             probe_tooltip,
@@ -607,6 +645,11 @@ impl OverviewView {
                 });
 
         if can_select {
+            let visible_nodes = select_inline_quick_nodes(
+                &group.all,
+                current_now.as_deref(),
+                MAX_INLINE_QUICK_NODES,
+            );
             let mut chips = div()
                 .id("overview-outbound-quick-switch")
                 .w_full()
@@ -616,16 +659,16 @@ impl OverviewView {
                 .items_center()
                 .gap(px(8.0));
 
-            for (idx, member) in group.all.iter().take(MAX_INLINE_QUICK_NODES).enumerate() {
-                let is_selected = current_now.as_deref() == Some(member.as_str());
+            for (idx, member) in visible_nodes.into_iter().enumerate() {
+                let is_selected = current_now.as_deref() == Some(member);
                 let delay = proxies.nodes.get(member).and_then(|n| n.latest_delay_ms);
                 let chip_label = match delay {
                     Some(ms) => format!("{member} · {ms} ms"),
-                    None => member.clone(),
+                    None => member.to_owned(),
                 };
                 let select_commands = self.commands.clone();
                 let target_group = group_name.clone();
-                let target_node = member.clone();
+                let target_node = member.to_owned();
 
                 chips = chips.child(
                     style_editorial_chip(
@@ -642,21 +685,69 @@ impl OverviewView {
                 );
             }
 
-            if group.all.len() > MAX_INLINE_QUICK_NODES {
-                let more_shell = self.shell.clone();
-                chips = chips.child(
-                    Button::text(
-                        "overview-outbound-more",
-                        rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .on_activate(move |window, cx| {
-                        more_shell.navigate(RouteId::Proxies, window, cx);
-                    }),
-                );
-            }
+            let group_testing = group
+                .all
+                .iter()
+                .any(|node| proxies.delay_testing.contains(node));
+            let group_test_commands = self.commands.clone();
+            let group_test_name = group_name.clone();
+            let group_test_url = delay_url;
+            let group_test_tooltip =
+                rust_i18n::t!("proxies.test_group_tooltip", group = group.name.as_str())
+                    .into_owned();
+            let test_group_btn = Tooltip::plain(
+                "overview-outbound-test-group-tooltip",
+                Button::tonal(
+                    "overview-outbound-test-group",
+                    rust_i18n::t!("overview.outbound.test_group").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .leading_icon(symbol_icon(Symbol::SPEED))
+                .loading(group_testing)
+                .disabled(!runtime.kernel_running || group_testing)
+                .on_activate(move |_, _| {
+                    group_test_commands.test_group_delay(
+                        group_test_name.clone(),
+                        group_test_url.clone(),
+                        delay_timeout,
+                    );
+                }),
+                group_test_tooltip,
+            );
 
-            collapsible = collapsible.content(chips);
+            let more_btn = (group.all.len() > MAX_INLINE_QUICK_NODES).then(|| {
+                let more_shell = self.shell.clone();
+                Button::text(
+                    "overview-outbound-more",
+                    rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .on_activate(move |window, cx| {
+                    more_shell.navigate(RouteId::Proxies, window, cx);
+                })
+            });
+
+            let footer_actions = div()
+                .id("overview-outbound-quick-actions")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(test_group_btn)
+                .when_some(more_btn, |row, btn| row.child(btn));
+
+            let panel = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(chips)
+                .child(footer_actions);
+
+            collapsible = collapsible.content(panel);
         }
 
         SegmentedRow::new()
@@ -665,5 +756,48 @@ impl OverviewView {
             .padding_y(px(0.0))
             .expanded(is_expanded)
             .child(collapsible)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_inline_quick_nodes_pins_active_node_past_limit_without_duplication() {
+        let members: Vec<String> = (0..30).map(|i| format!("node-{i:02}")).collect();
+
+        // Active node past index 24 is pinned at index 0, followed by first 23 items.
+        let pinned = select_inline_quick_nodes(&members, Some("node-27"), MAX_INLINE_QUICK_NODES);
+        assert_eq!(pinned.len(), MAX_INLINE_QUICK_NODES);
+        assert_eq!(pinned[0], "node-27");
+        assert_eq!(pinned[1], "node-00");
+        assert_eq!(pinned[23], "node-22");
+        assert_eq!(
+            pinned.iter().filter(|&&name| name == "node-27").count(),
+            1,
+            "pinned active node must appear exactly once"
+        );
+
+        // Active node already within first 24 keeps original order.
+        let in_window =
+            select_inline_quick_nodes(&members, Some("node-05"), MAX_INLINE_QUICK_NODES);
+        assert_eq!(in_window.len(), MAX_INLINE_QUICK_NODES);
+        assert_eq!(in_window[0], "node-00");
+        assert_eq!(in_window[5], "node-05");
+        assert_eq!(in_window[23], "node-23");
+
+        // Small group returns all members in order.
+        let small: Vec<String> = (0..5).map(|i| format!("n-{i}")).collect();
+        assert_eq!(
+            select_inline_quick_nodes(&small, Some("n-4"), MAX_INLINE_QUICK_NODES),
+            vec!["n-0", "n-1", "n-2", "n-3", "n-4"]
+        );
+
+        // Edge case: limit == 1 pins active node cleanly.
+        assert_eq!(
+            select_inline_quick_nodes(&small, Some("n-4"), 1),
+            vec!["n-4"]
+        );
     }
 }

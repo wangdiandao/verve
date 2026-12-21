@@ -16,6 +16,10 @@ pub const DEFAULT_WEBDAV_REMOTE_DIR: &str = "/verve-backups";
 /// Default machine-local Material 3 UI density (`"standard"`).
 pub const DEFAULT_UI_DENSITY: &str = "standard";
 
+/// Supported canonical terminal shell identifiers persisted in `local.toml` (`terminal_shell`).
+pub const VALID_TERMINAL_SHELLS: [&str; 6] =
+    ["powershell", "bash", "zsh", "fish", "nushell", "cmd"];
+
 /// Validates and canonicalizes a machine-local UI density string (`"compact"`, `"standard"`, or
 /// `"comfortable"`, case-insensitive).
 pub fn normalize_ui_density(raw: &str) -> Result<String, ConfigError> {
@@ -27,6 +31,25 @@ pub fn normalize_ui_density(raw: &str) -> Result<String, ConfigError> {
             value: raw.to_owned(),
             reason: "expected one of \"compact\", \"standard\", or \"comfortable\"".into(),
         }),
+    }
+}
+
+/// Validates and canonicalizes a machine-local terminal proxy shell identifier (`"powershell"`
+/// [or `"pwsh"`], `"bash"`, `"zsh"`, `"fish"`, `"nushell"`, or `"cmd"`, case-insensitive).
+pub fn normalize_terminal_shell(raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "pwsh" {
+        return Ok("powershell".to_owned());
+    }
+    if VALID_TERMINAL_SHELLS.contains(&trimmed.as_str()) {
+        Ok(trimmed)
+    } else {
+        Err(ConfigError::InvalidField {
+            field: "terminal_shell",
+            value: raw.to_owned(),
+            reason: "expected one of \"powershell\", \"bash\", \"zsh\", \"fish\", \"nushell\", or \"cmd\""
+                .into(),
+        })
     }
 }
 
@@ -188,6 +211,9 @@ pub struct LocalMachineConfig {
     pub window_height: Option<u32>,
     /// Machine-local Material 3 UI density (`"compact"`, `"standard"`, or `"comfortable"`).
     pub ui_density: String,
+    /// Optional preferred shell for copying terminal proxy environment commands (`"powershell"`,
+    /// `"bash"`, `"zsh"`, `"fish"`, `"nushell"`, or `"cmd"`). `None` uses the platform default.
+    pub terminal_shell: Option<String>,
 }
 
 impl Default for LocalMachineConfig {
@@ -205,6 +231,7 @@ impl Default for LocalMachineConfig {
             window_width: None,
             window_height: None,
             ui_density: DEFAULT_UI_DENSITY.into(),
+            terminal_shell: None,
         }
     }
 }
@@ -286,6 +313,14 @@ impl LocalMachineConfig {
             }
         }
         self.ui_density = normalize_ui_density(&self.ui_density)?;
+        if let Some(shell) = &self.terminal_shell {
+            let trimmed = shell.trim();
+            if trimmed.is_empty() {
+                self.terminal_shell = None;
+            } else {
+                self.terminal_shell = Some(normalize_terminal_shell(trimmed)?);
+            }
+        }
         self.webdav.normalize_and_validate()?;
         Ok(())
     }
