@@ -735,6 +735,9 @@ fn proxies_hardening_hidden_reveal_reject_banner_pinning_and_provider_pagination
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(35),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );

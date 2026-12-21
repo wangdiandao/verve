@@ -151,6 +151,9 @@ impl ProxyKernel for V006MockKernel {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(42),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -161,6 +164,9 @@ impl ProxyKernel for V006MockKernel {
                 protocol: "trojan".into(),
                 udp: true,
                 latest_delay_ms: Some(68),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );

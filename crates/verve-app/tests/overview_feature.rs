@@ -71,6 +71,9 @@ impl ProxyKernel for OverviewTestKernel {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(36),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -81,6 +84,9 @@ impl ProxyKernel for OverviewTestKernel {
                 protocol: "trojan".into(),
                 udp: true,
                 latest_delay_ms: Some(74),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -245,6 +251,9 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(36),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -255,6 +264,9 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 protocol: "trojan".into(),
                 udp: true,
                 latest_delay_ms: Some(74),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -265,6 +277,9 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 protocol: "ss".into(),
                 udp: false,
                 latest_delay_ms: Some(210),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -1531,6 +1546,9 @@ fn overview_quick_switch_pins_active_node_past_24_has_group_test_and_shares_term
                     protocol: "vless".into(),
                     udp: true,
                     latest_delay_ms: Some(20 + i as u16),
+                    delay_state: Default::default(),
+                    delay_tested_at_unix_secs: None,
+                    dialer_proxy: None,
                     alive: true,
                 },
             );

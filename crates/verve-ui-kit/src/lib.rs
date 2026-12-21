@@ -36,7 +36,7 @@ pub use gpui_material::{
     ScrollbarPlacement, ScrollbarStyle, ToolbarExitDirection, ToolbarFling, ToolbarScrollBehavior,
     ToolbarScrollState,
 };
-pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
+pub use primitives::{LatencyBadge, LatencyDisplayState, SheetBody, SheetFooter, segmented_group};
 pub use rolling_number::RollingThroughput;
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
@@ -1357,5 +1357,85 @@ mod tests {
             .read_with(&vcx, |view, _| view.selected.clone())
             .expect("read selected");
         assert_eq!(final_selected.as_ref(), "rules");
+    }
+
+    #[gpui::test]
+    fn latency_badge_four_states_and_stale_dimming_render_cleanly(cx: &mut TestAppContext) {
+        use gpui::{VisualTestContext, size};
+        let untested = LatencyBadge::new(None);
+        assert_eq!(untested.band(), LatencyBand::Unavailable);
+        assert_eq!(untested.formatted_text(), "--");
+        assert!(!untested.is_stale());
+
+        let measured = LatencyBadge::new(None)
+            .state(LatencyDisplayState::Measured(42))
+            .stale(true);
+        assert_eq!(measured.band(), LatencyBand::Good);
+        assert_eq!(measured.formatted_text(), "42 ms");
+        assert!(measured.is_stale());
+
+        let timeout = LatencyBadge::new(None).state(LatencyDisplayState::Timeout("Timeout".into()));
+        assert_eq!(timeout.band(), LatencyBand::Timeout);
+        assert_eq!(timeout.formatted_text(), "Timeout");
+
+        let error = LatencyBadge::new(None).state(LatencyDisplayState::Error("Error".into()));
+        assert_eq!(error.band(), LatencyBand::Error);
+        assert_eq!(error.formatted_text(), "Error");
+
+        struct FourStateBadgesView;
+        impl Render for FourStateBadgesView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(LatencyBadge::new(None).id("badge-untested"))
+                    .child(
+                        LatencyBadge::new(None)
+                            .state(LatencyDisplayState::Measured(42))
+                            .stale(true)
+                            .id("badge-stale"),
+                    )
+                    .child(
+                        LatencyBadge::new(None)
+                            .state(LatencyDisplayState::Timeout("Timeout".into()))
+                            .id("badge-timeout"),
+                    )
+                    .child(
+                        LatencyBadge::new(None)
+                            .state(LatencyDisplayState::Error("Error".into()))
+                            .id("badge-error"),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            init_ui_kit(dark, cx);
+        });
+        let window = cx.open_window(size(px(480.0), px(120.0)), |_window, _cx| {
+            FourStateBadgesView
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            for id in [
+                "badge-untested",
+                "badge-stale",
+                "badge-timeout",
+                "badge-error",
+            ] {
+                assert!(
+                    gpui_base::test_support::find(window, &[], &gpui::ElementId::from(id))
+                        .is_some(),
+                    "expected LatencyBadge `{id}` to render"
+                );
+            }
+        })
+        .expect("four-state LatencyBadge window must render cleanly");
     }
 }

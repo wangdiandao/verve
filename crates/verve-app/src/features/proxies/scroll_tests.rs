@@ -103,6 +103,9 @@ fn build_many_groups_topology(group_specs: &[(&str, usize)]) -> ProxyTopology {
                     protocol: "vless".into(),
                     udp: m_ix % 2 == 0,
                     latest_delay_ms: Some(30 + (m_ix as u16) * 5),
+                    delay_state: Default::default(),
+                    delay_tested_at_unix_secs: None,
+                    dialer_proxy: None,
                     alive: true,
                 },
             );

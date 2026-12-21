@@ -1,7 +1,7 @@
 //! Chooses the cheapest way to apply a recompiled runtime config to a running kernel: nothing,
 //! an in-place `PATCH /configs`, or a full transactional reload.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_yaml_ng::{Mapping, Value};
 
@@ -134,6 +134,75 @@ pub(super) fn patch_touches_tun(patch: &serde_json::Value) -> bool {
     patch.get("tun").is_some()
 }
 
+/// Read-only `dialer-proxy` relay targets extracted from the compiled `active.yaml`.
+///
+/// Used as a zero-request fallback in [`super::AppCoordinator`] when Mihomo's `GET /proxies`
+/// response does not include `dialer-proxy` on leaf nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CompiledDialerProxyMap {
+    /// Direct `proxies[].name` -> `dialer-proxy` target.
+    pub(super) by_node: BTreeMap<String, String>,
+    /// External `proxy-providers.<name>` -> `override.dialer-proxy` target.
+    pub(super) by_provider: BTreeMap<String, String>,
+}
+
+/// Extracts `proxies[].dialer-proxy` and `proxy-providers.*.override.dialer-proxy` from `yaml`.
+pub(super) fn extract_dialer_proxies_from_yaml(yaml: &str) -> CompiledDialerProxyMap {
+    let mut map = CompiledDialerProxyMap::default();
+    let Ok(Value::Mapping(root)) = serde_yaml_ng::from_str::<Value>(yaml) else {
+        return map;
+    };
+
+    if let Some(Value::Sequence(proxies)) = root.get(Value::String("proxies".into())) {
+        for entry in proxies {
+            let Some(obj) = entry.as_mapping() else {
+                continue;
+            };
+            let name = obj
+                .get(Value::String("name".into()))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let dialer = obj
+                .get(Value::String("dialer-proxy".into()))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(name), Some(dialer)) = (name, dialer) {
+                map.by_node.insert(name.to_owned(), dialer.to_owned());
+            }
+        }
+    }
+
+    if let Some(Value::Mapping(providers)) = root.get(Value::String("proxy-providers".into())) {
+        for (provider_key, provider_val) in providers {
+            let Some(provider_name) = provider_key
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(provider_obj) = provider_val.as_mapping() else {
+                continue;
+            };
+            let dialer = provider_obj
+                .get(Value::String("override".into()))
+                .and_then(Value::as_mapping)
+                .and_then(|ov| ov.get(Value::String("dialer-proxy".into())))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(dialer) = dialer {
+                map.by_provider
+                    .insert(provider_name.to_owned(), dialer.to_owned());
+            }
+        }
+    }
+
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -231,5 +300,38 @@ mod tests {
         );
         assert_eq!(plan_config_apply("", BASE), ApplyPlan::Reload);
         assert_eq!(plan_config_apply(": broken", BASE), ApplyPlan::Reload);
+    }
+
+    #[test]
+    fn extract_dialer_proxies_parses_nodes_and_provider_overrides() {
+        let yaml = r#"
+proxies:
+  - name: exit-jp
+    type: vless
+    dialer-proxy: " relay-hk "
+  - name: direct-us
+    type: trojan
+  - name: blank-dialer
+    type: vmess
+    dialer-proxy: "   "
+proxy-providers:
+  airport-chain:
+    type: http
+    override:
+      dialer-proxy: Entry-Group
+  airport-plain:
+    type: http
+"#;
+        let map = extract_dialer_proxies_from_yaml(yaml);
+        assert_eq!(map.by_node.len(), 1);
+        assert_eq!(
+            map.by_node.get("exit-jp").map(String::as_str),
+            Some("relay-hk")
+        );
+        assert_eq!(map.by_provider.len(), 1);
+        assert_eq!(
+            map.by_provider.get("airport-chain").map(String::as_str),
+            Some("Entry-Group")
+        );
     }
 }

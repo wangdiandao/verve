@@ -813,6 +813,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .await
         {
             Ok(committed) => {
+                self.compiled_dialer_proxies =
+                    super::apply::extract_dialer_proxies_from_yaml(&committed.yaml);
                 self.publish_compile_report_to_profiles(
                     &[],
                     &report.skipped,

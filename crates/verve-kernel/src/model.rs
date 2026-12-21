@@ -153,6 +153,39 @@ pub enum ProxyGroupKind {
     Unknown(String),
 }
 
+/// Four-state latency probe outcome for an outbound proxy node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProxyDelayState {
+    /// Node has not been probed yet (or its cached result was cleared on restart).
+    #[default]
+    Untested,
+    /// Node responded with a valid round-trip latency in milliseconds (`>= 1`).
+    Measured {
+        /// Measured round-trip delay in milliseconds.
+        delay_ms: u16,
+    },
+    /// The most recent latency probe timed out.
+    Timeout,
+    /// The most recent latency probe failed with a non-timeout error.
+    Error,
+}
+
+impl ProxyDelayState {
+    /// Returns the measured latency in milliseconds when [`Self::Measured`], or `None`.
+    pub const fn measured_ms(self) -> Option<u16> {
+        match self {
+            Self::Measured { delay_ms } => Some(delay_ms),
+            Self::Untested | Self::Timeout | Self::Error => None,
+        }
+    }
+
+    /// Returns `true` when this state holds a valid measured latency.
+    pub const fn is_measured(self) -> bool {
+        matches!(self, Self::Measured { .. })
+    }
+}
+
 /// An individual outbound proxy node or built-in outbound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyNode {
@@ -164,8 +197,38 @@ pub struct ProxyNode {
     pub udp: bool,
     /// Most recent measured round-trip delay in milliseconds, if available.
     pub latest_delay_ms: Option<u16>,
+    /// Structured four-state outcome of the most recent latency probe.
+    #[serde(default)]
+    pub delay_state: ProxyDelayState,
+    /// Unix timestamp in seconds of the most recent latency probe or cached delay, if known.
+    #[serde(default)]
+    pub delay_tested_at_unix_secs: Option<i64>,
+    /// Optional upstream relay proxy or group (`dialer-proxy`) configured for this node.
+    #[serde(default)]
+    pub dialer_proxy: Option<String>,
     /// Whether the node is currently considered reachable/alive.
     pub alive: bool,
+}
+
+impl ProxyNode {
+    /// Returns the effective [`ProxyDelayState`], falling back to `latest_delay_ms` when
+    /// `delay_state` was left at its default `Untested` (e.g., deserialized from legacy JSON
+    /// or constructed with only `latest_delay_ms`).
+    pub const fn effective_delay_state(&self) -> ProxyDelayState {
+        match (self.delay_state, self.latest_delay_ms) {
+            (ProxyDelayState::Untested, Some(delay_ms)) => ProxyDelayState::Measured { delay_ms },
+            (state, _) => state,
+        }
+    }
+
+    /// Updates `delay_state`, keeps `latest_delay_ms` synchronized, and records `tested_at_unix_secs`.
+    pub fn set_delay_state(&mut self, state: ProxyDelayState, tested_at_unix_secs: Option<i64>) {
+        self.delay_state = state;
+        self.latest_delay_ms = state.measured_ms();
+        if tested_at_unix_secs.is_some() || matches!(state, ProxyDelayState::Untested) {
+            self.delay_tested_at_unix_secs = tested_at_unix_secs;
+        }
+    }
 }
 
 /// Kind of external kernel provider.

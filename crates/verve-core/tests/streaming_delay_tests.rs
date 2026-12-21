@@ -79,6 +79,9 @@ impl MockKernel {
                         protocol: "trojan".into(),
                         udp: true,
                         latest_delay_ms: None,
+                        delay_state: Default::default(),
+                        delay_tested_at_unix_secs: None,
+                        dialer_proxy: None,
                         alive: true,
                     },
                 )
@@ -124,6 +127,9 @@ impl MockKernel {
                         protocol: "vless".into(),
                         udp: true,
                         latest_delay_ms: None,
+                        delay_state: Default::default(),
+                        delay_tested_at_unix_secs: None,
+                        dialer_proxy: None,
                         alive: true,
                     },
                 )
@@ -672,6 +678,9 @@ async fn test_all_groups_invokes_group_delay_on_automatic_groups_and_reselects()
                     protocol: "trojan".into(),
                     udp: true,
                     latest_delay_ms: None,
+                    delay_state: Default::default(),
+                    delay_tested_at_unix_secs: None,
+                    dialer_proxy: None,
                     alive: true,
                 },
             )
@@ -738,4 +747,193 @@ async fn test_all_groups_invokes_group_delay_on_automatic_groups_and_reselects()
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn delay_states_distinguish_timeout_error_v1_restart_and_backfill_dialer_proxy() {
+    use verve_kernel::ProxyDelayState;
+
+    struct FourStateKernel;
+
+    impl ProxyKernel for FourStateKernel {
+        fn capabilities(&self) -> KernelCapabilities {
+            KernelCapabilities::default()
+        }
+        async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+            Ok(())
+        }
+        async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+            let mut nodes = BTreeMap::new();
+            for name in ["ok-node", "timeout-node", "err-node"] {
+                nodes.insert(
+                    name.to_owned(),
+                    ProxyNode {
+                        name: name.to_owned(),
+                        protocol: "vless".into(),
+                        udp: true,
+                        latest_delay_ms: None,
+                        delay_state: ProxyDelayState::Untested,
+                        delay_tested_at_unix_secs: None,
+                        dialer_proxy: None,
+                        alive: true,
+                    },
+                );
+            }
+            Ok(ProxyTopology {
+                groups: vec![ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some("ok-node".into()),
+                    fixed: None,
+                    all: vec!["ok-node".into(), "timeout-node".into(), "err-node".into()],
+                    hidden: false,
+                    test_url: None,
+                }],
+                nodes,
+            })
+        }
+        async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn test_delay(
+            &self,
+            name: &str,
+            _url: &str,
+            _timeout: Duration,
+        ) -> Result<u16, KernelError> {
+            match name {
+                "ok-node" => Ok(37),
+                "timeout-node" => Err(KernelError::Timeout),
+                "err-node" => Err(KernelError::Protocol("connection refused".into())),
+                other => Err(KernelError::Protocol(format!("unexpected {other}"))),
+            }
+        }
+        async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+            Ok(RuleSnapshot::default())
+        }
+        async fn update_provider(&self, _k: ProviderKind, _n: &str) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn open_telemetry(&self, _k: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+            Err(KernelError::Unsupported("telemetry"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    verve_config::atomic_write_str(
+        &cfg_mgr.active_yaml_path(),
+        "proxies:\n  - name: ok-node\n    type: vless\n    dialer-proxy: Entry-HK\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(FourStateKernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("b2-delay-four-state"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let topo = handle.bus().refresh_proxies().await.unwrap();
+    assert_eq!(
+        topo.nodes["ok-node"].dialer_proxy.as_deref(),
+        Some("Entry-HK")
+    );
+    assert_eq!(topo.nodes["timeout-node"].dialer_proxy, None);
+
+    let batch = handle
+        .bus()
+        .test_group_delay(
+            "Proxy",
+            "http://cp.cloudflare.com/generate_204",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.get("ok-node"), Some(&Some(37)));
+    assert_eq!(batch.get("timeout-node"), Some(&None));
+    assert_eq!(batch.get("err-node"), Some(&None));
+
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.proxies.nodes["ok-node"].delay_state,
+        ProxyDelayState::Measured { delay_ms: 37 }
+    );
+    assert!(
+        snap.proxies.nodes["ok-node"]
+            .delay_tested_at_unix_secs
+            .is_some()
+    );
+    assert_eq!(
+        snap.proxies.nodes["ok-node"].dialer_proxy.as_deref(),
+        Some("Entry-HK")
+    );
+    assert_eq!(
+        snap.proxies.nodes["timeout-node"].delay_state,
+        ProxyDelayState::Timeout
+    );
+    assert_eq!(
+        snap.proxies.nodes["err-node"].delay_state,
+        ProxyDelayState::Error
+    );
+
+    handle.bus().refresh_proxies().await.unwrap();
+    let snap2 = handle.snapshot();
+    assert_eq!(
+        snap2.proxies.nodes["timeout-node"].delay_state,
+        ProxyDelayState::Timeout
+    );
+    assert_eq!(
+        snap2.proxies.nodes["err-node"].delay_state,
+        ProxyDelayState::Error
+    );
+
+    handle.shutdown().await.unwrap();
+
+    let cfg_mgr_reopen = ConfigManager::open(dir.path()).unwrap();
+    let mut handle2 = AppCoordinator::spawn(
+        cfg_mgr_reopen,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(FourStateKernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("b2-delay-four-state-reopen"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("respawn coordinator");
+
+    let reopened = handle2.bus().refresh_proxies().await.unwrap();
+    assert_eq!(
+        reopened.nodes["ok-node"].delay_state,
+        ProxyDelayState::Measured { delay_ms: 37 }
+    );
+    assert!(
+        reopened.nodes["ok-node"]
+            .delay_tested_at_unix_secs
+            .is_some()
+    );
+    assert_eq!(
+        reopened.nodes["timeout-node"].delay_state,
+        ProxyDelayState::Untested
+    );
+    assert_eq!(
+        reopened.nodes["err-node"].delay_state,
+        ProxyDelayState::Untested
+    );
+
+    handle2.shutdown().await.unwrap();
 }

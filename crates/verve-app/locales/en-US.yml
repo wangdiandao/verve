@@ -312,6 +312,18 @@ proxies:
   hide_hidden_groups: "Hide hidden groups"
   group_hidden_by_mode_toast: "Group \"%{group}\" is not visible in %{mode} mode"
   group_count_filtered: "%{visible} / %{total}"
+  dialer_proxy_tooltip: "Relayed via %{dialer}"
+  filter:
+    reachable: "Reachable"
+    udp: "UDP"
+  delay:
+    timeout: "Timeout"
+    error: "Error"
+    just_now: "just now"
+    mins_ago: "%{mins}m ago"
+    hours_ago: "%{hours}h ago"
+    days_ago: "%{days}d ago"
+    tooltip_with_age: "%{status} · %{age} · Click to retest"
   sort:
     default: "Default"
     latency: "Latency"

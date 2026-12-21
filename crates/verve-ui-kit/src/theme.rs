@@ -594,7 +594,11 @@ pub enum LatencyBand {
     Fair,
     /// High latency or degraded path (`> 400 ms`).
     Poor,
-    /// Untested, timed out, or unreachable (`None`).
+    /// Most recent latency probe timed out.
+    Timeout,
+    /// Most recent latency probe failed with a non-timeout error.
+    Error,
+    /// Untested or unavailable (`None`).
     Unavailable,
 }
 
@@ -614,8 +618,8 @@ impl LatencyBand {
         let colors = baseline_status_colors(is_dark);
         match self {
             Self::Good => colors.success,
-            Self::Fair => colors.warning,
-            Self::Poor => colors.error,
+            Self::Fair | Self::Timeout => colors.warning,
+            Self::Poor | Self::Error => colors.error,
             Self::Unavailable => colors.on_surface_variant,
         }
     }
@@ -624,8 +628,8 @@ impl LatencyBand {
     pub const fn badge_colors(&self, tokens: &ThemeTokens) -> (Hsla, Hsla) {
         match self {
             Self::Good => (tokens.success_container, tokens.on_success_container),
-            Self::Fair => (tokens.warning_container, tokens.on_warning_container),
-            Self::Poor => (tokens.error_container, tokens.on_error_container),
+            Self::Fair | Self::Timeout => (tokens.warning_container, tokens.on_warning_container),
+            Self::Poor | Self::Error => (tokens.error_container, tokens.on_error_container),
             Self::Unavailable => (tokens.surface_container_high, tokens.on_surface_variant),
         }
     }
