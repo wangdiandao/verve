@@ -72,10 +72,14 @@ pub use tray::LinuxKsniTray;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use tray::NativeTray;
 pub use tray::{
-    HeadlessTrayBackend, TrayAction, TrayBackend, TrayDynamicMenu, TrayIconState, TrayMenuLabels,
-    TrayMenuState, TrayMoreItem, TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem,
-    TrayRichAction, create_platform_tray, create_platform_tray_with_rich_actions,
-    render_tray_icon_rgba, render_tray_template_icon_rgba,
+    HeadlessTrayBackend, LeftClickDebouncer, MAX_TRAY_GROUPS, MAX_TRAY_NODES_PER_GROUP,
+    MAX_TRAY_NODES_SINGLE_GROUP, MAX_TRAY_PROFILES, MAX_TRAY_TOTAL_DYNAMIC_ITEMS,
+    MIN_TRAY_NODES_PER_GROUP, RETAINED_MENU_GENERATIONS, TRAY_LEFT_CLICK_DEBOUNCE,
+    TRAY_LEFT_CLICK_DEBOUNCE_MAX, TrayAction, TrayBackend, TrayDynamicMenu, TrayIconState,
+    TrayMenuLabels, TrayMenuState, TrayMoreItem, TrayOutboundGroup, TrayOutboundNodeItem,
+    TrayProfileItem, TrayRichAction, adaptive_tray_nodes_per_group, bounded_tray_indices,
+    create_platform_tray, create_platform_tray_with_rich_actions, render_tray_icon_rgba,
+    render_tray_template_icon_rgba, resolve_left_click_debounce,
 };
 
 /// Errors returned by OS integration adapters.

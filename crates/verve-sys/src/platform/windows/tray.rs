@@ -234,9 +234,8 @@ impl NativeTray {
                     }
                     if msg.message == WM_APP_UPDATE {
                         let drained: Vec<PendingUpdate> = {
-                            let mut guard = pending_worker
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
+                            let mut guard =
+                                pending_worker.lock().unwrap_or_else(|p| p.into_inner());
                             guard.drain(..).collect()
                         };
                         let mut latest_state: Option<TrayMenuState> = None;
@@ -249,18 +248,12 @@ impl NativeTray {
                                 PendingUpdate::TooltipDetail(t) => latest_detail = Some(t),
                             }
                         }
-                        if let Some(state) = latest_state
-                            && let Err(err) = objects.apply_state(&state)
-                        {
-                            tracing::warn!(error = %err, "failed to update Windows tray state");
-                        }
-                        if let Some(dynamic) = latest_dynamic
-                            && let Err(err) = objects.apply_dynamic_menu(&dynamic)
-                        {
-                            tracing::warn!(error = %err, "failed to update Windows tray dynamic menu");
-                        }
-                        if let Some(detail) = latest_detail {
-                            objects.apply_tooltip_detail(&detail);
+                        if let Err(err) = objects.apply_batch(
+                            latest_state.as_ref(),
+                            latest_dynamic.as_ref(),
+                            latest_detail.as_deref(),
+                        ) {
+                            tracing::warn!(error = %err, "failed to update Windows tray batch");
                         }
                         continue;
                     }

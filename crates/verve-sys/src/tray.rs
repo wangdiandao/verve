@@ -1,10 +1,144 @@
 //! Cross-platform system tray adapter, dynamic submenus, procedural RGBA icon renderer,
 //! and headless test backend.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::SysError;
+
+/// Maximum profiles rendered in the native tray submenu before showing a truncation indicator.
+pub const MAX_TRAY_PROFILES: usize = 30;
+/// Maximum selector groups rendered in the native tray menu before showing a truncation indicator.
+pub const MAX_TRAY_GROUPS: usize = 16;
+/// Hard ceiling on total dynamic tray menu items (headers, entries, and omission indicators) to
+/// keep Win32 `HMENU` handle usage well below the per-process USER object limit.
+pub const MAX_TRAY_TOTAL_DYNAMIC_ITEMS: usize = 400;
+/// Maximum outbound nodes rendered per group when multiple selector groups are shown.
+pub const MAX_TRAY_NODES_PER_GROUP: usize = 40;
+/// Maximum outbound nodes rendered when only a single selector group is shown.
+pub const MAX_TRAY_NODES_SINGLE_GROUP: usize = 50;
+/// Preferred minimum outbound nodes per group under normal tray menu overhead.
+pub const MIN_TRAY_NODES_PER_GROUP: usize = 15;
+/// Number of recent dynamic menu generations retained so clicks on an already-open popup menu
+/// never mis-dispatch after a background menu rebuild.
+pub const RETAINED_MENU_GENERATIONS: usize = 16;
+/// Default minimum interval between two left-click tray toggle actions (prevents double-click
+/// window open/close flicker).
+pub const TRAY_LEFT_CLICK_DEBOUNCE: Duration = Duration::from_millis(350);
+/// Upper clamp for OS-reported double-click intervals (such as Windows `GetDoubleClickTime`).
+pub const TRAY_LEFT_CLICK_DEBOUNCE_MAX: Duration = Duration::from_millis(400);
+/// Minimum floor when clamping an OS-reported double-click interval.
+const TRAY_LEFT_CLICK_DEBOUNCE_MIN: Duration = Duration::from_millis(200);
+
+/// Resolves the effective left-click debounce window from an optional OS double-click time in
+/// milliseconds (for example Windows `GetDoubleClickTime()`), falling back to
+/// [`TRAY_LEFT_CLICK_DEBOUNCE`] (350 ms) and clamping OS values to `200..=400 ms`.
+#[must_use]
+pub fn resolve_left_click_debounce(os_double_click_ms: Option<u32>) -> Duration {
+    match os_double_click_ms {
+        Some(ms) if ms > 0 => Duration::from_millis(u64::from(ms))
+            .clamp(TRAY_LEFT_CLICK_DEBOUNCE_MIN, TRAY_LEFT_CLICK_DEBOUNCE_MAX),
+        _ => TRAY_LEFT_CLICK_DEBOUNCE,
+    }
+}
+
+/// Leading-edge debouncer suppressing rapid duplicate left-clicks (double-click flicker) on the
+/// system tray icon.
+#[derive(Debug, Clone)]
+pub struct LeftClickDebouncer {
+    min_interval: Duration,
+    last_accepted: Option<Instant>,
+}
+
+impl LeftClickDebouncer {
+    /// Creates a debouncer requiring at least `min_interval` between accepted clicks.
+    #[must_use]
+    pub const fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_accepted: None,
+        }
+    }
+
+    /// Returns the configured minimum interval between accepted clicks.
+    #[must_use]
+    pub const fn min_interval(&self) -> Duration {
+        self.min_interval
+    }
+
+    /// Returns `true` if a click at `now` should be dispatched, recording `now` as the latest
+    /// accepted click; returns `false` when `now` falls within the debounce window of the
+    /// previous accepted click.
+    pub fn allow_at(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_accepted
+            && now.saturating_duration_since(prev) < self.min_interval
+        {
+            return false;
+        }
+        self.last_accepted = Some(now);
+        true
+    }
+
+    /// Convenience wrapper invoking [`Self::allow_at`] with [`Instant::now`].
+    pub fn allow_now(&mut self) -> bool {
+        self.allow_at(Instant::now())
+    }
+}
+
+/// Selects at most `limit` item indices from `items`, always preserving the first active item
+/// (replacing the last slot when the active item falls past `limit`), and returns
+/// `(selected_indices, omitted_count)`.
+#[must_use]
+pub fn bounded_tray_indices<T>(
+    items: &[T],
+    limit: usize,
+    is_active: impl Fn(&T) -> bool,
+) -> (Vec<usize>, usize) {
+    if limit == 0 {
+        return (Vec::new(), items.len());
+    }
+    if items.len() <= limit {
+        return ((0..items.len()).collect(), 0);
+    }
+    let mut indices: Vec<usize> = (0..limit).collect();
+    if let Some(active_idx) = items.iter().position(is_active)
+        && active_idx >= limit
+        && !indices.is_empty()
+    {
+        let last = indices.len() - 1;
+        indices[last] = active_idx;
+    }
+    let omitted = items.len().saturating_sub(indices.len());
+    (indices, omitted)
+}
+
+/// Computes the adaptive per-group node cap so total rendered dynamic tray items stay strictly
+/// within [`MAX_TRAY_TOTAL_DYNAMIC_ITEMS`] (400).
+///
+/// - `0` groups → `0`
+/// - `1` group → up to [`MAX_TRAY_NODES_SINGLE_GROUP`] (50) within remaining budget
+/// - `2..=MAX_TRAY_GROUPS` groups → evenly shares the remaining budget, clamped to
+///   [`MIN_TRAY_NODES_PER_GROUP`]..=[`MAX_TRAY_NODES_PER_GROUP`] (`15..=40`) whenever the
+///   remaining budget permits (never exceeding `remaining / clamped_groups` so the 400-item
+///   hard ceiling holds even under extreme inputs).
+#[must_use]
+pub fn adaptive_tray_nodes_per_group(group_count: usize, reserved_items: usize) -> usize {
+    if group_count == 0 {
+        return 0;
+    }
+    let clamped_groups = group_count.min(MAX_TRAY_GROUPS);
+    let remaining = MAX_TRAY_TOTAL_DYNAMIC_ITEMS.saturating_sub(reserved_items);
+    let share = remaining / clamped_groups;
+    if clamped_groups == 1 {
+        share.min(MAX_TRAY_NODES_SINGLE_GROUP)
+    } else if share >= MIN_TRAY_NODES_PER_GROUP {
+        share.min(MAX_TRAY_NODES_PER_GROUP)
+    } else {
+        share
+    }
+}
 
 /// Visual state represented by the system tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -124,7 +258,7 @@ pub struct TrayOutboundNodeItem {
     pub active: bool,
 }
 
-/// Primary selector group rendered as a dynamic tray submenu for one-click node switching.
+/// Selector group rendered as a dynamic tray submenu for one-click node switching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrayOutboundGroup {
     /// Selector group name (for example `"Proxy"` or `"节点选择"`).
@@ -133,6 +267,9 @@ pub struct TrayOutboundGroup {
     pub selected: Option<String>,
     /// Candidate nodes within this group.
     pub nodes: Vec<TrayOutboundNodeItem>,
+    /// Number of additional nodes omitted before constructing this group snapshot.
+    #[serde(default)]
+    pub omitted_nodes: usize,
 }
 
 /// One entry of the tray's `More` submenu, mapped to a [`TrayRichAction`].
@@ -146,21 +283,49 @@ pub struct TrayMoreItem {
     pub enabled: bool,
 }
 
-/// Optional dynamic tray menu sections (Profiles submenu, Primary Outbound submenu, Restart Kernel).
+fn default_proxies_label() -> String {
+    "Proxy Nodes".into()
+}
+
+fn default_omitted_label_template() -> String {
+    "… (+{count} more)".into()
+}
+
+fn default_copy_terminal_proxy_label() -> String {
+    "Copy Terminal Proxy Command".into()
+}
+
+/// Optional dynamic tray menu sections (Profiles submenu, Outbound selector submenus, promoted
+/// top-level quick actions, and More submenu).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayDynamicMenu {
     /// Profiles listed inside the `Profiles` submenu (hidden when empty).
     pub profiles: Vec<TrayProfileItem>,
-    /// Primary outbound selector group submenu (hidden when `None` or empty).
-    pub primary_group: Option<TrayOutboundGroup>,
+    /// Number of additional profiles omitted beyond [`MAX_TRAY_PROFILES`].
+    pub omitted_profiles: usize,
+    /// Visible outbound selector groups rendered in the tray menu (hidden when empty).
+    ///
+    /// - 1 group: rendered directly as a top-level submenu.
+    /// - 2+ groups: grouped inside a single top-level [`Self::proxies_label`] submenu.
+    pub outbound_groups: Vec<TrayOutboundGroup>,
+    /// Number of additional selector groups omitted beyond [`MAX_TRAY_GROUPS`].
+    pub omitted_groups: usize,
     /// Localized label for the `Profiles` submenu.
     pub profiles_label: String,
-    /// Localized label for the primary outbound group submenu.
+    /// Localized label for the `GLOBAL` / single outbound submenu fallback.
     pub outbound_label: String,
+    /// Localized label for the multi-group parent `Proxy Nodes` submenu.
+    pub proxies_label: String,
+    /// Localized format template for omitted-item notes (`"{count}"` placeholder).
+    pub omitted_label_template: String,
+    /// Localized label for the top-level `Copy Terminal Proxy Command` item.
+    pub copy_terminal_proxy_label: String,
+    /// Whether to display `Copy Terminal Proxy Command` at the top level above `More`.
+    pub show_copy_terminal_proxy: bool,
     /// Localized label for the `Restart Kernel` item.
     pub restart_kernel_label: String,
-    /// Whether to display the `Restart Kernel` item in the tray menu.
+    /// Whether to display the `Restart Kernel` item at the top level above `More`.
     pub show_restart_kernel: bool,
     /// Localized label of the `More` submenu.
     pub more_label: String,
@@ -172,9 +337,15 @@ impl Default for TrayDynamicMenu {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
-            primary_group: None,
+            omitted_profiles: 0,
+            outbound_groups: Vec::new(),
+            omitted_groups: 0,
             profiles_label: "Profiles".into(),
             outbound_label: "Outbound".into(),
+            proxies_label: default_proxies_label(),
+            omitted_label_template: default_omitted_label_template(),
+            copy_terminal_proxy_label: default_copy_terminal_proxy_label(),
+            show_copy_terminal_proxy: false,
             restart_kernel_label: "Restart Kernel".into(),
             show_restart_kernel: false,
             more_label: "More".into(),
@@ -183,13 +354,71 @@ impl Default for TrayDynamicMenu {
     }
 }
 
+impl TrayDynamicMenu {
+    /// Returns the first (primary) outbound selector group, if any.
+    #[must_use]
+    pub fn primary_group(&self) -> Option<&TrayOutboundGroup> {
+        self.outbound_groups.first()
+    }
+
+    /// Formats the disabled truncation indicator label for `count` omitted entries.
+    #[must_use]
+    pub fn format_omitted_label(&self, count: usize) -> String {
+        let template = if self.omitted_label_template.trim().is_empty() {
+            "… (+{count} more)"
+        } else {
+            self.omitted_label_template.as_str()
+        };
+        template.replace("{count}", &count.to_string())
+    }
+
+    /// Computes the exact number of dynamic menu items (headers, entries, and omission notes)
+    /// represented by this menu snapshot.
+    #[must_use]
+    pub fn total_dynamic_items(&self) -> usize {
+        let mut total = 0usize;
+        if !self.profiles.is_empty() {
+            total += 1 + self.profiles.len() + usize::from(self.omitted_profiles > 0);
+        }
+        let non_empty_groups: Vec<&TrayOutboundGroup> = self
+            .outbound_groups
+            .iter()
+            .filter(|g| !g.nodes.is_empty())
+            .collect();
+        match non_empty_groups.len() {
+            0 => {}
+            1 => {
+                let g = non_empty_groups[0];
+                total += 1 + g.nodes.len() + usize::from(g.omitted_nodes > 0);
+            }
+            _ => {
+                total += 1; // parent Proxy Nodes submenu
+                for g in &non_empty_groups {
+                    total += 1 + g.nodes.len() + usize::from(g.omitted_nodes > 0);
+                }
+                if self.omitted_groups > 0 {
+                    total += 1;
+                }
+            }
+        }
+        total += usize::from(self.show_copy_terminal_proxy);
+        total += usize::from(self.show_restart_kernel);
+        if !self.more.is_empty() {
+            total += 1 + self.more.len();
+        }
+        total
+    }
+}
+
 /// User actions emitted by tray clicks and core tray context menu items.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrayAction {
-    /// Toggle main application window visibility.
+    /// Toggle main application window visibility (activates occluded windows instead of hiding).
     ToggleWindow,
     /// Show and focus the main application window.
     ShowWindow,
+    /// Explicitly hide the main application window to the system tray.
+    HideWindow,
     /// Switch the kernel routing mode (`"rule"`, `"global"`, `"direct"`).
     SetProxyMode(String),
     /// Toggle OS system proxy takeover.
@@ -654,7 +883,7 @@ mod tests {
                 name: "Work".into(),
                 active: true,
             }],
-            primary_group: Some(TrayOutboundGroup {
+            outbound_groups: vec![TrayOutboundGroup {
                 name: "Proxy".into(),
                 selected: Some("JP-01".into()),
                 nodes: vec![TrayOutboundNodeItem {
@@ -662,7 +891,9 @@ mod tests {
                     delay_ms: Some(42),
                     active: true,
                 }],
-            }),
+                omitted_nodes: 0,
+            }],
+            show_copy_terminal_proxy: true,
             show_restart_kernel: true,
             ..Default::default()
         };
@@ -740,5 +971,72 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let decoded: TrayMenuState = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn tray_quota_constants_and_adaptive_caps_respect_400_item_ceiling() {
+        assert_eq!(RETAINED_MENU_GENERATIONS, 16);
+        assert_eq!(MAX_TRAY_GROUPS, 16);
+        assert_eq!(MAX_TRAY_TOTAL_DYNAMIC_ITEMS, 400);
+        assert_eq!(MAX_TRAY_NODES_PER_GROUP, 40);
+        assert_eq!(MAX_TRAY_NODES_SINGLE_GROUP, 50);
+        assert_eq!(MIN_TRAY_NODES_PER_GROUP, 15);
+
+        assert_eq!(adaptive_tray_nodes_per_group(0, 0), 0);
+        // 1 group gets full 50-node single-group cap.
+        assert_eq!(adaptive_tray_nodes_per_group(1, 42), 50);
+        // 5 groups get full 40-node multi-group cap (5 * 40 + 51 = 251 <= 400).
+        let cap_5 = adaptive_tray_nodes_per_group(5, 51);
+        assert_eq!(cap_5, 40);
+        assert!(5 * cap_5 + 51 <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS);
+        // 20 groups clamp to 16 and keep >= 15 nodes/group while staying <= 400 total.
+        let cap_20 = adaptive_tray_nodes_per_group(20, 74);
+        assert!((MIN_TRAY_NODES_PER_GROUP..=MAX_TRAY_NODES_PER_GROUP).contains(&cap_20));
+        assert!(MAX_TRAY_GROUPS * cap_20 + 74 <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS);
+    }
+
+    #[test]
+    fn left_click_debouncer_enforces_350ms_default_and_os_clamp() {
+        assert_eq!(TRAY_LEFT_CLICK_DEBOUNCE, Duration::from_millis(350));
+        assert_eq!(
+            resolve_left_click_debounce(None),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            resolve_left_click_debounce(Some(0)),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            resolve_left_click_debounce(Some(500)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            resolve_left_click_debounce(Some(250)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            resolve_left_click_debounce(Some(50)),
+            Duration::from_millis(200)
+        );
+
+        let mut debouncer = LeftClickDebouncer::new(TRAY_LEFT_CLICK_DEBOUNCE);
+        let t0 = Instant::now();
+        assert!(debouncer.allow_at(t0), "first click must be accepted");
+        assert!(
+            !debouncer.allow_at(t0 + Duration::from_millis(120)),
+            "second click within 350ms must be suppressed"
+        );
+        assert!(
+            !debouncer.allow_at(t0 + Duration::from_millis(349)),
+            "click at 349ms must still be suppressed"
+        );
+        assert!(
+            debouncer.allow_at(t0 + Duration::from_millis(350)),
+            "click at >= 350ms must be accepted"
+        );
+        assert!(
+            !debouncer.allow_at(t0 + Duration::from_millis(500)),
+            "subsequent rapid click after accepted click must be suppressed"
+        );
     }
 }

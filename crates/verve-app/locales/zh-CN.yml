@@ -186,6 +186,8 @@ tray:
   tun_mode: "TUN 模式"
   profiles: "配置"
   outbound: "出口节点"
+  proxies: "代理节点"
+  omitted_items: "…（其余 {count} 项）"
   restart_kernel: "重启内核"
   more: "更多"
   close_connections: "关闭全部连接"

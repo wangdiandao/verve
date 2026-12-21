@@ -10,8 +10,10 @@ use tokio::sync::mpsc;
 use verve_core::config::ProfileSource;
 use verve_core::kernel::{ProxyMode, TelemetryKind};
 use verve_core::sys::{
-    TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayMoreItem,
-    TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
+    MAX_TRAY_GROUPS, MAX_TRAY_NODES_SINGLE_GROUP, MAX_TRAY_PROFILES, TrayAction, TrayBackend,
+    TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayMoreItem, TrayOutboundGroup,
+    TrayOutboundNodeItem, TrayProfileItem, TrayRichAction, adaptive_tray_nodes_per_group,
+    bounded_tray_indices,
 };
 use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice, TelemetrySlice};
 use verve_ui_kit::format_throughput_bps;
@@ -27,10 +29,9 @@ use crate::shell::window::{ActiveAppShell, persist_window_geometry};
 const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
 /// Minimum interval between two tray tooltip speed updates.
 pub const TRAY_SPEED_TOOLTIP_INTERVAL: Duration = Duration::from_secs(2);
-/// Maximum profile entries prepared per dynamic tray snapshot (aligned with `verve-sys` submenu cap).
-pub const MAX_TRAY_PROFILES: usize = 30;
-/// Maximum outbound node entries prepared per dynamic tray snapshot (aligned with `verve-sys` submenu cap).
-pub const MAX_TRAY_OUTBOUND_NODES: usize = 50;
+/// Trailing-edge throttle interval for consecutive delay-only tray menu updates outside batch
+/// delay testing.
+pub const TRAY_DELAY_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// Factory opening a fresh main [`crate::shell::AppShell`] window asynchronously.
 pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Task<gpui::Result<AnyWindowHandle>>>;
@@ -47,6 +48,10 @@ pub struct TrayController {
     backend: Box<dyn TrayBackend>,
     state: TrayMenuState,
     dynamic_menu: TrayDynamicMenu,
+    pending_dynamic_menu: Option<TrayDynamicMenu>,
+    last_dynamic_push: Instant,
+    pending_dynamic_flush_task: Option<gpui::Task<()>>,
+    was_delay_testing: bool,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     main_window: Option<AnyWindowHandle>,
@@ -98,10 +103,11 @@ impl TrayController {
         on_quit: Option<QuitCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_state, initial_dynamic, initial_kernel_running) = {
+        let (initial_state, initial_dynamic, initial_kernel_running, initial_delay_testing) = {
             let store_ref = store.read(cx);
             let runtime = store_ref.runtime();
             let settings = store_ref.settings();
+            let proxies = store_ref.proxies();
             let locale = settings.syncable.locale.as_str();
             crate::i18n::apply_locale(locale);
             let state = TrayMenuState {
@@ -112,9 +118,13 @@ impl TrayController {
                 kernel_error: kernel_error(runtime, settings.local.service_mode_enabled),
                 labels: tray_labels_for_locale(locale),
             };
-            let dynamic =
-                build_dynamic_menu(runtime, store_ref.profiles(), store_ref.proxies(), locale);
-            (state, dynamic, runtime.kernel_running)
+            let dynamic = build_dynamic_menu(runtime, store_ref.profiles(), proxies, locale);
+            (
+                state,
+                dynamic,
+                runtime.kernel_running,
+                !proxies.delay_testing.is_empty(),
+            )
         };
 
         let store_sub = cx.subscribe(&store, |this, _store, ev: &DomainChanged, cx| {
@@ -178,6 +188,10 @@ impl TrayController {
             backend,
             state: initial_state,
             dynamic_menu: initial_dynamic,
+            pending_dynamic_menu: None,
+            last_dynamic_push: Instant::now(),
+            pending_dynamic_flush_task: None,
+            was_delay_testing: initial_delay_testing,
             store,
             commands,
             main_window: None,
@@ -395,12 +409,30 @@ impl TrayController {
                 })
                 .detach();
             }
+            TrayAction::HideWindow => {
+                self.hide_window(cx);
+            }
             TrayAction::ToggleWindow => {
-                let is_open = self
+                if let Some(handle) = self
                     .main_window
-                    .is_some_and(|h| cx.windows().iter().any(|w| w.window_id() == h.window_id()));
-                if is_open {
-                    self.hide_window(cx);
+                    .filter(|h| cx.windows().iter().any(|w| w.window_id() == h.window_id()))
+                {
+                    let is_visible_and_active = handle
+                        .update(cx, |_, window, _| {
+                            window.is_visible() && window.is_window_active()
+                        })
+                        .unwrap_or(false);
+                    if is_visible_and_active {
+                        self.hide_window(cx);
+                    } else {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                        if !self.state.window_visible {
+                            self.state.window_visible = true;
+                            self.push_tray_state();
+                        }
+                    }
                 } else {
                     let task = self.show_or_focus_window(cx);
                     cx.spawn(async move |_, _| {
@@ -558,6 +590,8 @@ impl TrayController {
     fn finish_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         self.pending_trim_task = None;
+        self.pending_dynamic_flush_task = None;
+        self.pending_dynamic_menu = None;
         self.hide_window(cx);
         let commands = self.commands.clone();
         let on_quit = Rc::clone(&self.on_quit);
@@ -606,10 +640,11 @@ impl TrayController {
     fn sync_from_store(&mut self, cx: &mut Context<Self>) {
         // Borrow store slices without cloning full `ProfilesSlice`/`ProxiesSlice` (which may hold
         // thousands of nodes) on every snapshot tick.
-        let (next_state, next_dynamic, kernel_running) = {
+        let (next_state, next_dynamic, kernel_running, is_delay_testing) = {
             let store_ref = self.store.read(cx);
             let runtime = store_ref.runtime();
             let settings = store_ref.settings();
+            let proxies = store_ref.proxies();
             let locale = settings.syncable.locale.as_str();
             crate::i18n::apply_locale(locale);
             let next_state = TrayMenuState {
@@ -620,27 +655,85 @@ impl TrayController {
                 kernel_error: kernel_error(runtime, settings.local.service_mode_enabled),
                 labels: tray_labels_for_locale(locale),
             };
-            let next_dynamic =
-                build_dynamic_menu(runtime, store_ref.profiles(), store_ref.proxies(), locale);
-            (next_state, next_dynamic, runtime.kernel_running)
+            let next_dynamic = build_dynamic_menu(runtime, store_ref.profiles(), proxies, locale);
+            (
+                next_state,
+                next_dynamic,
+                runtime.kernel_running,
+                !proxies.delay_testing.is_empty(),
+            )
         };
 
         self.sync_traffic_lease(kernel_running, cx);
 
         let state_changed = next_state != self.state;
-        let dynamic_changed = next_dynamic != self.dynamic_menu;
-
         if state_changed {
             self.state = next_state;
             self.push_tray_state();
         }
-        if dynamic_changed {
-            self.dynamic_menu = next_dynamic;
-            self.push_dynamic_menu();
+
+        let delay_test_just_finished = self.was_delay_testing && !is_delay_testing;
+        self.was_delay_testing = is_delay_testing;
+
+        let mut dynamic_pushed = false;
+        if next_dynamic == self.dynamic_menu {
+            self.pending_dynamic_menu = None;
+            self.pending_dynamic_flush_task = None;
+        } else if !is_delay_only_dynamic_change(&self.dynamic_menu, &next_dynamic) {
+            // Structural changes (mode, profiles, group topology, selected node, labels) push
+            // immediately so tray checkmarks never go stale.
+            self.commit_dynamic_menu(next_dynamic);
+            dynamic_pushed = true;
+        } else if is_delay_testing {
+            // Suppress high-frequency delay-only rebuilds during batch delay tests; a single flush
+            // fires once `delay_testing` drains.
+            self.pending_dynamic_menu = Some(next_dynamic);
+            self.pending_dynamic_flush_task = None;
+        } else if delay_test_just_finished
+            || self.last_dynamic_push.elapsed() >= TRAY_DELAY_FLUSH_INTERVAL
+        {
+            self.commit_dynamic_menu(next_dynamic);
+            dynamic_pushed = true;
+        } else {
+            self.pending_dynamic_menu = Some(next_dynamic);
+            self.schedule_trailing_dynamic_flush(cx);
         }
-        if state_changed || dynamic_changed {
+
+        if state_changed || dynamic_pushed {
             cx.notify();
         }
+    }
+
+    fn commit_dynamic_menu(&mut self, next_dynamic: TrayDynamicMenu) {
+        self.pending_dynamic_menu = None;
+        self.pending_dynamic_flush_task = None;
+        self.dynamic_menu = next_dynamic;
+        self.push_dynamic_menu();
+        self.last_dynamic_push = Instant::now();
+    }
+
+    fn schedule_trailing_dynamic_flush(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || self.pending_dynamic_flush_task.is_some() {
+            return;
+        }
+        let wait = TRAY_DELAY_FLUSH_INTERVAL.saturating_sub(self.last_dynamic_push.elapsed());
+        self.pending_dynamic_flush_task = Some(cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |ctrl, cx| {
+                    ctrl.pending_dynamic_flush_task = None;
+                    if ctrl.quitting || ctrl.was_delay_testing {
+                        return;
+                    }
+                    if let Some(pending) = ctrl.pending_dynamic_menu.take()
+                        && pending != ctrl.dynamic_menu
+                    {
+                        ctrl.commit_dynamic_menu(pending);
+                        cx.notify();
+                    }
+                });
+            },
+        ));
     }
 
     fn push_tray_state(&mut self) {
@@ -654,6 +747,45 @@ impl TrayController {
             tracing::warn!(error = %err, "failed to update dynamic tray menu");
         }
     }
+}
+
+/// Returns `true` when `current` and `next` differ exclusively in node `delay_ms` values (all
+/// structural fields — profiles, group list, group selections, labels, and actions — are equal).
+fn is_delay_only_dynamic_change(current: &TrayDynamicMenu, next: &TrayDynamicMenu) -> bool {
+    if current == next {
+        return false;
+    }
+    if current.profiles != next.profiles
+        || current.omitted_profiles != next.omitted_profiles
+        || current.omitted_groups != next.omitted_groups
+        || current.profiles_label != next.profiles_label
+        || current.outbound_label != next.outbound_label
+        || current.proxies_label != next.proxies_label
+        || current.omitted_label_template != next.omitted_label_template
+        || current.copy_terminal_proxy_label != next.copy_terminal_proxy_label
+        || current.show_copy_terminal_proxy != next.show_copy_terminal_proxy
+        || current.restart_kernel_label != next.restart_kernel_label
+        || current.show_restart_kernel != next.show_restart_kernel
+        || current.more_label != next.more_label
+        || current.more != next.more
+        || current.outbound_groups.len() != next.outbound_groups.len()
+    {
+        return false;
+    }
+    current
+        .outbound_groups
+        .iter()
+        .zip(&next.outbound_groups)
+        .all(|(a, b)| {
+            a.name == b.name
+                && a.selected == b.selected
+                && a.omitted_nodes == b.omitted_nodes
+                && a.nodes.len() == b.nodes.len()
+                && a.nodes
+                    .iter()
+                    .zip(&b.nodes)
+                    .all(|(na, nb)| na.name == nb.name && na.active == nb.active)
+        })
 }
 
 fn build_dynamic_menu(
@@ -671,69 +803,21 @@ fn build_dynamic_menu(
         .as_deref()
         .or(profiles.active_profile_id.as_deref());
 
-    let mut profile_items: Vec<TrayProfileItem> = profiles
-        .profiles
-        .iter()
-        .take(MAX_TRAY_PROFILES)
-        .map(|entry| TrayProfileItem {
-            id: entry.id.clone(),
-            name: entry.name.clone(),
-            active: active_profile_id == Some(entry.id.as_str()),
+    let (profile_indices, omitted_profiles) =
+        bounded_tray_indices(&profiles.profiles, MAX_TRAY_PROFILES, |entry| {
+            active_profile_id == Some(entry.id.as_str())
+        });
+    let profile_items: Vec<TrayProfileItem> = profile_indices
+        .into_iter()
+        .map(|idx| {
+            let entry = &profiles.profiles[idx];
+            TrayProfileItem {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                active: active_profile_id == Some(entry.id.as_str()),
+            }
         })
         .collect();
-    if profiles.profiles.len() > MAX_TRAY_PROFILES
-        && let Some(active_id) = active_profile_id
-        && !profile_items.iter().any(|p| p.active)
-        && let Some(active_entry) = profiles.profiles.iter().find(|e| e.id == active_id)
-        && let Some(last) = profile_items.last_mut()
-    {
-        *last = TrayProfileItem {
-            id: active_entry.id.clone(),
-            name: active_entry.name.clone(),
-            active: true,
-        };
-    }
-
-    let primary_group = crate::bridge::proxy_groups::select_primary_selector_group(
-        &proxies.groups,
-        runtime.proxy_mode,
-    )
-    .map(|group| {
-        let make_node_item = |node_name: &String| {
-            let resolved_leaf =
-                crate::bridge::proxy_groups::resolve_group_leaf(node_name, &proxies.groups);
-            let delay_ms = resolved_leaf
-                .and_then(|leaf| proxies.nodes.get(leaf))
-                .or_else(|| proxies.nodes.get(node_name))
-                .and_then(|node| node.latest_delay_ms)
-                .filter(|&ms| ms > 0)
-                .map(u32::from);
-            TrayOutboundNodeItem {
-                name: node_name.clone(),
-                delay_ms,
-                active: group.now.as_deref() == Some(node_name.as_str()),
-            }
-        };
-        let mut nodes: Vec<TrayOutboundNodeItem> = group
-            .all
-            .iter()
-            .take(MAX_TRAY_OUTBOUND_NODES)
-            .map(&make_node_item)
-            .collect();
-        if group.all.len() > MAX_TRAY_OUTBOUND_NODES
-            && let Some(active_now) = group.now.as_deref()
-            && !nodes.iter().any(|n| n.active)
-            && let Some(active_entry) = group.all.iter().find(|n| n.as_str() == active_now)
-            && let Some(last) = nodes.last_mut()
-        {
-            *last = make_node_item(active_entry);
-        }
-        TrayOutboundGroup {
-            name: group.name.clone(),
-            selected: group.now.clone(),
-            nodes,
-        }
-    });
 
     let label = |key: &str| rust_i18n::t!(key, locale = resolved).into_owned();
     let has_remote_active = active_remote_profile_id(runtime, profiles).is_some();
@@ -753,12 +837,6 @@ fn build_dynamic_menu(
             runtime.kernel_running,
         ),
         more_item(
-            TrayRichAction::CopyTerminalProxyCommand,
-            "tray.copy_terminal_proxy",
-            true,
-        ),
-        more_item(TrayRichAction::RestartKernel, "tray.restart_kernel", true),
-        more_item(
             TrayRichAction::UpdateActiveProfile,
             "tray.update_profile",
             has_remote_active,
@@ -772,13 +850,87 @@ fn build_dynamic_menu(
         more_item(TrayRichAction::OpenLogsDir, "tray.open_logs_dir", true),
     ];
 
+    let show_copy_terminal_proxy = true;
+    let show_restart_kernel = true;
+
+    let selected_groups = crate::bridge::proxy_groups::select_tray_selector_groups(
+        &proxies.groups,
+        runtime.proxy_mode,
+    );
+    let visible_group_count = selected_groups.len().min(MAX_TRAY_GROUPS);
+    let omitted_groups = selected_groups.len().saturating_sub(visible_group_count);
+    let visible_groups = &selected_groups[..visible_group_count];
+
+    let profile_items_cost = if profile_items.is_empty() {
+        0
+    } else {
+        1 + profile_items.len() + usize::from(omitted_profiles > 0)
+    };
+    let more_items_cost = if more.is_empty() { 0 } else { 1 + more.len() };
+    let group_overhead = match visible_groups.len() {
+        0 => 0,
+        1 => 1 + usize::from(visible_groups[0].all.len() > MAX_TRAY_NODES_SINGLE_GROUP),
+        n => {
+            // Parent `Proxy Nodes` header + per-group header + worst-case per-group omitted note
+            // + optional omitted-groups note.
+            1 + n * 2 + usize::from(omitted_groups > 0)
+        }
+    };
+    let reserved_items = profile_items_cost
+        + usize::from(show_copy_terminal_proxy)
+        + usize::from(show_restart_kernel)
+        + more_items_cost
+        + group_overhead;
+    let per_group_cap = adaptive_tray_nodes_per_group(visible_groups.len(), reserved_items);
+
+    let outbound_groups: Vec<TrayOutboundGroup> = visible_groups
+        .iter()
+        .map(|group| {
+            let (node_indices, omitted_nodes) =
+                bounded_tray_indices(&group.all, per_group_cap, |node_name| {
+                    group.now.as_deref() == Some(node_name.as_str())
+                });
+            let nodes = node_indices
+                .into_iter()
+                .map(|idx| {
+                    let node_name = &group.all[idx];
+                    let resolved_leaf =
+                        crate::bridge::proxy_groups::resolve_group_leaf(node_name, &proxies.groups);
+                    let delay_ms = resolved_leaf
+                        .and_then(|leaf| proxies.nodes.get(leaf))
+                        .or_else(|| proxies.nodes.get(node_name))
+                        .and_then(|node| node.latest_delay_ms)
+                        .filter(|&ms| ms > 0)
+                        .map(u32::from);
+                    TrayOutboundNodeItem {
+                        name: node_name.clone(),
+                        delay_ms,
+                        active: group.now.as_deref() == Some(node_name.as_str()),
+                    }
+                })
+                .collect();
+            TrayOutboundGroup {
+                name: group.name.clone(),
+                selected: group.now.clone(),
+                nodes,
+                omitted_nodes,
+            }
+        })
+        .collect();
+
     TrayDynamicMenu {
         profiles: profile_items,
-        primary_group,
+        omitted_profiles,
+        outbound_groups,
+        omitted_groups,
         profiles_label: label("tray.profiles"),
         outbound_label: label("tray.outbound"),
+        proxies_label: label("tray.proxies"),
+        omitted_label_template: label("tray.omitted_items"),
+        copy_terminal_proxy_label: label("tray.copy_terminal_proxy"),
+        show_copy_terminal_proxy,
         restart_kernel_label: label("tray.restart_kernel"),
-        show_restart_kernel: false,
+        show_restart_kernel,
         more_label: label("tray.more"),
         more,
     }
@@ -845,11 +997,13 @@ mod tests {
     use super::*;
     use verve_core::config::ProfileEntry;
     use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
+    use verve_core::sys::{
+        MAX_TRAY_NODES_PER_GROUP, MAX_TRAY_TOTAL_DYNAMIC_ITEMS, MIN_TRAY_NODES_PER_GROUP,
+    };
 
-    #[test]
-    fn build_dynamic_menu_caps_profiles_and_nodes_preserving_active() {
+    fn make_profiles(count: usize, active_idx: usize) -> ProfilesSlice {
         let mut profiles = ProfilesSlice::default();
-        for i in 0..45 {
+        for i in 0..count {
             profiles.profiles.push(ProfileEntry {
                 id: format!("p-{i}"),
                 name: format!("Profile {i}"),
@@ -859,32 +1013,48 @@ mod tests {
                 script_file_name: None,
             });
         }
-        profiles.active_profile_id = Some("p-40".into());
-
-        let mut proxies = ProxiesSlice::default();
-        let all: Vec<String> = (0..250).map(|i| format!("node-{i}")).collect();
-        for (i, name) in all.iter().enumerate() {
-            proxies.nodes.insert(
-                name.clone(),
-                ProxyNode {
-                    name: name.clone(),
-                    protocol: "vless".into(),
-                    udp: true,
-                    latest_delay_ms: Some((i % 200 + 10) as u16),
-                    alive: true,
-                },
-            );
+        if active_idx < count {
+            profiles.active_profile_id = Some(format!("p-{active_idx}"));
         }
-        proxies.groups.push(ProxyGroup {
-            name: "Proxy".into(),
-            kind: ProxyGroupKind::Select,
-            now: Some("node-200".into()),
-            fixed: None,
-            all,
-            hidden: false,
-            test_url: None,
-        });
+        profiles
+    }
 
+    fn make_proxies(group_count: usize, nodes_per_group: usize, active_idx: usize) -> ProxiesSlice {
+        let mut proxies = ProxiesSlice::default();
+        for g in 0..group_count {
+            let mut all = Vec::with_capacity(nodes_per_group);
+            for i in 0..nodes_per_group {
+                let name = format!("g{g}-node-{i}");
+                proxies.nodes.insert(
+                    name.clone(),
+                    ProxyNode {
+                        name: name.clone(),
+                        protocol: "vless".into(),
+                        udp: true,
+                        latest_delay_ms: Some(((i + g) % 200 + 10) as u16),
+                        alive: true,
+                    },
+                );
+                all.push(name);
+            }
+            let active = all.get(active_idx).cloned();
+            proxies.groups.push(ProxyGroup {
+                name: format!("Group-{g}"),
+                kind: ProxyGroupKind::Select,
+                now: active,
+                fixed: None,
+                all,
+                hidden: false,
+                test_url: None,
+            });
+        }
+        proxies
+    }
+
+    #[test]
+    fn build_dynamic_menu_caps_single_group_and_profiles_preserving_active() {
+        let profiles = make_profiles(45, 40);
+        let proxies = make_proxies(1, 250, 200);
         let runtime = RuntimeSlice {
             proxy_mode: ProxyMode::Rule,
             active_profile_id: Some("p-40".into()),
@@ -893,15 +1063,110 @@ mod tests {
 
         let menu = build_dynamic_menu(&runtime, &profiles, &proxies, "en-US");
         assert_eq!(menu.profiles.len(), MAX_TRAY_PROFILES);
+        assert_eq!(menu.omitted_profiles, 15);
         assert!(menu.profiles.iter().any(|p| p.id == "p-40" && p.active));
+        assert!(menu.show_copy_terminal_proxy);
+        assert!(menu.show_restart_kernel);
+        assert_eq!(menu.more.len(), 5);
+        assert!(menu.total_dynamic_items() <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS);
 
-        let group = menu.primary_group.expect("primary group");
-        assert_eq!(group.nodes.len(), MAX_TRAY_OUTBOUND_NODES);
+        assert_eq!(menu.outbound_groups.len(), 1);
+        assert_eq!(menu.omitted_groups, 0);
+        let group = menu.primary_group().expect("primary group");
+        assert_eq!(group.nodes.len(), MAX_TRAY_NODES_SINGLE_GROUP);
+        assert_eq!(group.omitted_nodes, 200);
         assert!(
             group
                 .nodes
                 .iter()
-                .any(|n| n.name == "node-200" && n.active && n.delay_ms == Some(10))
+                .any(|n| n.name == "g0-node-200" && n.active && n.delay_ms == Some(10))
         );
+    }
+
+    #[test]
+    fn build_dynamic_menu_adaptive_quota_holds_for_5_and_20_groups() {
+        let profiles = make_profiles(45, 40);
+        let runtime = RuntimeSlice {
+            proxy_mode: ProxyMode::Rule,
+            active_profile_id: Some("p-40".into()),
+            ..RuntimeSlice::default()
+        };
+
+        // 5 selector groups, 100 nodes each, active node past cap at index 95.
+        let proxies_5 = make_proxies(5, 100, 95);
+        let menu_5 = build_dynamic_menu(&runtime, &profiles, &proxies_5, "en-US");
+        assert_eq!(menu_5.outbound_groups.len(), 5);
+        assert_eq!(menu_5.omitted_groups, 0);
+        assert!(
+            menu_5.total_dynamic_items() <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS,
+            "5-group total items {} exceeded 400",
+            menu_5.total_dynamic_items()
+        );
+        for (g_idx, group) in menu_5.outbound_groups.iter().enumerate() {
+            assert_eq!(group.nodes.len(), MAX_TRAY_NODES_PER_GROUP);
+            assert_eq!(group.omitted_nodes, 100 - MAX_TRAY_NODES_PER_GROUP);
+            let expected_active = format!("g{g_idx}-node-95");
+            assert!(
+                group
+                    .nodes
+                    .iter()
+                    .any(|n| n.name == expected_active && n.active),
+                "active node {expected_active} must never be truncated"
+            );
+        }
+
+        // 20 selector groups, 100 nodes each, active node at index 99.
+        let proxies_20 = make_proxies(20, 100, 99);
+        let menu_20 = build_dynamic_menu(&runtime, &profiles, &proxies_20, "zh-CN");
+        assert_eq!(menu_20.outbound_groups.len(), MAX_TRAY_GROUPS);
+        assert_eq!(menu_20.omitted_groups, 4);
+        assert_eq!(menu_20.proxies_label, "代理节点");
+        assert_eq!(menu_20.format_omitted_label(4), "…（其余 4 项）");
+        assert!(
+            menu_20.total_dynamic_items() <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS,
+            "20-group total items {} exceeded 400",
+            menu_20.total_dynamic_items()
+        );
+        for (g_idx, group) in menu_20.outbound_groups.iter().enumerate() {
+            assert!(
+                (MIN_TRAY_NODES_PER_GROUP..=MAX_TRAY_NODES_PER_GROUP).contains(&group.nodes.len()),
+                "group {g_idx} node count {} outside {}..={}",
+                group.nodes.len(),
+                MIN_TRAY_NODES_PER_GROUP,
+                MAX_TRAY_NODES_PER_GROUP
+            );
+            assert_eq!(group.omitted_nodes, 100 - group.nodes.len());
+            let expected_active = format!("g{g_idx}-node-99");
+            assert!(
+                group
+                    .nodes
+                    .iter()
+                    .any(|n| n.name == expected_active && n.active),
+                "active node {expected_active} must never be truncated"
+            );
+        }
+    }
+
+    #[test]
+    fn is_delay_only_dynamic_change_distinguishes_latency_from_structure() {
+        let profiles = make_profiles(2, 0);
+        let proxies = make_proxies(2, 5, 0);
+        let runtime = RuntimeSlice {
+            proxy_mode: ProxyMode::Rule,
+            active_profile_id: Some("p-0".into()),
+            ..RuntimeSlice::default()
+        };
+        let base = build_dynamic_menu(&runtime, &profiles, &proxies, "en-US");
+        assert!(!is_delay_only_dynamic_change(&base, &base));
+
+        let mut delay_changed = base.clone();
+        delay_changed.outbound_groups[0].nodes[0].delay_ms = Some(123);
+        assert!(is_delay_only_dynamic_change(&base, &delay_changed));
+
+        let mut selection_changed = base.clone();
+        selection_changed.outbound_groups[0].selected = Some("g0-node-1".into());
+        selection_changed.outbound_groups[0].nodes[0].active = false;
+        selection_changed.outbound_groups[0].nodes[1].active = true;
+        assert!(!is_delay_only_dynamic_change(&base, &selection_changed));
     }
 }

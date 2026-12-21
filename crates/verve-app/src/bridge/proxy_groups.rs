@@ -138,8 +138,8 @@ pub fn visible_groups_for_mode(groups: &[ProxyGroup], mode: ProxyMode) -> Vec<&P
 
 /// Selects the primary manual [`ProxyGroupKind::Select`] group for the active routing mode.
 ///
-/// Used by the system tray outbound quick-switch submenu so it tracks the first visible
-/// profile-ordered selector under Rule mode, `GLOBAL` under Global mode, and hides under Direct.
+/// Used by the Overview and Proxies views to track the first visible profile-ordered selector
+/// under Rule mode, `GLOBAL` under Global mode, and hide under Direct mode.
 #[must_use]
 pub fn select_primary_selector_group(
     groups: &[ProxyGroup],
@@ -148,6 +148,61 @@ pub fn select_primary_selector_group(
     visible_groups_for_mode(groups, mode)
         .into_iter()
         .find(|g| g.kind == ProxyGroupKind::Select)
+}
+
+/// Selects visible manual [`ProxyGroupKind::Select`] groups for the system tray outbound
+/// submenu in the active routing mode.
+///
+/// - [`ProxyMode::Direct`]: returns an empty list (hides the outbound submenu).
+/// - [`ProxyMode::Global`]: returns `[GLOBAL]` (or the first visible selector group when `GLOBAL`
+///   is absent) so Global mode stays one hop away.
+/// - [`ProxyMode::Rule`]: returns every visible non-empty `Select` group in subscription
+///   declaration order, falling back to the first visible non-empty group only when no visible
+///   `Select` group exists.
+#[must_use]
+pub fn select_tray_selector_groups(groups: &[ProxyGroup], mode: ProxyMode) -> Vec<&ProxyGroup> {
+    if mode == ProxyMode::Direct {
+        return Vec::new();
+    }
+    let visible: Vec<&ProxyGroup> = visible_groups_for_mode(groups, mode)
+        .into_iter()
+        .filter(|g| !g.all.is_empty())
+        .collect();
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    match mode {
+        ProxyMode::Direct => Vec::new(),
+        ProxyMode::Global => {
+            if let Some(global) = visible
+                .iter()
+                .copied()
+                .find(|g| g.name == GLOBAL_PROXY_GROUP)
+            {
+                vec![global]
+            } else if let Some(first_select) = visible
+                .iter()
+                .copied()
+                .find(|g| g.kind == ProxyGroupKind::Select)
+            {
+                vec![first_select]
+            } else {
+                vec![visible[0]]
+            }
+        }
+        ProxyMode::Rule => {
+            let selectors: Vec<&ProxyGroup> = visible
+                .iter()
+                .copied()
+                .filter(|g| g.kind == ProxyGroupKind::Select)
+                .collect();
+            if selectors.is_empty() {
+                vec![visible[0]]
+            } else {
+                selectors
+            }
+        }
+    }
 }
 
 /// Returns the `GLOBAL` proxy group (case-insensitive) when present in `groups`.
@@ -297,5 +352,47 @@ mod tests {
             visible_indexed_groups_for_mode_with_hidden(&groups, ProxyMode::Rule, true).len(),
             2
         );
+    }
+
+    #[test]
+    fn select_tray_selector_groups_respects_mode_visibility_and_fallback() {
+        let mut proxy = group("Proxy", ProxyGroupKind::Select, Some("HK-01"), false);
+        proxy.all = vec!["HK-01".into()];
+        let mut auto = group("Auto", ProxyGroupKind::UrlTest, Some("HK-01"), false);
+        auto.all = vec!["HK-01".into()];
+        let mut streaming = group("Streaming", ProxyGroupKind::Select, Some("JP-02"), false);
+        streaming.all = vec!["JP-02".into()];
+        let mut hidden_select = group("HiddenSel", ProxyGroupKind::Select, Some("SG-01"), true);
+        hidden_select.all = vec!["SG-01".into()];
+        let empty_select = group("EmptySel", ProxyGroupKind::Select, None, false);
+        let mut global = group("GLOBAL", ProxyGroupKind::Select, Some("Proxy"), false);
+        global.all = vec!["Proxy".into(), "DIRECT".into()];
+
+        let groups = vec![proxy, auto, streaming, hidden_select, empty_select, global];
+
+        let rule_names: Vec<&str> = select_tray_selector_groups(&groups, ProxyMode::Rule)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(rule_names, vec!["Proxy", "Streaming"]);
+
+        let global_names: Vec<&str> = select_tray_selector_groups(&groups, ProxyMode::Global)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(global_names, vec!["GLOBAL"]);
+
+        assert!(select_tray_selector_groups(&groups, ProxyMode::Direct).is_empty());
+
+        // When no visible Select group exists in Rule mode, fall back to the first visible group.
+        let mut only_auto = group("AutoOnly", ProxyGroupKind::UrlTest, Some("HK-01"), false);
+        only_auto.all = vec!["HK-01".into()];
+        let only_auto_groups = [only_auto];
+        let fallback_names: Vec<&str> =
+            select_tray_selector_groups(&only_auto_groups, ProxyMode::Rule)
+                .into_iter()
+                .map(|g| g.name.as_str())
+                .collect();
+        assert_eq!(fallback_names, vec!["AutoOnly"]);
     }
 }
