@@ -3,17 +3,16 @@
 use std::collections::{BTreeSet, HashSet};
 
 use serde_yaml_ng::{Mapping, Value};
-use verve_config::{
-    DnsConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS, ProfileSource, SyncableConfig,
-};
+use verve_config::{DnsConfig, ProfileSource, SyncableConfig};
 
 use crate::error::CoreError;
 
 use super::common::{
     ReadContext, extract_dns_yaml, extract_mixed_port_checked, extract_sniffer_mode,
     extract_tun_config, get, get_bool, get_str, get_string_or_number, get_u64, is_http_url,
-    meaningful_merge, normalize_find_process_mode_opt, normalize_locale_tag, normalize_log_level,
-    normalize_theme_mode, parse_bypass_list, parse_css_color_argb, parse_mapping, to_yaml,
+    meaningful_merge, normalize_delay_test, normalize_find_process_mode_opt, normalize_locale_tag,
+    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_css_color_argb,
+    parse_mapping, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -609,13 +608,12 @@ fn plan_gfc_preferences(
         .and_then(|g| get_str(g, "log-level"))
         .and_then(normalize_log_level);
     let unified_delay = advanced.and_then(|a| get_bool(a, "unified-delay"));
+    let tcp_concurrent = advanced.and_then(|a| get_bool(a, "tcp-concurrent"));
     let auto_close = kernel.and_then(|k| get_bool(k, "autoClose"));
-    let test_url = kernel
-        .and_then(|k| get_str(k, "testUrl"))
-        .filter(|url| is_http_url(url));
-    let timeout = kernel
-        .and_then(|k| get_u64(k, "testTimeout"))
-        .filter(|ms| *ms > 0);
+    let (test_url, timeout) = normalize_delay_test(
+        kernel.and_then(|k| get_str(k, "testUrl")),
+        kernel.and_then(|k| get_u64(k, "testTimeout")),
+    );
 
     let sniffer_mode = advanced.and_then(extract_sniffer_mode);
     let find_process_mode = advanced
@@ -624,6 +622,7 @@ fn plan_gfc_preferences(
 
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
@@ -636,10 +635,8 @@ fn plan_gfc_preferences(
             auto_close_connections: auto_close.unwrap_or(current.auto_close_connections),
             default_delay_test_url: test_url
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
-            default_delay_test_timeout_ms: timeout
-                .map_or(current.default_delay_test_timeout_ms, |ms| {
-                    ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
-                }),
+            default_delay_test_timeout_ms: timeout.unwrap_or(current.default_delay_test_timeout_ms),
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });

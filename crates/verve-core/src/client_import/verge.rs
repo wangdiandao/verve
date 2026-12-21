@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_yaml_ng::{Mapping, Value};
 use verve_config::{
-    DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MAX_SUBSCRIPTION_TIMEOUT_SECS,
-    MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_DELAY_TEST_TIMEOUT_MS, MIN_SUBSCRIPTION_TIMEOUT_SECS,
-    MIN_SYSPROXY_GUARD_INTERVAL_SECS, ProfileSource, SyncableConfig,
+    DnsConfig, HotkeysConfig, MAX_SUBSCRIPTION_TIMEOUT_SECS, MAX_SYSPROXY_GUARD_INTERVAL_SECS,
+    MIN_SUBSCRIPTION_TIMEOUT_SECS, MIN_SYSPROXY_GUARD_INTERVAL_SECS, ProfileSource, SyncableConfig,
 };
 
 use crate::error::CoreError;
@@ -15,9 +14,9 @@ use super::common::{
     HotkeyTarget, ReadContext, apply_hotkey_bindings, build_profile_merge, deep_merge_mappings,
     extract_dns_yaml, extract_hotkey_shortcut, extract_mixed_port_checked, extract_sniffer_mode,
     extract_tun_config, get, get_bool, get_str, get_string_or_number, get_u64, is_http_url,
-    meaningful_merge, meaningful_script, normalize_find_process_mode_opt, normalize_locale_tag,
-    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_css_color_argb,
-    parse_hex_rgb, parse_mapping, string_list, to_yaml,
+    meaningful_merge, meaningful_script, normalize_delay_test, normalize_find_process_mode_opt,
+    normalize_locale_tag, normalize_log_level, normalize_theme_mode, parse_bypass_list,
+    parse_css_color_argb, parse_hex_rgb, parse_mapping, string_list, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -463,14 +462,18 @@ fn plan_cvr_preferences(
 
     let log_level = get_str(config, "log-level").and_then(normalize_log_level);
     let unified_delay = get_bool(config, "unified-delay");
+    let tcp_concurrent = get_bool(config, "tcp-concurrent");
     let auto_close = get_bool(verge, "auto_close_connection");
-    let test_url = get_str(verge, "default_latency_test").filter(|url| is_http_url(url));
-    let timeout = get_u64(verge, "default_latency_timeout").filter(|ms| *ms > 0);
+    let (test_url, timeout) = normalize_delay_test(
+        get_str(verge, "default_latency_test"),
+        get_u64(verge, "default_latency_timeout"),
+    );
     let sniffer_mode = extract_sniffer_mode(config);
     let find_process_mode =
         get_str(config, "find-process-mode").and_then(normalize_find_process_mode_opt);
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
@@ -483,10 +486,8 @@ fn plan_cvr_preferences(
             auto_close_connections: auto_close.unwrap_or(current.auto_close_connections),
             default_delay_test_url: test_url
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
-            default_delay_test_timeout_ms: timeout
-                .map_or(current.default_delay_test_timeout_ms, |ms| {
-                    ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
-                }),
+            default_delay_test_timeout_ms: timeout.unwrap_or(current.default_delay_test_timeout_ms),
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });
@@ -788,13 +789,15 @@ fn plan_clash_verge_preferences(
 
     let log_level = get_str(config, "log-level").and_then(normalize_log_level);
     let unified_delay = get_bool(config, "unified-delay");
+    let tcp_concurrent = get_bool(config, "tcp-concurrent");
     let auto_close = get_bool(verge, "auto_close_connection");
-    let test_url = get_str(verge, "default_latency_test").filter(|url| is_http_url(url));
+    let (test_url, _) = normalize_delay_test(get_str(verge, "default_latency_test"), None);
     let sniffer_mode = extract_sniffer_mode(config);
     let find_process_mode =
         get_str(config, "find-process-mode").and_then(normalize_find_process_mode_opt);
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || sniffer_mode.is_some()
@@ -808,6 +811,7 @@ fn plan_clash_verge_preferences(
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
             // Original Clash Verge does not have `default_latency_timeout`.
             default_delay_test_timeout_ms: current.default_delay_test_timeout_ms,
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });
@@ -1646,11 +1650,15 @@ fn plan_nyanpasu_preferences(
     let unified_delay = overrides
         .and_then(|m| get_manageable_bool(m, "unified-delay"))
         .or_else(|| get_manageable_bool(clash_cfg, "unified-delay"));
+    let tcp_concurrent = overrides
+        .and_then(|m| get_manageable_bool(m, "tcp-concurrent"))
+        .or_else(|| get_manageable_bool(clash_cfg, "tcp-concurrent"));
     let auto_close = extract_nyanpasu_v2_auto_close(clash_cfg, app_cfg);
-    let test_url = get_str(app_cfg, "default_latency_test").filter(|url| is_http_url(url));
-    let timeout = get_u64(app_cfg, "default_latency_timeout_ms")
-        .or_else(|| get_u64(app_cfg, "default_latency_timeout"))
-        .filter(|ms| *ms > 0);
+    let (test_url, timeout) = normalize_delay_test(
+        get_str(app_cfg, "default_latency_test"),
+        get_u64(app_cfg, "default_latency_timeout_ms")
+            .or_else(|| get_u64(app_cfg, "default_latency_timeout")),
+    );
     let sniffer_mode = overrides
         .and_then(extract_sniffer_mode)
         .or_else(|| extract_sniffer_mode(clash_cfg));
@@ -1661,6 +1669,7 @@ fn plan_nyanpasu_preferences(
 
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
@@ -1673,10 +1682,8 @@ fn plan_nyanpasu_preferences(
             auto_close_connections: auto_close.unwrap_or(current.auto_close_connections),
             default_delay_test_url: test_url
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
-            default_delay_test_timeout_ms: timeout
-                .map_or(current.default_delay_test_timeout_ms, |ms| {
-                    ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
-                }),
+            default_delay_test_timeout_ms: timeout.unwrap_or(current.default_delay_test_timeout_ms),
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });

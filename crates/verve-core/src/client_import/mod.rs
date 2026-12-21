@@ -483,6 +483,9 @@ pub struct ClientKernelPlan {
     pub default_delay_test_url: String,
     /// Latency test timeout in milliseconds.
     pub default_delay_test_timeout_ms: u64,
+    /// Optional Mihomo `tcp-concurrent` override; `None` preserves Verve's current setting (`true` by default).
+    #[serde(default)]
+    pub tcp_concurrent: Option<bool>,
     /// Optional domain sniffing policy (`auto`, `on`, or `off`); `None` preserves Verve's current setting.
     #[serde(default)]
     pub sniffer_mode: Option<SnifferMode>,

@@ -1822,3 +1822,168 @@ async fn cvr_imports_sniffer_mode_and_find_process_mode_and_applies_via_coordina
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn verge_family_imports_tcp_concurrent_and_preserves_delay_defaults() {
+    use verve_config::{DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
+
+    // 1. CVR: explicit `tcp-concurrent: false` + custom delay URL/timeout are imported & applied.
+    let cvr_custom = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cvr_custom.path().join("verge.yaml"),
+        "default_latency_test: https://probe.example.test/204\ndefault_latency_timeout: 3200\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cvr_custom.path().join("config.yaml"),
+        "tcp-concurrent: false\n",
+    )
+    .unwrap();
+    std::fs::write(cvr_custom.path().join("profiles.yaml"), "items: []\n").unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let mut handle = spawn(data.path(), false);
+    assert!(
+        handle.snapshot().settings.syncable.tcp_concurrent,
+        "Verve defaults tcp_concurrent to true"
+    );
+
+    let plan = handle
+        .bus()
+        .plan_client_import(
+            ImportClient::ClashVergeRev,
+            Some(cvr_custom.path().to_path_buf()),
+        )
+        .await
+        .expect("plan CVR custom tcp-concurrent & delay");
+    let kernel = plan
+        .preferences
+        .as_ref()
+        .and_then(|prefs| prefs.kernel.as_ref())
+        .expect("kernel plan");
+    assert_eq!(kernel.tcp_concurrent, Some(false));
+    assert_eq!(
+        kernel.default_delay_test_url,
+        "https://probe.example.test/204"
+    );
+    assert_eq!(kernel.default_delay_test_timeout_ms, 3200);
+
+    handle
+        .bus()
+        .apply_client_import(plan, BTreeSet::from([ClientImportPart::Preferences]))
+        .await
+        .expect("apply CVR custom preferences");
+    let applied = handle.snapshot().settings.syncable.clone();
+    assert!(!applied.tcp_concurrent);
+    assert_eq!(
+        applied.default_delay_test_url,
+        "https://probe.example.test/204"
+    );
+    assert_eq!(applied.default_delay_test_timeout_ms, 3200);
+    handle.shutdown().await.unwrap();
+
+    // 2. CVR with omitted `tcp-concurrent` and untouched source delay defaults (`gstatic` + `5000ms`):
+    //    preserves Verve's defaults (`tcp_concurrent = true`, `http://cp.cloudflare.com/generate_204`,
+    //    `10000 ms`) and does not emit a spurious kernel plan when no other kernel settings exist.
+    let cvr_defaults = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cvr_defaults.path().join("verge.yaml"),
+        "default_latency_test: https://www.gstatic.com/generate_204\ndefault_latency_timeout: 5000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cvr_defaults.path().join("config.yaml"),
+        "allow-lan: false\n",
+    )
+    .unwrap();
+    std::fs::write(cvr_defaults.path().join("profiles.yaml"), "items: []\n").unwrap();
+
+    let fresh_data = tempfile::tempdir().unwrap();
+    let mut fresh = spawn(fresh_data.path(), false);
+    let default_plan = fresh
+        .bus()
+        .plan_client_import(
+            ImportClient::ClashVergeRev,
+            Some(cvr_defaults.path().to_path_buf()),
+        )
+        .await
+        .expect("plan CVR defaults");
+    assert!(
+        default_plan
+            .preferences
+            .as_ref()
+            .and_then(|prefs| prefs.kernel.as_ref())
+            .is_none(),
+        "untouched source delay defaults alone must not create a kernel plan"
+    );
+
+    // 3. Original Clash Verge with `tcp-concurrent: false` and source-default delay URL:
+    let verge_src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        verge_src.path().join("verge.yaml"),
+        "default_latency_test: https://cp.cloudflare.com/generate_204\n",
+    )
+    .unwrap();
+    std::fs::write(
+        verge_src.path().join("config.yaml"),
+        "tcp-concurrent: false\n",
+    )
+    .unwrap();
+    std::fs::write(verge_src.path().join("profiles.yaml"), "items: []\n").unwrap();
+
+    let verge_plan = fresh
+        .bus()
+        .plan_client_import(
+            ImportClient::ClashVerge,
+            Some(verge_src.path().to_path_buf()),
+        )
+        .await
+        .expect("plan Clash Verge");
+    let verge_kernel = verge_plan
+        .preferences
+        .as_ref()
+        .and_then(|prefs| prefs.kernel.as_ref())
+        .expect("Clash Verge kernel plan");
+    assert_eq!(verge_kernel.tcp_concurrent, Some(false));
+    assert_eq!(verge_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        verge_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+
+    // 4. Clash Nyanpasu v2 manageable `tcp-concurrent` + built-in `5000ms` timeout preserved:
+    let nyan_src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        nyan_src.path().join("application.yaml"),
+        "default_latency_test: http://www.gstatic.com/generate_204\ndefault_latency_timeout_ms: 5000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nyan_src.path().join("clash-config.yaml"),
+        "overrides:\n  tcp-concurrent:\n    type: nyanpasu\n    value: false\n",
+    )
+    .unwrap();
+    std::fs::write(nyan_src.path().join("profiles.yaml"), "items: []\n").unwrap();
+
+    let nyan_plan = fresh
+        .bus()
+        .plan_client_import(
+            ImportClient::ClashNyanpasu,
+            Some(nyan_src.path().to_path_buf()),
+        )
+        .await
+        .expect("plan Nyanpasu v2");
+    let nyan_kernel = nyan_plan
+        .preferences
+        .as_ref()
+        .and_then(|prefs| prefs.kernel.as_ref())
+        .expect("Nyanpasu kernel plan");
+    assert_eq!(nyan_kernel.tcp_concurrent, Some(false));
+    assert_eq!(nyan_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        nyan_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+
+    fresh.shutdown().await.unwrap();
+}

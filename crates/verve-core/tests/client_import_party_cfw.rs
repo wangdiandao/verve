@@ -521,7 +521,8 @@ async fn clash_party_plan_and_apply_covers_overrides_rules_age_and_settings() {
     assert!(kernel.unified_delay && kernel.auto_close_connections);
     assert_eq!(
         kernel.default_delay_test_url,
-        "https://cp.cloudflare.com/generate_204"
+        verve_config::DEFAULT_DELAY_TEST_URL,
+        "known source default https://cp.cloudflare.com/generate_204 preserves Verve default"
     );
     assert_eq!(kernel.default_delay_test_timeout_ms, 2500);
 
@@ -1190,5 +1191,135 @@ fn cfw_resolves_sibling_cfw_settings_and_clash_win_config() {
     assert_eq!(
         plan.preferences.as_ref().unwrap().locale.as_deref(),
         Some("en-US")
+    );
+}
+
+#[tokio::test]
+async fn party_sparkle_and_cfw_import_tcp_concurrent_auto_close_and_normalize_delay() {
+    use verve_config::{DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, SnifferMode};
+
+    // 1. Clash Party: `tcp-concurrent: false`, `autoCloseConnection: false`, `controlSniff: true`,
+    //    source-default `delayTestUrl` (`gstatic`) + `delayTestTimeout: 5000` keep Verve defaults.
+    let party_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        party_dir.path().join("mihomo.yaml"),
+        "tcp-concurrent: false\nsniffer:\n  enable: false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        party_dir.path().join("config.yaml"),
+        "autoCloseConnection: false\ncontrolSniff: true\ndelayTestUrl: https://www.gstatic.com/generate_204\ndelayTestTimeout: 5000\n",
+    )
+    .unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let mut handle = spawn(data.path(), "party-kernel-parity-test");
+    let party_plan = handle
+        .bus()
+        .plan_client_import(
+            ImportClient::ClashParty,
+            Some(party_dir.path().to_path_buf()),
+        )
+        .await
+        .expect("plan Clash Party");
+    let party_kernel = party_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("Clash Party kernel plan");
+    assert_eq!(party_kernel.tcp_concurrent, Some(false));
+    assert!(!party_kernel.auto_close_connections);
+    assert_eq!(party_kernel.sniffer_mode, Some(SnifferMode::Off));
+    assert_eq!(party_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        party_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+    assert!(
+        !party_plan.notes.iter().any(|note| matches!(
+            note,
+            ClientImportNote::SettingsIgnored(keys) if keys.iter().any(|k| k == "controlSniff")
+        )),
+        "controlSniff is mapped to sniffer_mode and must not be reported as ignored: {:?}",
+        party_plan.notes
+    );
+
+    handle
+        .bus()
+        .apply_client_import(party_plan, BTreeSet::from([ClientImportPart::Preferences]))
+        .await
+        .expect("apply Clash Party preferences");
+    let applied = handle.snapshot().settings.syncable.clone();
+    assert!(!applied.tcp_concurrent);
+    assert!(!applied.auto_close_connections);
+    assert_eq!(applied.sniffer_mode, Some(SnifferMode::Off));
+    assert_eq!(applied.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        applied.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+    handle.shutdown().await.unwrap();
+
+    // 2. Sparkle: `tcp-concurrent: true`, `autoCloseConnection: false`, and custom delay URL/timeout.
+    let sparkle_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        sparkle_dir.path().join("mihomo.yaml"),
+        "tcp-concurrent: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sparkle_dir.path().join("config.yaml"),
+        "autoCloseConnection: false\ndelayTestUrl: https://sparkle.probe.test/204\ndelayTestTimeout: 4200\n",
+    )
+    .unwrap();
+
+    let current = SyncableConfig::default();
+    let sparkle_plan = read_client_import_plan(
+        ImportClient::Sparkle,
+        sparkle_dir.path(),
+        &current,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("plan Sparkle");
+    let sparkle_kernel = sparkle_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("Sparkle kernel plan");
+    assert_eq!(sparkle_kernel.tcp_concurrent, Some(true));
+    assert!(!sparkle_kernel.auto_close_connections);
+    assert_eq!(
+        sparkle_kernel.default_delay_test_url,
+        "https://sparkle.probe.test/204"
+    );
+    assert_eq!(sparkle_kernel.default_delay_test_timeout_ms, 4200);
+
+    // 3. CFW: `tcp-concurrent: false` from `mixinText` fallback + built-in `5000 ms` / `gstatic` kept default.
+    let cfw_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(cfw_dir.path().join("profiles")).unwrap();
+    std::fs::write(
+        cfw_dir.path().join("cfw-settings.yaml"),
+        "latencyUrl: http://www.gstatic.com/generate_204\nlatencyTimeout: 5000\nmixinType: 0\nmixinText: |\n  mixin:\n    tcp-concurrent: false\n",
+    )
+    .unwrap();
+    let cfw_plan = read_client_import_plan(
+        ImportClient::ClashForWindows,
+        cfw_dir.path(),
+        &current,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("plan CFW mixin tcp-concurrent");
+    let cfw_kernel = cfw_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("CFW kernel plan");
+    assert_eq!(cfw_kernel.tcp_concurrent, Some(false));
+    assert_eq!(cfw_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        cfw_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
     );
 }
