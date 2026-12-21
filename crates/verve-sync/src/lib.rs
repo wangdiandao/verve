@@ -8,6 +8,7 @@
 mod archive;
 mod local;
 mod memory;
+mod safety_snapshot;
 mod webdav;
 
 use std::future::Future;
@@ -21,8 +22,16 @@ pub use archive::{
     KEEP_AUTO_SNAPSHOTS, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, create_encrypted_archive,
     create_encrypted_archive_with_fingerprint, create_encrypted_archive_with_params,
     export_encrypted_archive_to_file, is_auto_snapshot_id, restore_encrypted_archive,
-    restore_encrypted_archive_from_file, select_auto_snapshots_to_prune, sha256_hex,
+    restore_encrypted_archive_from_file, restore_encrypted_archive_from_file_with_safety_snapshot,
+    restore_encrypted_archive_with_safety_snapshot, select_auto_snapshots_to_prune, sha256_hex,
     syncable_fingerprint, validate_snapshot_id,
+};
+pub use safety_snapshot::{
+    IMPORT_SNAPSHOT_PREFIX, KEEP_LOCAL_SAFETY_SNAPSHOTS_PER_KIND, LocalSafetySnapshot,
+    LocalSafetySnapshotKind, PRE_RESTORE_SNAPSHOT_PREFIX, classify_local_safety_snapshot_id,
+    create_local_safety_snapshot, create_local_safety_snapshot_at, list_local_safety_snapshots,
+    prune_local_safety_snapshots, prune_local_safety_snapshots_for_kind,
+    restore_local_safety_snapshot, restore_plain_snapshot_dir,
 };
 /// Fuzzing entry points (enabled only by the `fuzzing` feature used by `fuzz/`).
 #[cfg(feature = "fuzzing")]

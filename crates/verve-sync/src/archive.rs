@@ -43,8 +43,8 @@ const MIN_KDF_MEMORY_KIB: u32 = 8;
 const MAX_KDF_ITERATIONS: u32 = 16;
 const MAX_KDF_PARALLELISM: u32 = 16;
 
-const MAX_ARCHIVE_ENTRIES: usize = 1_024;
-const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 1_024;
+pub(crate) const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
 /// Maximum encrypted backup archive file size accepted by [`restore_encrypted_archive_from_file`] (`64 MiB`).
 pub const MAX_ENCRYPTED_ARCHIVE_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -373,13 +373,17 @@ pub fn create_encrypted_archive_with_fingerprint(
     Ok((archive, meta, fingerprint))
 }
 
-/// Decrypts, validates, and atomically restores an encrypted Verve syncable backup archive
-/// into `manager`, leaving `local.toml`, `state.db`, `runtime/`, and `logs/` untouched.
-pub fn restore_encrypted_archive(
+struct ValidatedEncryptedArchive {
+    restored: SyncableConfig,
+    profiles: BTreeMap<String, Vec<u8>>,
+    overrides: BTreeMap<String, Vec<u8>>,
+}
+
+fn decode_and_validate_encrypted_archive(
     manager: &ConfigManager,
     archive: &[u8],
     passphrase: &str,
-) -> Result<SyncableConfig, SyncError> {
+) -> Result<ValidatedEncryptedArchive, SyncError> {
     if manager.is_read_only(SchemaDomain::Syncable) {
         return Err(SyncError::InvalidConfig(
             "syncable configuration is read-only (written by a newer Verve version); refusing to restore backup"
@@ -483,6 +487,26 @@ pub fn restore_encrypted_archive(
         }
     }
 
+    Ok(ValidatedEncryptedArchive {
+        restored,
+        profiles,
+        overrides,
+    })
+}
+
+/// Decrypts, validates, and atomically restores an encrypted Verve syncable backup archive
+/// into `manager`, leaving `local.toml`, `state.db`, `runtime/`, and `logs/` untouched.
+pub fn restore_encrypted_archive(
+    manager: &ConfigManager,
+    archive: &[u8],
+    passphrase: &str,
+) -> Result<SyncableConfig, SyncError> {
+    let ValidatedEncryptedArchive {
+        restored,
+        profiles,
+        overrides,
+    } = decode_and_validate_encrypted_archive(manager, archive, passphrase)?;
+
     // Snapshot existing profiles/ and overrides/ before mutating disk, write restored files,
     // commit settings.toml, and roll back on any failure so existing user data is never lost.
     apply_restore_files_and_commit(manager, &profiles, &overrides, || {
@@ -491,6 +515,42 @@ pub fn restore_encrypted_archive(
     })?;
 
     Ok(restored)
+}
+
+/// Decrypts and validates an encrypted Verve syncable backup archive, creates a `pre-restore-*`
+/// local safety snapshot of the current syncable domain (pruning older `pre-restore-*` snapshots
+/// beyond [`crate::KEEP_LOCAL_SAFETY_SNAPSHOTS_PER_KIND`]), and atomically restores the archive.
+///
+/// If decryption or validation fails (e.g. wrong passphrase or corrupt archive), no safety
+/// snapshot is created.
+pub fn restore_encrypted_archive_with_safety_snapshot(
+    manager: &ConfigManager,
+    archive: &[u8],
+    passphrase: &str,
+) -> Result<(SyncableConfig, crate::LocalSafetySnapshot), SyncError> {
+    let ValidatedEncryptedArchive {
+        restored,
+        profiles,
+        overrides,
+    } = decode_and_validate_encrypted_archive(manager, archive, passphrase)?;
+
+    let safety = crate::create_local_safety_snapshot(
+        manager,
+        crate::LocalSafetySnapshotKind::PreRestore,
+        None,
+    )?;
+
+    if let Err(err) = apply_restore_files_and_commit(manager, &profiles, &overrides, || {
+        manager.save_syncable(&restored)?;
+        Ok(())
+    }) {
+        // Disk was rolled back cleanly; remove the just-created safety snapshot so failed writes
+        // do not leave orphan pre-restore entries behind.
+        let _ = std::fs::remove_dir_all(manager.backups_dir().join(&safety.id));
+        return Err(err);
+    }
+
+    Ok((restored, safety))
 }
 
 fn snapshot_regular_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, SyncError> {
@@ -530,7 +590,7 @@ fn rollback_settings_file(path: &Path, previous: Option<&[u8]>) {
     }
 }
 
-fn apply_restore_files_and_commit<F>(
+pub(crate) fn apply_restore_files_and_commit<F>(
     manager: &ConfigManager,
     profiles: &BTreeMap<String, Vec<u8>>,
     overrides: &BTreeMap<String, Vec<u8>>,
@@ -720,13 +780,7 @@ pub fn export_encrypted_archive_to_file(
     Ok(meta)
 }
 
-/// Reads an encrypted backup archive from `src_path` (capped at [`MAX_ENCRYPTED_ARCHIVE_FILE_BYTES`]),
-/// decrypts it, and restores it into `manager`.
-pub fn restore_encrypted_archive_from_file(
-    manager: &ConfigManager,
-    passphrase: &str,
-    src_path: &Path,
-) -> Result<SyncableConfig, SyncError> {
+fn read_encrypted_archive_file(src_path: &Path) -> Result<Vec<u8>, SyncError> {
     let file = std::fs::File::open(src_path)?;
     if let Ok(meta) = file.metadata()
         && meta.len() > MAX_ENCRYPTED_ARCHIVE_FILE_BYTES
@@ -744,7 +798,30 @@ pub fn restore_encrypted_archive_from_file(
             "encrypted archive file exceeds maximum allowed size ({MAX_ENCRYPTED_ARCHIVE_FILE_BYTES} bytes)"
         )));
     }
+    Ok(bytes)
+}
+
+/// Reads an encrypted backup archive from `src_path` (capped at [`MAX_ENCRYPTED_ARCHIVE_FILE_BYTES`]),
+/// decrypts it, and restores it into `manager`.
+pub fn restore_encrypted_archive_from_file(
+    manager: &ConfigManager,
+    passphrase: &str,
+    src_path: &Path,
+) -> Result<SyncableConfig, SyncError> {
+    let bytes = read_encrypted_archive_file(src_path)?;
     restore_encrypted_archive(manager, &bytes, passphrase)
+}
+
+/// Reads an encrypted backup archive from `src_path` (capped at [`MAX_ENCRYPTED_ARCHIVE_FILE_BYTES`]),
+/// decrypts and validates it, captures a `pre-restore-*` local safety snapshot, and restores it
+/// into `manager`.
+pub fn restore_encrypted_archive_from_file_with_safety_snapshot(
+    manager: &ConfigManager,
+    passphrase: &str,
+    src_path: &Path,
+) -> Result<(SyncableConfig, crate::LocalSafetySnapshot), SyncError> {
+    let bytes = read_encrypted_archive_file(src_path)?;
+    restore_encrypted_archive_with_safety_snapshot(manager, &bytes, passphrase)
 }
 
 fn derive_key(

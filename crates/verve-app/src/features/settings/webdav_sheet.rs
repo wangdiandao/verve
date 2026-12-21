@@ -3,7 +3,8 @@
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -23,14 +24,17 @@ use crate::shell::{ConfirmDialogSpec, ShellHandle};
 
 /// Scoped side sheet displaying remote WebDAV backup snapshots with Restore & Delete controls.
 pub struct WebDavHistorySheet {
+    store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
     passphrase_input: Entity<TextFieldState>,
     snapshots: Vec<BackupMeta>,
     loading: bool,
     busy_snapshot_id: Option<String>,
+    undo_busy: bool,
     error_message: Option<String>,
     scroll: ScrollHandle,
+    _store_sub: Subscription,
 }
 
 impl WebDavHistorySheet {
@@ -59,15 +63,19 @@ impl WebDavHistorySheet {
                 )
         });
 
+        let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
         let mut sheet = Self {
+            store,
             commands,
             shell,
             passphrase_input,
             snapshots: Vec::new(),
             loading: true,
             busy_snapshot_id: None,
+            undo_busy: false,
             error_message: None,
             scroll: ScrollHandle::new(),
+            _store_sub: store_sub,
         };
         sheet.refresh(window, cx);
         sheet
@@ -230,11 +238,52 @@ impl WebDavHistorySheet {
             })
             .detach();
     }
+    fn execute_undo_restore(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo_busy {
+            return;
+        }
+        self.undo_busy = true;
+        self.error_message = None;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_restore_local_safety_snapshot(id).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.undo_busy = false;
+                        match res {
+                            Ok(()) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.safety_snapshots.undo_done_toast"
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.error_message = Some(crate::i18n::localize_core_error(&err));
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
 }
 
 impl Render for WebDavHistorySheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let undo_snapshot = self
+            .store
+            .read(cx)
+            .runtime()
+            .latest_undo_restore_snapshot
+            .clone();
         let refresh_view = cx.weak_entity();
         let refresh_busy = self.loading;
         let refresh_btn = Button::tonal(
@@ -413,6 +462,35 @@ impl Render for WebDavHistorySheet {
                 .into_any_element()
         };
 
+        let undo_banner = undo_snapshot.map(|snap| {
+            let undo_view = cx.weak_entity();
+            let snap_id = snap.id;
+            let undo_btn = Button::tonal(
+                "webdav-history-undo-restore",
+                rust_i18n::t!("settings.maintenance.safety_snapshots.undo_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::UNDO))
+            .loading(self.undo_busy)
+            .on_activate(move |window, cx| {
+                let _ = undo_view.update(cx, |this, cx| {
+                    this.execute_undo_restore(snap_id.clone(), window, cx);
+                });
+            });
+            let time_str = format_unix_datetime(snap.created_at_unix_secs as i64);
+            tonal_banner(
+                "webdav-history-undo-banner",
+                rust_i18n::t!(
+                    "settings.maintenance.safety_snapshots.undo_ready_banner",
+                    time = time_str.as_str()
+                )
+                .into_owned(),
+                SemanticTone::Info,
+            )
+            .icon(symbol_icon(Symbol::HISTORY))
+            .actions_content(undo_btn)
+        });
+
         div()
             .id("settings-webdav-history-sheet")
             .size_full()
@@ -420,6 +498,7 @@ impl Render for WebDavHistorySheet {
             .flex_col()
             .gap(px(12.0))
             .child(header)
+            .when_some(undo_banner, |el, banner| el.child(banner))
             .child(SegmentedGroup::new().row(SegmentedRow::new().child(passphrase_field)))
             .when_some(self.error_message.clone(), |el, msg| {
                 el.child(

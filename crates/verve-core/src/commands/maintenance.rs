@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use tokio::sync::oneshot;
 use verve_config::WebDavConfig;
-use verve_sync::BackupMeta;
+use verve_sync::{BackupMeta, LocalSafetySnapshot};
 
 use crate::client_import::{ClientImportPart, ClientImportPlan, ClientImportReport, ImportClient};
 use crate::commands::{AppCommand, AppDirectories, CommandBus};
@@ -36,6 +36,20 @@ pub enum MaintenanceCommand {
         src_path: PathBuf,
         /// Decryption passphrase.
         passphrase: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Lists managed automatic local safety snapshots (`pre-restore-*` and `import-*`) under
+    /// `backups/`, sorted newest-first.
+    ListLocalSafetySnapshots {
+        /// Optional reply channel receiving available [`LocalSafetySnapshot`] entries.
+        reply: Option<oneshot::Sender<Result<Vec<LocalSafetySnapshot>, CoreError>>>,
+    },
+    /// Restores a managed local safety snapshot by `id` (for one-click Undo Restore or reverting
+    /// a multi-client import) without creating another recursive `pre-restore-*` snapshot.
+    RestoreLocalSafetySnapshot {
+        /// Snapshot directory identifier under `backups/`.
+        id: String,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -226,6 +240,32 @@ impl CommandBus {
             AppCommand::Maintenance(MaintenanceCommand::RestoreLocalBackup {
                 src_path: src_path.into(),
                 passphrase: passphrase.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Lists managed automatic local safety snapshots (`pre-restore-*` and `import-*`) sorted
+    /// newest-first.
+    pub async fn list_local_safety_snapshots(&self) -> Result<Vec<LocalSafetySnapshot>, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::ListLocalSafetySnapshots {
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Restores a managed local safety snapshot by `id` (e.g. for one-click Undo Restore)
+    /// without generating a recursive `pre-restore-*` snapshot.
+    pub async fn restore_local_safety_snapshot(
+        &self,
+        id: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::RestoreLocalSafetySnapshot {
+                id: id.into(),
                 reply: Some(reply),
             })
         })

@@ -13,6 +13,7 @@ use verve_kernel::{
     ProxyNode, ProxyProviderInfo, RuleEntry, RuleProviderInfo, TrafficSample,
 };
 use verve_kernel_mihomo::MihomoBinaryResolution;
+use verve_sync::LocalSafetySnapshot;
 
 use crate::error::{CoreError, TunUnavailableReason};
 use crate::exit_ip::ExitIpInfo;
@@ -613,6 +614,10 @@ pub struct RuntimeSlice {
     /// In-memory projection of the most recent WebDAV sync / backup outcome and retry schedule.
     #[serde(default)]
     pub webdav_sync_status: Option<WebDavSyncStatus>,
+    /// Most recent `pre-restore-*` local safety snapshot available for one-click Undo Restore
+    /// (in-memory projection hydrated from `backups/` at startup and updated after restores).
+    #[serde(default)]
+    pub latest_undo_restore_snapshot: Option<LocalSafetySnapshot>,
     /// Most recent on-demand egress IP lookup result and staleness flag (in-memory only).
     #[serde(default)]
     pub exit_ip: Option<ExitIpState>,
@@ -927,6 +932,7 @@ impl Default for RuntimeSlice {
             geo_data: GeoDataState::Idle,
             webdav_backing_up: false,
             webdav_sync_status: None,
+            latest_undo_restore_snapshot: None,
             exit_ip: None,
             exit_ip_loading: false,
             exit_ip_error: None,
