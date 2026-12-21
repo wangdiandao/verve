@@ -1976,6 +1976,7 @@ pub enum TonalPillTone {
 /// Compact M3 Expressive tonal pill tag with crisp `>= 12px` [`TypeRole::LabelMedium`] typography.
 #[derive(IntoElement)]
 pub struct TonalPill {
+    id: Option<ElementId>,
     label: SharedString,
     tone: TonalPillTone,
     leading_dot: bool,
@@ -1986,11 +1987,18 @@ impl TonalPill {
     /// Creates a neutral [`TonalPill`] displaying `label`.
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
+            id: None,
             label: label.into(),
             tone: TonalPillTone::Neutral,
             leading_dot: false,
             leading_icon: None,
         }
+    }
+
+    /// Assigns a stable [`ElementId`] so UI tests and accessibility helpers can inspect this pill.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Sets the semantic tonal palette.
@@ -2072,11 +2080,20 @@ impl RenderOnce for TonalPill {
             pill = pill.child(div().size(px(6.0)).rounded_full().bg(dot));
         }
 
-        pill.child(
+        let pill = pill.child(
             Text::label_medium(self.label)
                 .emphasized(true)
                 .color_override(fg),
-        )
+        );
+
+        if let Some(id) = self.id {
+            let pill = pill.id(id);
+            #[cfg(any(test, feature = "test-support"))]
+            return pill.test_support().into_any_element();
+            #[cfg(not(any(test, feature = "test-support")))]
+            return pill.into_any_element();
+        }
+        pill.into_any_element()
     }
 }
 

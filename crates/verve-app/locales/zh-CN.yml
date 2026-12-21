@@ -829,9 +829,11 @@ settings:
     clear_all: "清空全部"
     saved_toast: "全局快捷键已更新"
     partial_conflict_toast: "快捷键已保存，但存在 %{count} 项冲突"
+    startup_registration_failed_toast: "启动时有 %{count} 个全局快捷键注册失败，请前往「设置 → 常规」查看"
     cleared_toast: "已清空全部全局快捷键"
     conflict_windows_reserved: "系统保留快捷键"
     conflict_ime: "输入法冲突"
+    conflict_in_app: "与应用内快捷键冲突"
   external_controller:
     title: "高级：外部 TCP 控制器"
     status_enabled: "已启用"

@@ -48,7 +48,11 @@ const ALL_HOTKEY_ACTIONS: [HotkeyAction; 5] = [
 /// or keys not supported by [`verve_core::sys::HotkeySpec`].
 #[must_use]
 pub fn format_recorded_hotkey(keystroke: &Keystroke) -> Option<String> {
-    let raw_key = keystroke.key.trim();
+    let raw_key = if keystroke.key == " " {
+        " "
+    } else {
+        keystroke.key.trim()
+    };
     if raw_key.is_empty() {
         return None;
     }
@@ -132,6 +136,7 @@ fn format_primary_hotkey_token(raw_key: &str, lower: &str) -> Option<String> {
 
     if let Some(rest) = lower.strip_prefix('f')
         && !rest.is_empty()
+        && !rest.starts_with('0')
         && rest.bytes().all(|b| b.is_ascii_digit())
     {
         return rest
@@ -158,6 +163,7 @@ fn format_primary_hotkey_token(raw_key: &str, lower: &str) -> Option<String> {
         "right" | "arrowright" => Some("Right".to_owned()),
         "minus" | "hyphen" => Some("Minus".to_owned()),
         "equal" | "equals" => Some("Equal".to_owned()),
+        "plus" => Some("Plus".to_owned()),
         "bracketleft" | "lbracket" => Some("BracketLeft".to_owned()),
         "bracketright" | "rbracket" => Some("BracketRight".to_owned()),
         "backslash" => Some("Backslash".to_owned()),
@@ -302,6 +308,11 @@ impl GeneralSectionState {
                     hotkey_value_in_config(&syncable.hotkeys, action).to_owned(),
                 );
             }
+            self.hotkey_action_errors.clear();
+            for err in &settings.hotkey_registration_errors {
+                self.hotkey_action_errors
+                    .insert(err.action, err.message.clone());
+            }
 
             let subs = vec![cx.subscribe_in(
                 &seed_color_picker,
@@ -345,6 +356,16 @@ impl GeneralSectionState {
                         action,
                         hotkey_value_in_config(&syncable.hotkeys, action).to_owned(),
                     );
+                    if let Some(err) = settings
+                        .hotkey_registration_errors
+                        .iter()
+                        .find(|err| err.action == action)
+                    {
+                        self.hotkey_action_errors
+                            .insert(action, err.message.clone());
+                    } else {
+                        self.hotkey_action_errors.remove(&action);
+                    }
                 }
             }
             self.synced_revision = settings.revision;
@@ -377,12 +398,18 @@ impl SettingsView {
         self.general.clear_dirty();
         self.general.recording_action = None;
         self.general.hotkeys_form_error = None;
+        let settings = self.store.read(cx).settings().clone();
         self.general.hotkey_action_errors.clear();
-        let hotkeys = self.store.read(cx).settings().syncable.hotkeys.clone();
+        for err in &settings.hotkey_registration_errors {
+            self.general
+                .hotkey_action_errors
+                .insert(err.action, err.message.clone());
+        }
+        let hotkeys = &settings.syncable.hotkeys;
         for action in ALL_HOTKEY_ACTIONS {
             self.general
                 .hotkey_drafts
-                .insert(action, hotkey_value_in_config(&hotkeys, action).to_owned());
+                .insert(action, hotkey_value_in_config(hotkeys, action).to_owned());
         }
         cx.notify();
     }
@@ -1195,7 +1222,10 @@ impl SettingsView {
                         .color(ColorRole::OnSurface),
                 );
             if let Some(err) = action_error {
-                label_col = label_col.child(validation_error_pill(err));
+                label_col = label_col.child(
+                    validation_error_pill(err)
+                        .id(SharedString::from(format!("settings-hotkey-error-{slug}"))),
+                );
             } else if !draft.is_empty()
                 && let Ok(spec) = HotkeySpec::parse(&draft)
                 && let Some(warning) = spec.conflict_warning()
@@ -1207,18 +1237,17 @@ impl SettingsView {
                     HotkeyConflictWarning::ImeShortcut(_) => {
                         rust_i18n::t!("settings.hotkeys.conflict_ime").into_owned()
                     }
+                    HotkeyConflictWarning::InAppShortcut(_) => {
+                        rust_i18n::t!("settings.hotkeys.conflict_in_app").into_owned()
+                    }
                 };
                 label_col = label_col.child(
-                    div()
+                    TonalPill::new(warning_label)
                         .id(SharedString::from(format!(
                             "settings-hotkey-conflict-{slug}"
                         )))
-                        .flex_none()
-                        .child(
-                            TonalPill::new(warning_label)
-                                .tone(TonalPillTone::Warning)
-                                .leading_icon(symbol_icon(Symbol::WARNING).size(px(13.0))),
-                        ),
+                        .tone(TonalPillTone::Warning)
+                        .leading_icon(symbol_icon(Symbol::WARNING).size(px(13.0))),
                 );
             }
 
@@ -1384,6 +1413,10 @@ mod tests {
                 Some("Ctrl+Shift+Up"),
             ),
             (ks("-", true, true, false, false), Some("Ctrl+Alt+Minus")),
+            (ks("+", true, false, false, false), Some("Ctrl+Plus")),
+            (ks("plus", true, true, false, false), Some("Ctrl+Alt+Plus")),
+            (ks("f13", true, false, false, false), Some("Ctrl+F13")),
+            (ks("f24", true, false, true, false), Some("Ctrl+Shift+F24")),
         ];
         for (input, expected) in cases {
             let formatted = format_recorded_hotkey(&input);
@@ -1394,6 +1427,102 @@ mod tests {
                     "formatted hotkey `{s}` must be accepted by HotkeySpec::parse"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_recorder_token_passes_both_hotkey_spec_and_hotkeys_config_validation() {
+        let mut raw_keys: Vec<String> = Vec::new();
+        raw_keys.extend(('a'..='z').map(|c| c.to_string()));
+        raw_keys.extend(('0'..='9').map(|c| c.to_string()));
+        raw_keys.extend((1u8..=24).map(|n| format!("f{n}")));
+        raw_keys.extend(
+            [
+                " ",
+                "space",
+                "spacebar",
+                "tab",
+                "enter",
+                "return",
+                "backspace",
+                "bs",
+                "delete",
+                "del",
+                "insert",
+                "ins",
+                "home",
+                "end",
+                "pageup",
+                "pgup",
+                "pagedown",
+                "pgdn",
+                "pgdown",
+                "up",
+                "arrowup",
+                "down",
+                "arrowdown",
+                "left",
+                "arrowleft",
+                "right",
+                "arrowright",
+                "-",
+                "minus",
+                "hyphen",
+                "=",
+                "equal",
+                "equals",
+                "+",
+                "plus",
+                "[",
+                "bracketleft",
+                "lbracket",
+                "]",
+                "bracketright",
+                "rbracket",
+                "\\",
+                "backslash",
+                ";",
+                "semicolon",
+                "'",
+                "quote",
+                "apostrophe",
+                ",",
+                "comma",
+                ".",
+                "period",
+                "dot",
+                "/",
+                "slash",
+                "`",
+                "backquote",
+                "grave",
+                "tilde",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+
+        for raw in raw_keys {
+            let formatted = format_recorded_hotkey(&ks(&raw, true, true, false, false))
+                .unwrap_or_else(|| panic!("recorder should accept key token `{raw}`"));
+            let spec = HotkeySpec::parse(&formatted).unwrap_or_else(|err| {
+                panic!(
+                    "HotkeySpec::parse rejected recorder output `{formatted}` (from `{raw}`): {err}"
+                )
+            });
+            assert_eq!(spec.to_canonical_string(), formatted);
+
+            let mut cfg = HotkeysConfig {
+                enabled: true,
+                toggle_window: Some(formatted.clone()),
+                ..HotkeysConfig::default()
+            };
+            cfg.normalize_and_validate().unwrap_or_else(|err| {
+                panic!(
+                    "HotkeysConfig::normalize_and_validate rejected recorder output `{formatted}` (from `{raw}`): {err}"
+                )
+            });
+            assert_eq!(cfg.toggle_window.as_deref(), Some(formatted.as_str()));
         }
     }
 

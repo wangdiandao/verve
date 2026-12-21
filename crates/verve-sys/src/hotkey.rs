@@ -289,6 +289,7 @@ impl HotkeyKey {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix('f')
             && !rest.is_empty()
+            && !rest.starts_with('0')
             && rest.bytes().all(|b| b.is_ascii_digit())
         {
             return rest
@@ -506,7 +507,7 @@ impl fmt::Display for HotkeyKey {
     }
 }
 
-/// Advisory warning for shortcuts that collide with OS-reserved or IME bindings.
+/// Advisory warning for shortcuts that collide with OS-reserved, IME, or in-app bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyConflictWarning {
@@ -514,6 +515,8 @@ pub enum HotkeyConflictWarning {
     WindowsReserved(&'static str),
     /// Commonly bound by CJK/system Input Method Editors (for example `Ctrl+Space`, `Shift+Space`).
     ImeShortcut(&'static str),
+    /// Collides with an in-app Verve shortcut (`Ctrl+1`..`Ctrl+5`, `Ctrl+B`, `Ctrl+K`, `Ctrl+F`).
+    InAppShortcut(&'static str),
 }
 
 impl fmt::Display for HotkeyConflictWarning {
@@ -521,6 +524,7 @@ impl fmt::Display for HotkeyConflictWarning {
         match self {
             Self::WindowsReserved(reason) => write!(f, "Windows-reserved shortcut: {reason}"),
             Self::ImeShortcut(reason) => write!(f, "IME shortcut conflict: {reason}"),
+            Self::InAppShortcut(reason) => write!(f, "in-app shortcut conflict: {reason}"),
         }
     }
 }
@@ -645,8 +649,9 @@ impl HotkeySpec {
     }
 
     /// Returns an advisory warning when this shortcut collides with a well-known Windows-reserved
-    /// shortcut (`Win+L/D/E/R/V`, `Win+Tab`, `Ctrl+Alt+Delete`, etc.) or common IME toggle
-    /// (`Ctrl+Space`, `Shift+Space`, `Win+Space`).
+    /// shortcut (`Win+L/D/E/R/V`, `Win+Tab`, `Ctrl+Alt+Delete`, etc.), common IME toggle
+    /// (`Ctrl+Space`, `Shift+Space`, `Win+Space`), or Verve's own in-app shortcuts
+    /// (`Ctrl+1`..`Ctrl+5`, `Ctrl+B`, `Ctrl+K`, `Ctrl+F`).
     pub const fn conflict_warning(&self) -> Option<HotkeyConflictWarning> {
         let m = self.modifiers;
         // Windows shell reserved shortcuts (Win + single key).
@@ -710,6 +715,32 @@ impl HotkeySpec {
             return Some(HotkeyConflictWarning::ImeShortcut(
                 "Alt+Shift+Space may conflict with IME or window menu shortcuts",
             ));
+        }
+        // Verve in-app shell & search shortcuts (Ctrl + single key).
+        if m.ctrl && !m.alt && !m.meta && !m.shift {
+            match self.key {
+                HotkeyKey::Digit(1..=5) => {
+                    return Some(HotkeyConflictWarning::InAppShortcut(
+                        "Ctrl+1..5 switches navigation tabs inside Verve",
+                    ));
+                }
+                HotkeyKey::Letter('B') => {
+                    return Some(HotkeyConflictWarning::InAppShortcut(
+                        "Ctrl+B toggles the compact navigation bar inside Verve",
+                    ));
+                }
+                HotkeyKey::Letter('K') => {
+                    return Some(HotkeyConflictWarning::InAppShortcut(
+                        "Ctrl+K opens the command palette inside Verve",
+                    ));
+                }
+                HotkeyKey::Letter('F') => {
+                    return Some(HotkeyConflictWarning::InAppShortcut(
+                        "Ctrl+F focuses in-app search inside Verve",
+                    ));
+                }
+                _ => {}
+            }
         }
         None
     }
@@ -1008,10 +1039,31 @@ mod tests {
                 "expected ImeShortcut warning for {ime}"
             );
         }
-        assert_eq!(
-            HotkeySpec::parse("Ctrl+Alt+V").unwrap().conflict_warning(),
-            None
-        );
+        for in_app in [
+            "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+B", "Ctrl+K", "Ctrl+F",
+        ] {
+            let spec = HotkeySpec::parse(in_app).unwrap();
+            assert!(
+                matches!(
+                    spec.conflict_warning(),
+                    Some(HotkeyConflictWarning::InAppShortcut(_))
+                ),
+                "expected InAppShortcut warning for {in_app}"
+            );
+        }
+        for safe in [
+            "Ctrl+Alt+V",
+            "Ctrl+Shift+F",
+            "Ctrl+6",
+            "Ctrl+F13",
+            "Ctrl+Plus",
+        ] {
+            assert_eq!(
+                HotkeySpec::parse(safe).unwrap().conflict_warning(),
+                None,
+                "unexpected conflict warning for {safe}"
+            );
+        }
     }
 
     #[test]

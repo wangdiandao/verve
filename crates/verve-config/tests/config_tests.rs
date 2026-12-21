@@ -1009,6 +1009,17 @@ fn hotkeys_validation_normalization_and_conflict_detection() {
         normalize_hotkey_shortcut("ctrl+dot").unwrap(),
         "Ctrl+Period"
     );
+    assert_eq!(normalize_hotkey_shortcut("ctrl+f13").unwrap(), "Ctrl+F13");
+    assert_eq!(
+        normalize_hotkey_shortcut("ctrl+shift+f24").unwrap(),
+        "Ctrl+Shift+F24"
+    );
+    assert_eq!(normalize_hotkey_shortcut("ctrl+plus").unwrap(), "Ctrl+Plus");
+    assert_eq!(normalize_hotkey_shortcut("ctrl++").unwrap(), "Ctrl+Plus");
+    assert_eq!(
+        normalize_hotkey_shortcut("ctrl+alt++").unwrap(),
+        "Ctrl+Alt+Plus"
+    );
 
     for bad in [
         "",
@@ -1019,11 +1030,13 @@ fn hotkeys_validation_normalization_and_conflict_detection() {
         "Ctrl+A+B",
         "Ctrl++V",
         "Ctrl+",
+        "++",
+        "Ctrl+++",
         "+V",
         "Ctrl+Ctrl+V",
         "Ctrl+Control+V",
         "Ctrl+F0",
-        "Ctrl+F13",
+        "Ctrl+F25",
         "Ctrl+F01",
         "Ctrl+Esc",
         "Win+Escape",

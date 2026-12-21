@@ -82,9 +82,9 @@ impl HotkeysConfig {
 /// Rules (aligned 1:1 with `verve-sys::HotkeySpec`):
 /// - Requires at least one modifier (`Win`, `Ctrl`, `Alt`, or `Shift`).
 /// - Rejects duplicate modifiers, empty segments, and missing or multiple primary keys.
-/// - Accepts `A`–`Z`, `0`–`9`, `F1`–`F12`, navigation keys (`Space`, `Tab`, `Enter`,
+/// - Accepts `A`–`Z`, `0`–`9`, `F1`–`F24`, navigation keys (`Space`, `Tab`, `Enter`,
 ///   `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`,
-///   `Left`, `Right`), and OEM punctuation keys (`Minus`, `Equal`, `BracketLeft`,
+///   `Left`, `Right`), and OEM punctuation keys (`Minus`, `Equal`, `Plus`, `BracketLeft`,
 ///   `BracketRight`, `Backslash`, `Semicolon`, `Quote`, `Comma`, `Period`, `Slash`,
 ///   `Backquote`). `Escape` is intentionally disallowed because Windows reserves
 ///   `Ctrl+Esc` / `Alt+Esc`.
@@ -105,13 +105,29 @@ fn normalize_hotkey_shortcut_for_field(
         });
     }
 
+    // Support literal trailing `+` key syntax (e.g. `"Ctrl++"` or `"Ctrl+Alt++"`) matching
+    // `verve-sys::HotkeySpec::parse`, while still rejecting `"Ctrl++V"`, `"+V"`, or `"Ctrl+++"`.
+    let (split_part, trailing_plus) = if let Some(prefix) = trimmed.strip_suffix("++") {
+        let prefix_trimmed = prefix.trim();
+        if prefix_trimmed.is_empty() || prefix_trimmed.ends_with('+') {
+            return Err(ConfigError::InvalidField {
+                field,
+                value: raw.to_owned(),
+                reason: "hotkey shortcut contains an empty '+' segment".into(),
+            });
+        }
+        (prefix_trimmed, true)
+    } else {
+        (trimmed, false)
+    };
+
     let mut has_ctrl = false;
     let mut has_alt = false;
     let mut has_shift = false;
     let mut has_win = false;
-    let mut primary_key: Option<String> = None;
+    let mut primary_key: Option<String> = trailing_plus.then(|| "Plus".to_owned());
 
-    for segment in trimmed.split('+') {
+    for segment in split_part.split('+') {
         let token = segment.trim();
         if token.is_empty() {
             return Err(ConfigError::InvalidField {
@@ -231,7 +247,7 @@ fn normalize_primary_key(token: &str) -> Option<String> {
             && !num_str.starts_with('0')
             && num_str.bytes().all(|b| b.is_ascii_digit())
             && let Ok(num) = num_str.parse::<u8>()
-            && (1..=12).contains(&num)
+            && (1..=24).contains(&num)
         {
             return Some(format!("F{num}"));
         }
@@ -255,6 +271,7 @@ fn normalize_primary_key(token: &str) -> Option<String> {
         "right" | "arrowright" => "Right",
         "-" | "minus" | "hyphen" => "Minus",
         "=" | "equal" | "equals" => "Equal",
+        "+" | "plus" => "Plus",
         "[" | "bracketleft" | "lbracket" => "BracketLeft",
         "]" | "bracketright" | "rbracket" => "BracketRight",
         "\\" | "backslash" => "Backslash",
