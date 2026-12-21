@@ -470,8 +470,10 @@ impl AppShell {
         });
 
         let toast_rx = commands.subscribe_toasts();
+        let profile_focus_rx = commands.subscribe_profile_focus();
         let toast_commands = commands.clone();
         let snackbar_weak = snackbar_host.downgrade();
+        let weak_shell_focus = cx.weak_entity();
         let error_task = window.spawn(cx, async move |cx| {
             // Replay the latest (coalesced) notifications raised while no window was open, e.g.
             // failures of tray actions while Verve lived only in the tray.
@@ -479,17 +481,8 @@ impl AppShell {
             while let Ok(toast) = toast_rx.try_recv() {
                 backlog.push(toast);
             }
-            let mut pending: std::collections::VecDeque<ToastNotification> =
-                coalesce_toast_backlog(backlog).into();
             let mut active_error_id: Option<SnackbarId> = None;
-            loop {
-                let toast = match pending.pop_front() {
-                    Some(toast) => toast,
-                    None => match toast_rx.recv().await {
-                        Ok(toast) => toast,
-                        Err(_) => break,
-                    },
-                };
+            for toast in coalesce_toast_backlog(backlog) {
                 let updated = cx.update(|window, cx| {
                     let _ = snackbar_weak.update(cx, |host, cx| {
                         dispatch_toast_snackbar_with_commands(
@@ -503,46 +496,64 @@ impl AppShell {
                     });
                 });
                 if updated.is_err() {
-                    break;
+                    return;
+                }
+            }
+
+            // Drain any pending focus request queued before the window opened (e.g. cold-start
+            // deep-link import).
+            let mut latest_pending_focus: Option<String> = None;
+            while let Ok(profile_id) = profile_focus_rx.try_recv() {
+                latest_pending_focus = Some(profile_id);
+            }
+            if let Some(profile_id) = latest_pending_focus
+                && cx
+                    .update(|window, cx| {
+                        let _ = weak_shell_focus.update(cx, |shell, cx| {
+                            shell.navigate_to_profile(profile_id, window, cx);
+                        });
+                    })
+                    .is_err()
+            {
+                return;
+            }
+
+            // Host both MPMC receivers inside the shell-owned task so closing the window drops
+            // and cancels both listeners immediately without leaving zombie consumers behind.
+            loop {
+                tokio::select! {
+                    toast = toast_rx.recv() => {
+                        let Ok(toast) = toast else { break; };
+                        let updated = cx.update(|window, cx| {
+                            let _ = snackbar_weak.update(cx, |host, cx| {
+                                dispatch_toast_snackbar_with_commands(
+                                    host,
+                                    toast,
+                                    Some(&toast_commands),
+                                    &mut active_error_id,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                    focus = profile_focus_rx.recv() => {
+                        let Ok(profile_id) = focus else { break; };
+                        let updated = cx.update(|window, cx| {
+                            let _ = weak_shell_focus.update(cx, |shell, cx| {
+                                shell.navigate_to_profile(profile_id, window, cx);
+                            });
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
-
-        let profile_focus_rx = commands.subscribe_profile_focus();
-        let weak_shell_focus = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                // Drain any pending focus request queued before the window opened (e.g. cold-start
-                // deep-link import) and continue listening for runtime deep-links.
-                let mut latest_pending: Option<String> = None;
-                while let Ok(profile_id) = profile_focus_rx.try_recv() {
-                    latest_pending = Some(profile_id);
-                }
-                if let Some(profile_id) = latest_pending
-                    && cx
-                        .update(|window, cx| {
-                            let _ = weak_shell_focus.update(cx, |shell, cx| {
-                                shell.navigate_to_profile(profile_id, window, cx);
-                            });
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-                while let Ok(profile_id) = profile_focus_rx.recv().await {
-                    if cx
-                        .update(|window, cx| {
-                            let _ = weak_shell_focus.update(cx, |shell, cx| {
-                                shell.navigate_to_profile(profile_id, window, cx);
-                            });
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
 
         let shell = Self {
             store,

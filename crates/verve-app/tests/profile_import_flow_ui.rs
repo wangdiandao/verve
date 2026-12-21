@@ -219,7 +219,7 @@ fn deep_link_import_navigates_to_profiles_highlights_auto_activates_first_and_ha
     let opts = cx.update(|cx| default_main_window_options(cx));
     let store_c = store.clone();
     let cmds_c = commands.clone();
-    let (_window, shell) = cx.open_material_window(opts, move |window, cx| {
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
         cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
     });
     assert_eq!(
@@ -367,7 +367,50 @@ fn deep_link_import_navigates_to_profiles_highlights_auto_activates_first_and_ha
             })
         },
     );
-    let _ = second_id;
+    // 4. Close the initial window (simulating minimize-to-tray), open a fresh window, and verify
+    //    `notify_profile_focus` is deterministically delivered to the new window without any
+    //    zombie consumer from the closed window stealing MPMC messages.
+    let weak_old_shell = shell.downgrade();
+    drop(shell);
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "closed AppShell drops and cancels its listeners",
+        |_| weak_old_shell.upgrade().is_none(),
+    );
+
+    let opts2 = cx.update(|cx| default_main_window_options(cx));
+    let store_c2 = store.clone();
+    let cmds_c2 = commands.clone();
+    let (_window2, shell2) = cx.open_material_window(opts2, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c2, cmds_c2, window, cx))
+    });
+    assert_eq!(
+        cx.read(|cx| shell2.read(cx).active_route()),
+        RouteId::Overview
+    );
+
+    commands.notify_profile_focus(second_id.clone());
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "reopened window receives notify_profile_focus deterministically",
+        |cx| {
+            cx.read(|cx| {
+                let on_profiles = shell2.read(cx).active_route() == RouteId::Profiles;
+                let highlighted = shell2
+                    .read(cx)
+                    .active_profiles_view()
+                    .and_then(|v| v.read(cx).highlighted_profile_id().map(str::to_owned));
+                on_profiles && highlighted.as_deref() == Some(second_id.as_str())
+            })
+        },
+    );
+
     rt.block_on(handle.shutdown()).expect("shutdown");
 }
 
