@@ -1,0 +1,31 @@
+{
+  "diagnostics": [],
+  "skipped": [],
+  "logs": [
+    {
+      "stage": "global-merge",
+      "message": "applied global merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "global-merge",
+      "message": "ignored change to `allow-lan`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "profile-script",
+      "message": "ignored change to `mixed-port`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "quick-rules",
+      "message": "prepended 2 quick rule(s)",
+      "level": "info"
+    },
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    }
+  ]
+}
