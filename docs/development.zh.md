@@ -54,6 +54,19 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 - 通过内存/Mock 版 `ProxyKernel`、`ScriptEngine`、`BackupBackend` 确定性验证失败回滚、任务取消与边界错误路径。
 - 保持高信噪比，行为演进时及时清理过时测试夹具。
 
+### Windows 客户端资源基线
+
+使用同一台机器、同一套本地订阅和操作顺序，分别测量 Verve、FlClash、Clash Verge Rev 和 Clash Party 的发行版。每轮只运行一款客户端。记录机器、电源模式、内核版本和功能开关。分别测量窗口打开、托盘空闲及历史统计开启的工况，保持预热时间一致。用任务管理器的“详细信息”确认桌面主进程和单独运行的服务 PID。将示例参数换成本轮实际值，在 PowerShell 7 中运行。
+
+```powershell
+./scripts/measure-client.ps1 -Client 'Verve' -Version '0.8.0' -Kernel 'Mihomo 1.19.35' -Scenario 'tray' -ClientId 1234 -ServiceId 5678 -Intervals 900 |
+    Export-Csv "$env:TEMP/verve-tray.csv" -NoTypeInformation -NoClobber
+```
+
+没有独立服务时省略 `-ServiceId`。脚本只读取 Windows 进程计数器。每秒采集一次，默认 30 个间隔，可用 `-IntervalMs` 调整。每个间隔分别输出客户端和服务树的合计值。显式指定的服务子树只计入服务。按同一 `Sample` 相加得到整体用量，工作集之和可能重复计入共享页。CPU 百分比以整机逻辑处理器数量和实际经过时间归一化。进程成员变化时保留内存和句柄快照，留空 CPU 并标记 `MembershipChanged`，避免把存量进程的累计 CPU 当成区间增量。采样间隔内启动并退出的进程不会出现在快照中。根进程退出或 PID 被复用会中止本轮。
+
+`ElapsedMs` 是自首个快照以来的时间。操作耗时请独立记录，从发出操作开始，到窗口可交互、内核就绪或目标请求成功等预先选定的终点结束。对每组报告有效样本数、中位数和 p95，分开比较冷启动与热启动。
+
 <a id="upstream-contributions"></a>
 
 ## 上游贡献

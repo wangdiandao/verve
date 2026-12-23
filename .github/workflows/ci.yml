@@ -67,6 +67,10 @@ jobs:
           if ($base -eq 'HEAD') { git diff --check HEAD } else { git diff --check "$base...HEAD" }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test client process sampling
+        shell: pwsh
+        run: ./scripts/tests/measure-client.ps1
+
       - name: Install pinned Rust toolchain
         if: steps.changes.outputs.rust == 'true'
         shell: pwsh
