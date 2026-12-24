@@ -14,6 +14,20 @@ use crate::error::CoreError;
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
+    /// Fetch a one-shot candidate without changing the current subscription.
+    PreviewRefresh {
+        /// Remote profile to inspect.
+        profile_id: String,
+        /// Candidate and redacted changes.
+        reply: oneshot::Sender<Result<crate::SubscriptionPreview, CoreError>>,
+    },
+    /// Consume a previously inspected candidate.
+    ApplyRefresh {
+        /// Original candidate.
+        preview: Box<crate::SubscriptionPreview>,
+        /// Updated profile.
+        reply: oneshot::Sender<Result<ProfileEntry, CoreError>>,
+    },
     /// Imports or updates a local profile YAML (and optional merge overlay) on disk and in `settings.toml`.
     ImportLocalProfile {
         /// Stable unique profile identifier.
@@ -166,6 +180,29 @@ pub enum ProfileCommand {
 }
 
 impl CommandBus {
+    /// Fetch and compile a remote update without committing it.
+    pub async fn preview_refresh(
+        &self,
+        profile_id: String,
+    ) -> Result<crate::SubscriptionPreview, CoreError> {
+        self.call(|reply| AppCommand::Profile(ProfileCommand::PreviewRefresh { profile_id, reply }))
+            .await
+    }
+
+    /// Apply the exact candidate previously returned by preview_refresh.
+    pub async fn apply_refresh(
+        &self,
+        preview: crate::SubscriptionPreview,
+    ) -> Result<ProfileEntry, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::ApplyRefresh {
+                preview: Box::new(preview),
+                reply,
+            })
+        })
+        .await
+    }
+
     /// Imports or updates a local profile YAML (and optional merge overlay).
     pub async fn import_local_profile(
         &self,

@@ -135,6 +135,10 @@ pub enum CoreError {
     #[error("geo data error: {0}")]
     GeoData(String),
 
+    /// The subscription or its compilation inputs changed since preview.
+    #[error("subscription preview expired")]
+    PreviewExpired,
+
     /// Caller-supplied command parameter failed validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),

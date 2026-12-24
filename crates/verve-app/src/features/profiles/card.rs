@@ -332,6 +332,24 @@ impl ProfilesView {
             );
         }
 
+        if is_remote {
+            let view = cx.weak_entity();
+            let id = entry.id.clone();
+            let name = entry.name.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-preview-update-{idx}"),
+                    rust_i18n::t!("profiles.preview.action").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::VISIBILITY))
+                .on_activate(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.preview_update(id.clone(), name.clone(), window, cx)
+                    });
+                }),
+            );
+        }
+
         if let Some(url) = homepage_url {
             let homepage_cmds = self.commands.clone();
             overflow_items.push(

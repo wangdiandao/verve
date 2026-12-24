@@ -388,3 +388,7 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **JS override sandbox** | `rquickjs` (QuickJS-NG) | `ScriptEngine` memory/timeout sandbox & console capture |
 | **Fetch & encrypted sync** | `reqwest` (HTTP / WebDAV) + `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` implementations & encrypted syncable archive |
 | **Observability & i18n** | `tracing` + `tracing-subscriber` + `tracing-appender` + `rust-i18n` | Sanitized diagnostics export & log rotation/cleanup |
+
+### Subscription preview transaction
+
+Core reuses subscription routing and conditional requests and compiles candidates off the UI thread. Preview leaves files, validators and runtime state unchanged. The view receives a summary and an opaque single-use candidate. Raw data stays out of snapshots. Apply checks source, base file, compilation inputs, active profile and selections before reusing the downloaded and compiled bytes. A running profile follows normal kernel validation, incremental apply and rollback.

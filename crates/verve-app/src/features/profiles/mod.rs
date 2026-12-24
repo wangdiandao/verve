@@ -8,6 +8,7 @@ mod detail_sheet;
 pub mod editor_sheet;
 pub mod import_sheet;
 pub mod meta_sheet;
+mod preview_sheet;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

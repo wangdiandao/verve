@@ -358,6 +358,20 @@ proxies:
     show_more_nodes: "加载更多（剩余 %{remaining} 个）"
 
 profiles:
+  preview:
+    action: "预览更新"
+    nodes: "节点"
+    groups: "策略组"
+    rules: "规则"
+    changed: "有变化"
+    other: "其他设置"
+    affected: "当前选择受影响"
+    skipped: "跳过的覆写"
+    latest: "已是最新"
+    updated: "已更新 %{name}"
+    stale: "更新预览已过期，请重新预览"
+    same: "运行配置无变化"
+    title: "更新预览 · %{name}"
   title: "配置"
   compile_failed: "上次配置编译失败"
   overrides_skipped: "%{count} 个覆写执行失败并被跳过，配置在不含它们的情况下运行"
