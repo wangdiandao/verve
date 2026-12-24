@@ -19,6 +19,9 @@ pub const MAX_KV_META_VALUE_BYTES: usize = 4096;
 /// `kv_meta` key prefix for per-profile subscription HTTP cache metadata (`sub_http:<profile_id>`).
 pub const KV_META_SUB_HTTP_PREFIX: &str = "sub_http:";
 
+/// Per-profile, machine-local grants for inbound definitions from remote subscriptions.
+pub const KV_META_INBOUND_PREFIX: &str = "sub_inbound:";
+
 /// `kv_meta` key storing the advisory privileged-service installation receipt (`service:receipt`).
 ///
 /// Used solely by `verve-core` for UI/diagnostic drift classification (`ServiceDriftReason`);
@@ -337,7 +340,7 @@ impl StateStore {
         Ok(usages)
     }
 
-    /// Deletes usage, proxy selection, and subscription HTTP metadata (`sub_http:<profile_id>`)
+    /// Deletes usage, proxy selection, subscription HTTP metadata and inbound grants
     /// associated with `profile_id` inside an `IMMEDIATE` transaction so WAL write-lock contention
     /// honors `busy_timeout`.
     pub fn remove_profile_metadata(&self, profile_id: &str) -> Result<(), ConfigError> {
@@ -351,7 +354,11 @@ impl StateStore {
             params![profile_id],
         )?;
         let sub_http_key = format!("{KV_META_SUB_HTTP_PREFIX}{profile_id}");
-        tx.execute("DELETE FROM kv_meta WHERE key = ?1", params![sub_http_key])?;
+        let inbound_key = format!("{KV_META_INBOUND_PREFIX}{profile_id}");
+        tx.execute(
+            "DELETE FROM kv_meta WHERE key IN (?1, ?2)",
+            params![sub_http_key, inbound_key],
+        )?;
         tx.commit()?;
         Ok(())
     }

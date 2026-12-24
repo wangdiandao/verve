@@ -29,6 +29,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 fn base_context() -> CompileContext {
     CompileContext {
+        inbound_policy: Default::default(),
         profile_name: "work".into(),
         profile_merge_yaml: None,
         profile_script: None,
@@ -2470,4 +2471,50 @@ function main(config) {
         .find(|c| c.key == "mixed-port")
         .expect("mixed-port change");
     assert_eq!(port_change.authority_impact, AuthorityImpact::Full);
+}
+
+#[test]
+fn remote_inbound_grant_is_checked_against_each_candidate_before_user_overrides() {
+    use verve_compiler::{InboundPolicy, InboundScope};
+    let raw = "listeners: [{name: source, type: http, port: 18001}]\ntunnels: ['tcp,127.0.0.1:18002,localhost:18003,DIRECT']\nrules: [\"MATCH,DIRECT\"]\n";
+    let compiler = CompilerPipeline::default();
+    let mut ctx = base_context();
+    assert!(
+        compiler
+            .compile_to_yaml(raw, &ctx)
+            .unwrap()
+            .document
+            .get("listeners")
+            .is_some()
+    );
+    ctx.inbound_policy = InboundPolicy::Remote { approved: None };
+    let filtered = compiler.compile_to_yaml(raw, &ctx).unwrap();
+    assert!(filtered.document.get("listeners").is_none());
+    assert!(filtered.document.get("tunnels").is_none());
+    assert!(
+        filtered
+            .logs
+            .iter()
+            .any(|log| log.stage == "inbound-policy")
+    );
+    assert!(!format!("{:?}", filtered.logs).contains("18001"));
+    ctx.inbound_policy = InboundPolicy::Remote {
+        approved: Some(InboundScope::inspect(raw).unwrap().unwrap().digest),
+    };
+    let allowed = compiler.compile_to_yaml(raw, &ctx).unwrap();
+    assert_eq!(allowed.document["listeners"][0]["name"], "source");
+    let changed = raw.replace("18001", "28001");
+    assert!(
+        compiler
+            .compile_to_yaml(&changed, &ctx)
+            .unwrap()
+            .document
+            .get("listeners")
+            .is_none()
+    );
+    ctx.global_merge_yaml = Some("listeners: [{name: user, type: http, port: 18004}]".into());
+    assert_eq!(
+        compiler.compile_to_yaml(&changed, &ctx).unwrap().document["listeners"][0]["name"],
+        "user"
+    );
 }

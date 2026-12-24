@@ -111,3 +111,7 @@ Before changing anything, Verve automatically backs up your current `settings.to
 **Settings → Data & Maintenance** opens these folders and exports a diagnostic bundle (`.zip`) with system and network details, your settings and the recent log tail. Subscription URLs, passwords and secrets are removed from it, and you can preview every section before exporting.
 
 If Verve closed unexpectedly, the next start shows a one-time notice with buttons to open the logs folder and export diagnostics; attach the bundle (and the `crash-*.log` file) when you [report a bug](https://github.com/wangdiandao/verve/issues).
+
+### Extra inbounds in subscriptions
+
+Extra listeners and tunnels requested by a subscription start disabled. Open **Profiles → More → Details**, check the counts and review the source before enabling **Allow extra inbounds**. Permission applies to this subscription and inbound configuration on this device. Review again after switching devices or changing the URL or inbound definitions. Upgrades preserve inbounds matching the active subscription’s last local runtime configuration. You can turn permission off at any time. The source stays intact. Earlier versions load that source under their original rules if you downgrade.

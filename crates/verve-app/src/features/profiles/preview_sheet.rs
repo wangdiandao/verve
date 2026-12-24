@@ -197,6 +197,12 @@ impl Render for PreviewSheet {
                         ),
                 );
             }
+            if diff.pending_inbounds {
+                group = group.row(row(
+                    rust_i18n::t!("profiles.inbounds.scope").into_owned(),
+                    rust_i18n::t!("profiles.inbounds.pending").into_owned(),
+                ));
+            }
             group = named_rows(
                 group,
                 rust_i18n::t!("profiles.preview.nodes").into_owned(),

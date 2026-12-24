@@ -271,7 +271,7 @@ fn delta(before: &Value, after: &Value) -> Option<ItemDelta> {
     }
 }
 
-fn canonical_json(value: &Value) -> String {
+pub(crate) fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
     write_canonical_json(value, &mut out);
     out

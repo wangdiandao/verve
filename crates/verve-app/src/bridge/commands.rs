@@ -170,6 +170,25 @@ pub struct CommandDispatcher {
 }
 
 impl CommandDispatcher {
+    pub(crate) async fn review_inbounds(
+        &self,
+        id: String,
+    ) -> Result<Option<verve_core::InboundReview>, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.review_inbounds(id).await })
+            .await
+    }
+
+    pub(crate) async fn set_inbound_grant(
+        &self,
+        review: verve_core::InboundReview,
+        allow: bool,
+    ) -> Result<verve_core::InboundReview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_inbound_grant(review, allow).await })
+            .await
+    }
+
     /// Creates a new [`CommandDispatcher`] bound to `bus` and `tokio`.
     pub fn new(bus: CommandBus, tokio: tokio::runtime::Handle) -> Self {
         let (error_tx, error_rx) = async_channel::bounded(NOTIFICATION_BACKLOG_CAPACITY);

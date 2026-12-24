@@ -139,6 +139,10 @@ pub enum CoreError {
     #[error("subscription preview expired")]
     PreviewExpired,
 
+    /// A subscription or its inbound definitions changed during review.
+    #[error("subscription inbound review changed")]
+    InboundReviewChanged,
+
     /// Caller-supplied command parameter failed validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),

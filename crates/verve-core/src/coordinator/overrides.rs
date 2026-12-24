@@ -290,6 +290,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             None => (
                 "rules:\n  - MATCH,DIRECT\n".to_owned(),
                 CompileContext {
+                    inbound_policy: Default::default(),
                     profile_name: "preview".into(),
                     profile_merge_yaml: None,
                     profile_script: None,
@@ -620,6 +621,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
 
         let ctx = CompileContext {
+            inbound_policy: self.inbound_policy(&profile)?,
             profile_name: profile.name.clone(),
             profile_merge_yaml,
             profile_script,

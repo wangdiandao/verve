@@ -36,6 +36,7 @@ struct KernelState {
     reloads: AtomicUsize,
     patches: Mutex<Vec<serde_json::Value>>,
     fail_patch: AtomicBool,
+    reject_next_config: AtomicBool,
     /// The fake service whose "kernel" answers the control plane only while it runs.
     service: Mutex<Option<Arc<FakeService>>>,
 }
@@ -59,6 +60,13 @@ impl ProxyKernel for TestKernel {
     }
 
     async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        if self.state.reject_next_config.swap(false, Ordering::SeqCst) {
+            return Err(vec![ConfigDiagnostic {
+                line: None,
+                column: None,
+                message: "configuration rejected by test kernel".into(),
+            }]);
+        }
         Ok(())
     }
 
@@ -702,6 +710,59 @@ async fn serve_routes(routes: HashMap<String, Vec<u8>>) -> (String, tokio::task:
         }
     });
     (format!("http://{addr}/geo"), task)
+}
+
+#[tokio::test]
+async fn running_subscription_keeps_its_grant_and_runtime_together_on_validation_failure() {
+    let source =
+        b"proxies: [{name: TestNode, type: direct}]\nlisteners: [{name: device-only, type: http, port: 18001}]\nrules: ['MATCH,DIRECT']\n";
+    let (base, server) =
+        serve_routes(HashMap::from([("/geo/sub.yaml".into(), source.to_vec())])).await;
+    let (mut h, _) = spawn_service_mode(SIMPLE_PROFILE, |_, _, _| {});
+    let bus = h.handle.bus();
+    let profile = bus
+        .import_remote_profile(format!("{base}/sub.yaml"), Some("Device".into()))
+        .await
+        .unwrap();
+    server.abort();
+    bus.activate_profile(&profile.id).await.unwrap();
+    bus.start_kernel().await.unwrap();
+    let active = || std::fs::read_to_string(h.runtime_dir.join("active.yaml")).unwrap();
+    let review = bus
+        .review_inbounds(profile.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!review.allowed);
+    assert!(!active().contains("device-only"));
+    for allow in [true, false] {
+        let before = bus
+            .review_inbounds(profile.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let old = active();
+        h.kernel
+            .state
+            .reject_next_config
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            bus.set_inbound_grant(before.clone(), allow).await,
+            Err(CoreError::Compile(_))
+        ));
+        assert_eq!(active(), old);
+        assert_eq!(
+            bus.review_inbounds(profile.id.clone())
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let after = bus.set_inbound_grant(before, allow).await.unwrap();
+        assert_eq!(after.allowed, allow);
+        assert_eq!(active().contains("device-only"), allow);
+    }
+    h.handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

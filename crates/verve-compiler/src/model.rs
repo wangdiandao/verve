@@ -234,6 +234,9 @@ impl RuntimeInjectionConfig {
 /// Immutable inputs consumed across all stages of [`crate::CompilerPipeline`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileContext {
+    /// Device authorization checked against the source before any user-authored override.
+    #[serde(default)]
+    pub inbound_policy: crate::InboundPolicy,
     /// Display name of the profile being compiled (passed to `ScriptEngine`).
     pub profile_name: String,
     /// Optional per-profile declarative Merge YAML.

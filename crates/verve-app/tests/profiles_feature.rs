@@ -462,7 +462,9 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         (
             active_remote_url.to_owned(),
             FetchedSubscription {
-                raw_yaml: DEFAULT_LOCAL_YAML_TEMPLATE.to_owned(),
+                raw_yaml: format!(
+                    "{DEFAULT_LOCAL_YAML_TEMPLATE}\nlisteners: [{{name: test, type: http, port: 18001}}]\n"
+                ),
                 suggested_name: Some("Primary Sub".into()),
                 usage: Some(SubscriptionUserInfo {
                     upload_bytes: 1_073_741_824,
@@ -804,6 +806,50 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         .unwrap();
     }
 
+    // A remote declaration prompts for device approval and honors the actual coordinator state.
+    for (locale, allow) in [("zh-CN", true), ("en-US", false)] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.open_profile_detail(&primary_remote_id, window, cx));
+            });
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        wait_until(cx, Duration::from_secs(5), "inbound review loaded", |cx| {
+            cx.update_window(window, |_, window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("profile-inbound-grant"),
+                )
+                .is_some()
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            click_observed_element(window, "profile-inbound-grant", cx);
+        })
+        .unwrap();
+        wait_until(
+            cx,
+            Duration::from_secs(5),
+            "device approval applied",
+            |_| {
+                rt.block_on(handle.bus().review_inbounds(primary_remote_id.clone()))
+                    .unwrap()
+                    .unwrap()
+                    .allowed
+                    == allow
+            },
+        );
+        cx.update_window(window, |_, window, cx| {
+            let host = shell.read(cx).shell_handle().clone();
+            host.close_sheet(window, cx);
+        })
+        .unwrap();
+    }
     // 6. Open destructive Delete confirmation dialog and click its real "confirm" button!
     assert!(cx.read(|cx| {
         store

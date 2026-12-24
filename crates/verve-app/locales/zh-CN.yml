@@ -372,6 +372,13 @@ profiles:
     stale: "更新预览已过期，请重新预览"
     same: "运行配置无变化"
     title: "更新预览 · %{name}"
+  inbounds:
+    scope: "额外入站"
+    pending: "待授权"
+    allow: "允许额外入站"
+    listeners: "监听器"
+    tunnels: "隧道"
+    changed: "订阅已变化，请重新审阅"
   title: "配置"
   compile_failed: "上次配置编译失败"
   overrides_skipped: "%{count} 个覆写执行失败并被跳过，配置在不含它们的情况下运行"

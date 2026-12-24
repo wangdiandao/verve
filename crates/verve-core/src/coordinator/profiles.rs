@@ -63,7 +63,7 @@ fn sub_http_meta_key(profile_id: &str) -> String {
     format!("{KV_META_SUB_HTTP_PREFIX}{profile_id}")
 }
 
-fn url_sha256_hex(url: &str) -> String {
+pub(super) fn url_sha256_hex(url: &str) -> String {
     let digest = Sha256::digest(url.trim().as_bytes());
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -419,6 +419,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let result = self.apply_subscription(*preview).await;
                 send_reply("apply_refresh", Some(reply), result);
             }
+            ProfileCommand::ReviewInbounds { profile_id, reply } => {
+                let result = self.review_inbounds(&profile_id).await;
+                send_reply("review_inbounds", Some(reply), result);
+            }
+            ProfileCommand::SetInboundGrant {
+                review,
+                allow,
+                reply,
+            } => {
+                let result = self.set_inbound_grant(&review, allow).await;
+                send_reply("set_inbound_grant", Some(reply), result);
+            }
             ProfileCommand::ImportLocalProfile {
                 id,
                 name,
@@ -456,16 +468,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 accept_invalid_certs,
                 reply,
             } => {
-                let res = self.handle_update_profile_meta(
-                    &profile_id,
-                    name,
-                    url,
-                    update_interval_mins,
-                    use_proxy,
-                    user_agent,
-                    timeout_secs,
-                    accept_invalid_certs,
-                );
+                let res = self
+                    .handle_update_profile_meta(
+                        &profile_id,
+                        name,
+                        url,
+                        update_interval_mins,
+                        use_proxy,
+                        user_agent,
+                        timeout_secs,
+                        accept_invalid_certs,
+                    )
+                    .await;
                 send_reply("update_profile_meta", reply, res);
             }
             ProfileCommand::ReadOverrideContent { target, reply } => {
@@ -1411,7 +1425,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_update_profile_meta(
+    pub(super) async fn handle_update_profile_meta(
         &mut self,
         profile_id: &str,
         name: String,
@@ -1478,8 +1492,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         candidate.normalize_and_validate()?;
+        self.config_manager.save_syncable(&candidate)?;
+        if url_changed && let Err(error) = self.clear_inbound_grant(profile_id).await {
+            self.config_manager.save_syncable(&self.syncable)?;
+            return Err(error);
+        }
         self.syncable = candidate;
-        self.config_manager.save_syncable(&self.syncable)?;
 
         // If the remote URL or TLS certificate verification policy changed while a refresh was in
         // flight, invalidate the old generation so its stale response will be dropped when it arrives.

@@ -221,3 +221,7 @@ flowchart LR
 ### Subscription update preview
 
 Choose **Preview update** from a remote profile’s overflow menu. The sheet lists affected selections first, followed by changes to compiled proxies, groups, rules and DNS. Apply requires a completed preview. Dismissing discards the candidate. Direct, batch and scheduled refreshes keep their existing behavior.
+
+### Subscription inbound review
+
+A remote profile’s details sheet shows the requested inbound counts and an **Allow extra inbounds** switch when the source requests extra inbounds. Review targets the current profile. Disable repeated submissions during apply and show the confirmed state when it completes. The update preview flags extra inbounds pending approval.
