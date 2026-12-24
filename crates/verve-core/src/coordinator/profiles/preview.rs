@@ -328,7 +328,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .await
     }
 
-    pub(super) async fn apply_refreshed_profile(
+    pub(in crate::coordinator) async fn apply_refreshed_profile(
         &mut self,
         id: &str,
         prepared: Option<CompileReport>,

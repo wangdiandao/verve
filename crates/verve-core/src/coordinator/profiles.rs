@@ -64,7 +64,11 @@ fn sub_http_meta_key(profile_id: &str) -> String {
 }
 
 pub(super) fn url_sha256_hex(url: &str) -> String {
-    let digest = Sha256::digest(url.trim().as_bytes());
+    sha256_hex(url.trim())
+}
+
+pub(super) fn sha256_hex(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
@@ -482,6 +486,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     .await;
                 send_reply("update_profile_meta", reply, res);
             }
+            ProfileCommand::SubscriptionHistory { profile_id, reply } => {
+                let _ = reply.send(self.list_subscription_history(&profile_id));
+            }
+            ProfileCommand::RestoreSubscriptionRevision {
+                profile_id,
+                revision,
+                reply,
+            } => {
+                let result = self
+                    .restore_subscription_revision(&profile_id, revision)
+                    .await;
+                let _ = reply.send(result);
+            }
             ProfileCommand::ReadOverrideContent { target, reply } => {
                 let res = self.handle_read_override_content(&target);
                 send_reply("read_override_content", reply, res);
@@ -566,20 +583,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// Schedules non-blocking refreshes for all remote profiles whose auto-update interval is due.
     pub(super) fn schedule_due_profile_updates(&mut self) {
         let now = now_unix_secs();
-        let active_refreshes = self
-            .snapshots
-            .snapshot()
-            .profiles
-            .refreshing_profile_ids
-            .clone();
-
-        let failures = self.snapshots.snapshot().profiles.refresh_failures.clone();
+        let snapshot = self.snapshots.snapshot();
+        let profiles = &snapshot.profiles;
+        let failures = &profiles.refresh_failures;
 
         let due_ids: Vec<String> = self
             .syncable
             .profiles
             .iter()
-            .filter(|profile| !active_refreshes.contains(&profile.id))
+            .filter(|profile| {
+                !profiles.refreshing_profile_ids.contains(&profile.id)
+                    && !profiles.paused_subscription_ids.contains(&profile.id)
+            })
             .filter_map(|profile| match profile.source {
                 ProfileSource::Remote {
                     update_interval_mins: Some(mins),
@@ -666,7 +681,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.syncable = candidate_syncable;
         self.config_manager.save_syncable(&self.syncable)?;
 
+        self.state_store.clear_subscription_history(&id)?;
         self.snapshots.publish_profiles(|profiles| {
+            profiles.paused_subscription_ids.remove(&id);
+
             profiles.profiles = self.syncable.profiles.clone();
         });
         self.snapshots.publish_settings(|settings| {
@@ -1227,35 +1245,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
         let is_active = self.syncable.active_profile_id.as_deref() == Some(profile_id);
-        if !not_modified {
-            // Snapshot existing YAML on disk before writing the candidate so any compile/reload
-            // error restores the last working profile atomically.
-            let previous_yaml = self
-                .config_manager
-                .read_profile_yaml(&profile.file_name)
-                .ok();
-            self.config_manager
-                .write_profile_yaml(&profile.file_name, &fetched.raw_yaml)?;
-
-            if is_active
-                && self.supervisor.is_running()
-                && let Err(err) = self
-                    .apply_refreshed_profile(profile_id, prepared, &fetched.raw_yaml)
-                    .await
-            {
-                if let Some(prev) = previous_yaml
-                    && let Err(restore_err) = self
-                        .config_manager
-                        .write_profile_yaml(&profile.file_name, &prev)
-                {
-                    tracing::error!(
-                        profile_id,
-                        error = %restore_err,
-                        "failed to restore previous profile YAML after refresh failure"
-                    );
-                }
-                return Err(err);
-            }
+        if not_modified {
+            self.state_store
+                .finish_subscription_write(profile_id, None, false)?;
+        } else {
+            self.replace_subscription_source(&profile, &fetched.raw_yaml, false, prepared)
+                .await?;
         }
 
         // Persist updated CVR header metadata if discovered.
@@ -1323,6 +1318,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .unwrap_or(profile);
 
         self.snapshots.publish_profiles(|profiles| {
+            profiles.paused_subscription_ids.remove(profile_id);
             profiles.profiles = self.syncable.profiles.clone();
             profiles
                 .usages
@@ -1507,15 +1503,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         if url_changed
-            && let Err(err) = self
-                .state_store
-                .delete_kv_meta(&sub_http_meta_key(profile_id))
+            && let ProfileSource::Remote { url, .. } = &self.find_profile(profile_id)?.source
         {
-            tracing::warn!(
-                profile_id,
-                error = %err,
-                "failed to clear sub_http kv_meta after URL change"
-            );
+            self.state_store
+                .change_subscription_source(profile_id, &url_sha256_hex(url))?;
         }
 
         // Editing fetch settings (URL, use_proxy, UA, timeout, accept_invalid_certs) invalidates
@@ -1532,6 +1523,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.refresh_failures.remove(profile_id);
             if url_changed {
+                profiles.paused_subscription_ids.remove(profile_id);
                 profiles.last_fetch_diagnostics.remove(profile_id);
             }
             if invalidate_in_flight {
@@ -1598,6 +1590,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.in_flight_profile_refreshes.remove(profile_id);
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
+            profiles.paused_subscription_ids.remove(profile_id);
             profiles.usages.remove(profile_id);
             profiles.refreshing_profile_ids.remove(profile_id);
             profiles.refresh_failures.remove(profile_id);
