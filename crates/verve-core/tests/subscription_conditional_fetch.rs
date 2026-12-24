@@ -1070,7 +1070,7 @@ async fn subscription_history_restores_current_source_and_resumes_on_manual_refr
                 assert!(!request.to_ascii_lowercase().contains("if-none-match"));
             }
             let body = format!(
-                "proxies:\n  - {{ name: v{version}, type: direct }}\nrules: [\"MATCH,DIRECT\"]\n"
+                "listeners: [{{name: requested, type: http, port: 1800{version}}}]\nproxies:\n  - {{ name: v{version}, type: direct }}\nrules: [\"MATCH,DIRECT\"]\n"
             );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"version{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1106,6 +1106,8 @@ async fn subscription_history_restores_current_source_and_resumes_on_manual_refr
     let old = std::fs::read(&file).unwrap();
     bus.refresh_profile(id.clone()).await.unwrap();
     bus.refresh_profile(id.clone()).await.unwrap();
+    let current = bus.review_inbounds(id.clone()).await.unwrap().unwrap();
+    assert!(bus.set_inbound_grant(current, true).await.unwrap().allowed);
     let history = bus.subscription_history(id.clone()).await.unwrap();
     assert!(!history.paused);
     assert_eq!(history.revisions.len(), 1);
@@ -1120,6 +1122,13 @@ async fn subscription_history_restores_current_source_and_resumes_on_manual_refr
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), old);
+    assert!(
+        !bus.review_inbounds(id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed
+    );
     assert!(
         handle
             .snapshot()
