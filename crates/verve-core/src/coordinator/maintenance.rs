@@ -236,6 +236,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_close_connection(id).await;
                 send_reply("close_connection", reply, res);
             }
+            ActivityCommand::DisconnectSelection { selection, reply } => {
+                let kernel = self.kernel.clone();
+                let snapshots = self.snapshots.clone();
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let (successful, report) =
+                        super::disconnect::run(&*kernel, &snapshots, selection).await;
+                    let _ = tx.send(InternalEvent::Disconnected {
+                        successful,
+                        report,
+                        reply,
+                    });
+                });
+            }
             ActivityCommand::ClearLogs { reply } => {
                 self.handle_clear_logs();
                 send_reply("clear_logs", reply, Ok(()));

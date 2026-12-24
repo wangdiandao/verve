@@ -1,9 +1,10 @@
 //! Scoped floating `440px` right-hand side sheet displaying full structured metadata for a
 //! connection using Concept C [`SegmentedGroup`] containment and tonal route-chain pills.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -21,7 +22,8 @@ use crate::bridge::{CommandDispatcher, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use super::model::{connection_elapsed_secs, current_unix_ms, format_matched_rule};
+use super::ActivityView;
+use super::model::{connection_elapsed_secs, current_unix_ms, effective_host, format_matched_rule};
 use super::quick_rule_sheet::{QuickRuleSheet, open_quick_rule_sheet};
 
 const DETAIL_SHEET_WIDTH_PX: f32 = 440.0;
@@ -33,18 +35,24 @@ const DETAIL_SHEET_WIDTH_PX: f32 = 440.0;
 pub(crate) fn open_connection_detail_sheet(
     conn: ConnectionInfo,
     closed_unix_ms: Option<u64>,
-    store: Entity<UiStore>,
-    commands: CommandDispatcher,
-    shell: ShellHandle,
+    view: &ActivityView,
     window: &mut Window,
-    cx: &mut App,
+    cx: &mut Context<ActivityView>,
 ) -> Entity<ConnectionDetailSheet> {
     let title = rust_i18n::t!("activity.connections.detail_title").into_owned();
-    let sheet_shell = shell.clone();
+    let owner = cx.weak_entity();
     let sheet = cx.new(|_| {
-        ConnectionDetailSheet::new_with_closed(conn, closed_unix_ms, store, commands, sheet_shell)
+        let mut sheet = ConnectionDetailSheet::new_with_closed(
+            conn,
+            closed_unix_ms,
+            view.store.clone(),
+            view.commands.clone(),
+            view.shell.clone(),
+        );
+        sheet.owner = Some(owner);
+        sheet
     });
-    shell.open_sheet(
+    view.shell.open_sheet(
         SideSheetSpec::new(title, sheet.clone().into()).width(px(DETAIL_SHEET_WIDTH_PX)),
         window,
         cx,
@@ -59,6 +67,7 @@ pub struct ConnectionDetailSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
+    owner: Option<gpui::WeakEntity<ActivityView>>,
     scroll: ScrollHandle,
     text_group: Option<SelectableTextGroup>,
 }
@@ -89,8 +98,27 @@ impl ConnectionDetailSheet {
             store,
             commands,
             shell,
+            owner: None,
             scroll: ScrollHandle::new(),
             text_group: None,
+        }
+    }
+
+    /// Opens live connections filtered by this target.
+    pub fn view_same_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = effective_host(&self.connection);
+        if let Some(owner) = &self.owner
+            && host != "--"
+        {
+            let _ = owner.update(cx, |view, cx| {
+                if view.connections_state.is_paused() {
+                    view.toggle_connections_pause(cx);
+                }
+                view.set_connections_view_mode(super::ConnectionsViewMode::Active, cx);
+                view.set_protocol_filter(super::ProtocolFilter::All, cx);
+                view.set_connections_query(format!("host:{host}"), window, cx);
+            });
+            self.shell.close_sheet(window, cx);
         }
     }
 
@@ -296,6 +324,44 @@ impl Render for ConnectionDetailSheet {
             ))
             .child(identity_group);
 
+        let matched_rule = format_matched_rule(conn);
+        let rule_row = SegmentedRow::new()
+            .padding_x(px(16.0))
+            .padding_y(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("activity.connections.detail_rule").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .child(div().flex().flex_row().flex_wrap().child(selectable_pill(
+                        "conn-detail-rule",
+                        matched_rule,
+                        tokens.primary_container,
+                        tokens.on_primary_container,
+                        &text_group,
+                        next_order(),
+                    ))),
+            );
+
+        let source_row = detail_kv_row(
+            "conn-detail-rule-source",
+            rust_i18n::t!("activity.connections.detail_rule_source").into_owned(),
+            super::model::rule_set_name(conn)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    rust_i18n::t!("activity.connections.source_unknown").into_owned()
+                }),
+            false,
+            &text_group,
+            next_order(),
+        );
         let mut chain_pills = div()
             .flex()
             .flex_row()
@@ -349,48 +415,22 @@ impl Render for ConnectionDetailSheet {
                     .child(chain_pills),
             );
 
-        let matched_rule = format_matched_rule(conn);
-        let rule_row = SegmentedRow::new()
-            .padding_x(px(16.0))
-            .padding_y(px(12.0))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        Text::label_medium(
-                            rust_i18n::t!("activity.connections.detail_rule").into_owned(),
-                        )
-                        .color(ColorRole::OnSurfaceVariant),
-                    )
-                    .child(div().flex().flex_row().flex_wrap().child(selectable_pill(
-                        "conn-detail-rule",
-                        matched_rule,
-                        tokens.primary_container,
-                        tokens.on_primary_container,
-                        &text_group,
-                        next_order(),
-                    ))),
-            );
-
-        let mut routing_group =
-            SegmentedGroup::new()
-                .row(chain_row)
-                .row(rule_row)
-                .row(detail_kv_row(
-                    "conn-detail-process",
-                    rust_i18n::t!("activity.connections.detail_process").into_owned(),
-                    if conn.process.trim().is_empty() {
-                        "--".to_owned()
-                    } else {
-                        conn.process.clone()
-                    },
-                    false,
-                    &text_group,
-                    next_order(),
-                ));
+        let mut routing_group = SegmentedGroup::new()
+            .row(rule_row)
+            .row(source_row)
+            .row(chain_row)
+            .row(detail_kv_row(
+                "conn-detail-process",
+                rust_i18n::t!("activity.connections.detail_process").into_owned(),
+                if conn.process.trim().is_empty() {
+                    "--".to_owned()
+                } else {
+                    conn.process.clone()
+                },
+                false,
+                &text_group,
+                next_order(),
+            ));
 
         if !conn.process_path.trim().is_empty() {
             routing_group = routing_group.row(detail_kv_row(
@@ -410,7 +450,25 @@ impl Render for ConnectionDetailSheet {
             .child(detail_section_label(
                 rust_i18n::t!("activity.connections.detail_section_routing").into_owned(),
             ))
-            .child(routing_group);
+            .child(routing_group)
+            .when(
+                self.owner.is_some() && effective_host(conn) != "--",
+                |section| {
+                    let weak = cx.weak_entity();
+                    section.child(
+                        Button::new(
+                            "activity-detail-same-target",
+                            rust_i18n::t!("activity.connections.same_target").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .variant(ButtonVariant::FilledTonal)
+                        .leading_icon(symbol_icon(Symbol::SEARCH))
+                        .on_activate(move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| this.view_same_target(window, cx));
+                        }),
+                    )
+                },
+            );
 
         let end_ms = self.closed_unix_ms.unwrap_or(now_ms);
         let mut traffic_group = SegmentedGroup::new()

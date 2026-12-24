@@ -521,6 +521,9 @@ pub struct ExitIpState {
 pub struct RuntimeSlice {
     /// Monotonic revision for this slice.
     pub revision: Revision,
+    /// Process lifetime that owns connection IDs.
+    #[serde(default)]
+    pub kernel_generation: u64,
     /// Active global routing mode.
     pub proxy_mode: ProxyMode,
     /// Whether the supervised proxy kernel process is currently running.
@@ -901,6 +904,7 @@ impl Default for RuntimeSlice {
         Self {
             revision: 0,
             proxy_mode: ProxyMode::Rule,
+            kernel_generation: 0,
             kernel_running: false,
             kernel_transition: KernelTransitionState::Idle,
             kernel_pid: None,
@@ -1127,6 +1131,9 @@ pub struct ActivitySlice {
     /// Monotonic revision bumped whenever `logs` changes.
     #[serde(default)]
     pub logs_rev: Revision,
+    /// Kernel process lifetime recorded when the connection stream opened.
+    #[serde(default)]
+    pub connection_generation: u64,
     /// Snapshot of currently tracked active connections.
     #[serde(with = "serde_arc")]
     pub connections: Arc<Vec<ConnectionInfo>>,
@@ -1230,6 +1237,11 @@ impl SnapshotStore {
         self.publish_domain(DomainKind::Runtime, |next| {
             let mut slice = (*next.runtime).clone();
             mutate(&mut slice);
+            let prev = &next.runtime;
+            let changed = prev.kernel_running != slice.kernel_running
+                || prev.kernel_pid != slice.kernel_pid
+                || prev.kernel_started_at_unix_secs != slice.kernel_started_at_unix_secs;
+            slice.kernel_generation = prev.kernel_generation + u64::from(changed);
             let rev = next.runtime.revision + 1;
             slice.revision = rev;
             next.runtime = Arc::new(slice);

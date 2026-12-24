@@ -25,8 +25,9 @@ pub use client_import::{
 };
 pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
-    KernelCommand, MaintenanceCommand, OverrideCompileReport, OverrideTarget, ProfileCommand,
-    ProviderBatchUpdateReport, ProxyCommand, ServiceControlAction, SettingsCommand,
+    ConnectionSelection, DisconnectReport, KernelCommand, MaintenanceCommand,
+    OverrideCompileReport, OverrideTarget, ProfileCommand, ProviderBatchUpdateReport, ProxyCommand,
+    ServiceControlAction, SettingsCommand,
 };
 pub use connection_stats::{
     ConnectionAggregator, ConnectionStatsSnapshot, MAX_DOMAIN_BUCKETS, MAX_PROCESS_BUCKETS,

@@ -375,6 +375,7 @@ async fn run_stream_loop<K: ProxyKernel>(
             break;
         }
 
+        let kernel_generation = inner.snapshots.snapshot().runtime.kernel_generation;
         let open_result = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -446,7 +447,13 @@ async fn run_stream_loop<K: ProxyKernel>(
                             }
                         }
                         Some(Ok(event)) => {
-                            apply_telemetry_event(&inner, &cancel, event)
+                            if matches!(event, TelemetryEvent::Connections { .. })
+                                && inner.snapshots.snapshot().runtime.kernel_generation != kernel_generation
+                            {
+                                should_reconnect = true;
+                                break;
+                            }
+                            apply_telemetry_event(&inner, &cancel, event, kernel_generation)
                         }
                         Some(Err(err)) => {
                             flush_pending_logs(&inner, &cancel, &mut pending_logs);
@@ -559,6 +566,7 @@ fn apply_telemetry_event<K: ProxyKernel>(
     inner: &TelemetryHubInner<K>,
     cancel: &CancellationToken,
     event: TelemetryEvent,
+    kernel_generation: u64,
 ) {
     if cancel.is_cancelled() {
         return;
@@ -597,8 +605,15 @@ fn apply_telemetry_event<K: ProxyKernel>(
             {
                 let mut prev_conns = inner.prev_conns.lock().unwrap_or_else(|p| p.into_inner());
                 let mut next_conns = HashMap::with_capacity(connections.len());
+                let same_kernel =
+                    inner.snapshots.snapshot().activity.connection_generation == kernel_generation;
                 for conn in &mut connections {
-                    if let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id) {
+                    if same_kernel
+                        && prev_conns
+                            .get(&conn.id)
+                            .is_some_and(|(prev, _)| prev.start_unix_ms == conn.start_unix_ms)
+                        && let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id)
+                    {
                         let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
                         let ddown = conn.download_bytes.saturating_sub(prev_info.download_bytes);
                         let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
@@ -643,6 +658,7 @@ fn apply_telemetry_event<K: ProxyKernel>(
             };
 
             inner.snapshots.publish_activity(|activity| {
+                activity.connection_generation = kernel_generation;
                 activity.connections = Arc::new(connections);
                 activity.connection_stats = stats_snapshot;
                 if !newly_closed.is_empty() && inner.closed_connections_capacity > 0 {
@@ -802,6 +818,51 @@ mod tests {
             download_bps: 0,
             start_unix_ms: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn stale_connections_frame_reopens_stream_without_reusing_old_ids() {
+        let snapshots = Arc::new(SnapshotStore::default());
+        snapshots.publish_runtime(|r| r.kernel_running = true);
+        let (tx1, rx1) = mpsc::channel(8);
+        let (tx2, rx2) = mpsc::channel(8);
+        let kernel = Arc::new(ScriptedTelemetryKernel::new(vec![rx1, rx2]));
+        let hub = TelemetryHub::new(kernel, Arc::clone(&snapshots));
+        let _lease = hub.acquire(TelemetryKind::Connections);
+        let frame = |bytes| {
+            Ok(TelemetryEvent::Connections {
+                connections: vec![make_conn("c1", bytes, 0)],
+                upload_total: bytes,
+                download_total: 0,
+            })
+        };
+        let wait_for = |bytes| {
+            let snapshots = snapshots.clone();
+            tokio::time::timeout(Duration::from_secs(3), async move {
+                while !snapshots
+                    .snapshot()
+                    .activity
+                    .connections
+                    .first()
+                    .is_some_and(|c| c.upload_bytes == bytes)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        tx1.send(frame(20)).await.unwrap();
+        wait_for(20).await.unwrap();
+        snapshots.publish_runtime(|r| r.kernel_pid = Some(123));
+        tx1.send(frame(500)).await.unwrap();
+        tx2.send(frame(30)).await.unwrap();
+        wait_for(30).await.unwrap();
+        let snapshot = snapshots.snapshot();
+        assert_eq!(
+            snapshot.activity.connection_generation,
+            snapshot.runtime.kernel_generation
+        );
+        assert_eq!(snapshot.activity.connection_stats.total_upload_bytes, 50);
+        assert_eq!(snapshot.activity.closed_connections.len(), 1);
     }
 
     #[tokio::test]

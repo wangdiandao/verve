@@ -16,7 +16,7 @@ use verve_compiler::{CompileDiagnostic, IgnoredFieldChange, StageLog};
 
 use crate::error::CoreError;
 
-pub use activity::ActivityCommand;
+pub use activity::{ActivityCommand, ConnectionSelection, DisconnectReport};
 pub use kernel::KernelCommand;
 pub use maintenance::MaintenanceCommand;
 pub use profiles::ProfileCommand;

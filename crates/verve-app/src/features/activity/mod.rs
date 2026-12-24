@@ -587,14 +587,16 @@ impl ActivityView {
 
     /// Toggles the Connections pause freeze, snapshotting current rows & stats in O(1) via `Arc::clone`.
     pub fn toggle_connections_pause(&mut self, cx: &mut Context<Self>) {
-        let (conns, stats) = {
+        let (conns, stats, generation) = {
             let activity = self.store.read(cx).activity();
             (
                 activity.connections.clone(),
                 activity.connection_stats.clone(),
+                activity.connection_generation,
             )
         };
-        self.connections_state.toggle_pause(conns, stats);
+        self.connections_state
+            .toggle_pause(conns, stats, generation);
         cx.notify();
     }
 
@@ -633,9 +635,21 @@ impl ActivityView {
         self.commands.close_connection(Some(id.into()));
     }
 
-    /// Opens the destructive confirmation dialog to close all active connections.
+    /// Freezes the selected range before opening the disconnect confirmation.
     pub fn confirm_close_all_connections(&self, window: &mut Window, cx: &mut Context<Self>) {
-        connections::open_close_all_confirm(self.commands.clone(), &self.shell, window, cx);
+        if self.connections_view_mode() != ConnectionsViewMode::Active {
+            return;
+        }
+        let selection = self
+            .connections_state
+            .selection(self.store.read(cx).activity());
+        connections::open_close_all_confirm(
+            selection,
+            self.commands.clone(),
+            &self.shell,
+            window,
+            cx,
+        );
     }
 
     /// Opens the `440px` [`ConnectionDetailSheet`] for an active `conn`.
@@ -645,15 +659,7 @@ impl ActivityView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ConnectionDetailSheet> {
-        connections::open_connection_detail_sheet(
-            conn,
-            None,
-            self.store.clone(),
-            self.commands.clone(),
-            self.shell.clone(),
-            window,
-            cx,
-        )
+        connections::open_connection_detail_sheet(conn, None, self, window, cx)
     }
 
     /// Opens the read-only `440px` [`ConnectionDetailSheet`] for a closed connection record.
@@ -666,9 +672,7 @@ impl ActivityView {
         connections::open_connection_detail_sheet(
             closed.info,
             Some(closed.closed_unix_ms),
-            self.store.clone(),
-            self.commands.clone(),
-            self.shell.clone(),
+            self,
             window,
             cx,
         )

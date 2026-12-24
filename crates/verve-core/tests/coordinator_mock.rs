@@ -139,6 +139,8 @@ impl Default for MockState {
 #[derive(Clone, Default)]
 struct MockKernel {
     state: Arc<Mutex<MockState>>,
+    disconnects: Arc<Mutex<Vec<String>>>,
+    release_disconnects: Arc<Notify>,
 }
 
 struct DropSignalStream<S> {
@@ -251,7 +253,15 @@ impl ProxyKernel for MockKernel {
         Ok(())
     }
 
-    async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+    async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
+        let id = id.expect("only individual IDs");
+        self.disconnects.lock().unwrap().push(id.into());
+        if id.starts_with("pending") {
+            self.release_disconnects.notified().await;
+        }
+        if id == "failed" {
+            return Err(KernelError::Unsupported("failed"));
+        }
         Ok(())
     }
 
@@ -855,4 +865,133 @@ async fn dns_query_and_cache_flush_commands_round_trip() {
     }
 
     handle.shutdown().await.expect("shutdown coordinator");
+}
+
+fn connection(id: &str, start_unix_ms: u64) -> verve_kernel::ConnectionInfo {
+    verve_kernel::ConnectionInfo {
+        id: id.into(),
+        network: "tcp".into(),
+        conn_type: "HTTP".into(),
+        source_ip: "127.0.0.1".into(),
+        source_port: "12345".into(),
+        destination_ip: Some("1.1.1.1".into()),
+        destination_port: Some(443),
+        host: "example.com".into(),
+        process: String::new(),
+        process_path: String::new(),
+        sniff_host: String::new(),
+        rule: "MATCH".into(),
+        rule_payload: String::new(),
+        chains: vec!["Proxy".into()],
+        upload_bytes: 0,
+        download_bytes: 0,
+        upload_bps: 0,
+        download_bps: 0,
+        start_unix_ms,
+    }
+}
+
+#[tokio::test]
+async fn scoped_disconnect_rechecks_identity_and_stops_after_restart() {
+    use verve_core::{ConnectionSelection, DisconnectReport};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_manager = ConfigManager::open(dir.path()).expect("config manager");
+
+    let kernel = Arc::new(MockKernel::default());
+
+    let mut handle = AppCoordinator::spawn(
+        config_manager,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("mock-disconnect"),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let store = handle.snapshots();
+    store.publish_runtime(|r| {
+        r.kernel_running = true;
+        r.kernel_pid = Some(42);
+    });
+    let generation = handle.snapshot().runtime.kernel_generation;
+    store.publish_activity(|a| {
+        a.connection_generation = generation;
+        a.connections = Arc::new(vec![
+            connection("ok", 1),
+            connection("failed", 1),
+            connection("reused", 2),
+            connection("new", 1),
+        ]);
+    });
+    let outcome = handle
+        .bus()
+        .disconnect_selection(ConnectionSelection {
+            generation,
+            targets: ["ok", "failed", "reused", "gone"]
+                .into_iter()
+                .map(|id| (id.to_owned(), 1))
+                .collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DisconnectReport {
+            disconnected: 1,
+            failed: 1,
+            gone: 2,
+            skipped: 0
+        }
+    );
+    assert_eq!(
+        handle
+            .snapshot()
+            .activity
+            .connections
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["failed", "reused", "new"]
+    );
+    assert_eq!(kernel.disconnects.lock().unwrap().len(), 2);
+    kernel.disconnects.lock().unwrap().clear();
+
+    let rows: Vec<_> = (0..12)
+        .map(|i| connection(&format!("pending{i}"), 1))
+        .collect();
+    let targets = rows
+        .iter()
+        .map(|c| (c.id.clone(), c.start_unix_ms))
+        .collect();
+    store.publish_activity(|a| a.connections = Arc::new(rows));
+    let bus = handle.bus().clone();
+    let batch = tokio::spawn(async move {
+        bus.disconnect_selection(ConnectionSelection {
+            generation,
+            targets,
+        })
+        .await
+        .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while kernel.disconnects.lock().unwrap().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    store.publish_runtime(|r| r.kernel_pid = Some(43));
+    let next = handle.snapshot().runtime.kernel_generation;
+    assert_ne!(generation, next);
+    store.publish_activity(|a| a.connection_generation = next);
+    kernel.release_disconnects.notify_waiters();
+    let report = batch.await.unwrap();
+    assert_eq!(report.skipped, 8);
+    assert_eq!(kernel.disconnects.lock().unwrap().len(), 4);
+    assert_eq!(handle.snapshot().activity.connections.len(), 12);
+    handle.shutdown().await.unwrap();
 }

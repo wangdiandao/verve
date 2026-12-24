@@ -9,6 +9,28 @@ use crate::commands::{AppCommand, CommandBus};
 use crate::error::CoreError;
 use crate::exit_ip::ExitIpInfo;
 
+/// Captured identities from one active connection frame, including a paused frame.
+#[derive(Debug)]
+pub struct ConnectionSelection {
+    /// Lifetime of the kernel supplying this frame.
+    pub generation: u64,
+    /// Unique pairs of connection ID and start time in Unix milliseconds.
+    pub targets: std::collections::HashSet<(String, u64)>,
+}
+
+/// Outcome for every confirmed identity.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DisconnectReport {
+    /// Successful kernel requests.
+    pub disconnected: usize,
+    /// Identities absent from the latest active frame.
+    pub gone: usize,
+    /// Rejected requests or invalid IDs.
+    pub failed: usize,
+    /// Requests withheld after the kernel changed.
+    pub skipped: usize,
+}
+
 /// Activity inspection and log/connection management commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ActivityCommand {
@@ -23,6 +45,13 @@ pub enum ActivityCommand {
         id: Option<String>,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Disconnects only identities frozen at confirmation.
+    DisconnectSelection {
+        /// Confirmed connection identities.
+        selection: ConnectionSelection,
+        /// Receives the summary after the activity snapshot is reconciled.
+        reply: oneshot::Sender<Result<DisconnectReport, CoreError>>,
     },
     /// Clears the in-memory `ActivitySlice::logs` ring buffer and bumps its revision.
     ClearLogs {
@@ -74,6 +103,17 @@ impl CommandBus {
                 id,
                 reply: Some(reply),
             })
+        })
+        .await
+    }
+
+    /// Disconnects the confirmed set without affecting later arrivals.
+    pub async fn disconnect_selection(
+        &self,
+        selection: ConnectionSelection,
+    ) -> Result<DisconnectReport, CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::DisconnectSelection { selection, reply })
         })
         .await
     }

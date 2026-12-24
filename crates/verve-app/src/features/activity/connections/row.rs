@@ -225,6 +225,7 @@ pub(crate) fn render_connection_row(
     ix: usize,
     src_idx: usize,
     source: &ConnectionRowSource,
+    view: &WeakEntity<ActivityView>,
     show_secondary_cols: bool,
     tokens: &ThemeTokens,
     mono_font: &SharedString,
@@ -306,9 +307,7 @@ pub(crate) fn render_connection_row(
     });
 
     let detail_source = source.clone();
-    let detail_store = store.clone();
-    let detail_commands = commands.clone();
-    let detail_shell = shell.clone();
+    let detail_view = view.clone();
 
     let rclick_source = source.clone();
     let rclick_store = store.clone();
@@ -393,15 +392,9 @@ pub(crate) fn render_connection_row(
                 .gap(px(10.0))
                 .on_click(move |_, window, cx| {
                     if let Some((conn, closed_ms)) = detail_source.get(src_idx) {
-                        let _ = open_connection_detail_sheet(
-                            conn.clone(),
-                            closed_ms,
-                            detail_store.clone(),
-                            detail_commands.clone(),
-                            detail_shell.clone(),
-                            window,
-                            cx,
-                        );
+                        let _ = detail_view.update(cx, |this, cx| {
+                            open_connection_detail_sheet(conn.clone(), closed_ms, this, window, cx);
+                        });
                     }
                 })
                 .on_mouse_down(MouseButton::Right, move |_, window, cx| {

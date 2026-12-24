@@ -297,12 +297,12 @@ async fn handle_http_request(
             state.lock().expect("lock").closed_connections.push(None);
             (StatusCode::NO_CONTENT, String::new())
         }
-        ("DELETE", "/connections/conn%201%2Fabc") => {
+        ("DELETE", "/connections/conn-1%20a%2Fbc") => {
             state
                 .lock()
                 .expect("lock")
                 .closed_connections
-                .push(Some("conn 1/abc".into()));
+                .push(Some("conn-1 a/bc".into()));
             (StatusCode::NO_CONTENT, String::new())
         }
         ("GET", pq) if pq.starts_with("/dns/query?") => {
@@ -804,7 +804,7 @@ async fn mock_ipc_rest_control_plane_round_trip() {
     );
 
     kernel
-        .close_connection(Some("conn 1/abc"))
+        .close_connection(Some("conn-1 a/bc"))
         .await
         .expect("close single connection succeeds");
     kernel
@@ -813,7 +813,7 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         .expect("close all connections succeeds");
     assert_eq!(
         state.lock().expect("lock").closed_connections,
-        vec![Some("conn 1/abc".into()), None]
+        vec![Some("conn-1 a/bc".into()), None]
     );
 }
 
