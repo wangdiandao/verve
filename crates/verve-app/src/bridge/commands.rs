@@ -1166,14 +1166,24 @@ impl CommandDispatcher {
             .await
     }
 
-    /// Decrypts and restores a local encrypted backup archive from `src_path`.
-    pub async fn request_restore_local_backup(
+    /// Prepare a local or WebDAV backup for review.
+    pub(crate) async fn preview_backup_restore(
         &self,
-        src_path: PathBuf,
-        passphrase: String,
+        source: verve_core::RestoreSource,
+        passphrase: Option<String>,
+    ) -> Result<verve_core::RestorePreview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.preview_backup_restore(source, passphrase).await })
+            .await
+    }
+
+    /// Apply exactly the reviewed archive.
+    pub(crate) async fn apply_backup_restore(
+        &self,
+        preview: verve_core::RestorePreview,
     ) -> Result<(), CoreError> {
         let bus = self.bus.clone();
-        self.call_on_tokio(async move { bus.restore_local_backup(src_path, passphrase).await })
+        self.call_on_tokio(async move { bus.apply_backup_restore(preview).await })
             .await
     }
 
@@ -1260,17 +1270,6 @@ impl CommandDispatcher {
     pub async fn request_webdav_list_snapshots(&self) -> Result<Vec<BackupMeta>, CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.webdav_list_snapshots().await })
-            .await
-    }
-
-    /// Downloads, decrypts, and restores a remote WebDAV snapshot by `id`.
-    pub async fn request_webdav_restore_snapshot(
-        &self,
-        id: String,
-        passphrase: Option<String>,
-    ) -> Result<(), CoreError> {
-        let bus = self.bus.clone();
-        self.call_on_tokio(async move { bus.webdav_restore_snapshot(id, passphrase).await })
             .await
     }
 

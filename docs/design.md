@@ -229,3 +229,7 @@ A remote profile’s details sheet shows the requested inbound counts and an **A
 ### Subscription version history
 
 The remote profile menu opens a version history sheet ordered newest first. Each revision shows its local date, time and size. Confirm the selected timestamp before restoring. A status chip identifies suspended scheduling. The existing profile refresh action resumes updates.
+
+### Encrypted backup restore preview
+
+Restoring a local backup or a WebDAV snapshot first checks the archive and previews changes. The confirmation groups profiles by addition, replacement and removal, and shows override file changes, the active profile and retained device settings. Cancelling discards the candidate. An incorrect passphrase, a corrupt archive or a compilation failure leaves the current configuration intact.

@@ -1089,6 +1089,9 @@ impl AutoLaunchBackend for SharedAutoLaunchBackend {
 pub(super) fn load_settings_for_startup(
     config_manager: &ConfigManager,
 ) -> Result<LoadedSettings, CoreError> {
+    if verve_sync::recover_interrupted_restore(config_manager)? {
+        tracing::warn!("recovered an interrupted backup restore from the local safety snapshot");
+    }
     let (syncable, syncable_notice) = config_manager.load_syncable_or_recover()?;
     let (local, local_notice) = config_manager.load_local_or_recover()?;
     let notices: Vec<StoreNotice> = syncable_notice.into_iter().chain(local_notice).collect();

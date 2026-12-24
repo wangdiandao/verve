@@ -16,6 +16,8 @@ mod profiles;
 pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};
 mod proxies;
 mod recovery;
+mod restore;
+pub use restore::{RestorePreview, RestoreSource};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -185,10 +187,9 @@ pub(super) enum InternalEvent {
         outcome: Result<maintenance::WebDavBackupOutcome, CoreError>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     },
-    WebDavArchivePulled {
-        passphrase: String,
-        result: Result<Vec<u8>, CoreError>,
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    BackupPreviewReady {
+        result: Result<RestorePreview, CoreError>,
+        reply: oneshot::Sender<Result<RestorePreview, CoreError>>,
     },
     UpdateChecked {
         automatic: bool,
@@ -1156,14 +1157,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } => {
                 self.finish_webdav_backup(automatic, outcome, reply);
             }
-            InternalEvent::WebDavArchivePulled {
-                passphrase,
-                result,
-                reply,
-            } => {
-                let res = self.finish_webdav_restore(passphrase, result).await;
+            InternalEvent::BackupPreviewReady { result, reply } => {
                 self.webdav_restore_in_flight = false;
-                send_reply("webdav_restore_snapshot", reply, res);
+                send_reply("preview_backup_restore", Some(reply), result);
             }
             InternalEvent::UpdateChecked {
                 automatic,

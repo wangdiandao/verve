@@ -10,6 +10,7 @@ mod general;
 mod kernel;
 mod maintenance;
 mod network;
+mod restore_review;
 mod safety_snapshots_sheet;
 mod validators;
 mod webdav_sheet;

@@ -122,65 +122,26 @@ impl WebDavHistorySheet {
             (!val.is_empty()).then_some(val)
         };
         let weak = cx.weak_entity();
-        let restore_id = id.clone();
-        let spec = ConfirmDialogSpec::new(
-            rust_i18n::t!("settings.maintenance.webdav.restore_confirm_title").into_owned(),
-            rust_i18n::t!(
-                "settings.maintenance.webdav.restore_confirm_desc",
-                id = id.as_str()
-            )
-            .into_owned(),
-            rust_i18n::t!("settings.maintenance.webdav.history_restore_btn").into_owned(),
-            move |window, cx| {
+        super::restore_review::open(
+            &self.shell,
+            self.commands.clone(),
+            verve_core::RestoreSource::WebDav(id.clone()),
+            passphrase,
+            move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.execute_restore(restore_id.clone(), passphrase.clone(), window, cx);
+                    this.commands.notify_info(
+                        rust_i18n::t!(
+                            "settings.maintenance.webdav.history_restored_toast",
+                            id = id.as_str()
+                        )
+                        .into_owned(),
+                    );
+                    cx.notify();
                 });
             },
-        )
-        .destructive(true);
-        self.shell.open_confirm(spec, window, cx);
-    }
-
-    fn execute_restore(
-        &mut self,
-        id: String,
-        passphrase: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.busy_snapshot_id = Some(id.clone());
-        self.error_message = None;
-        cx.notify();
-
-        let commands = self.commands.clone();
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                let res = commands
-                    .request_webdav_restore_snapshot(id.clone(), passphrase)
-                    .await;
-                let _ = cx.update(|_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.busy_snapshot_id = None;
-                        match res {
-                            Ok(()) => {
-                                this.commands.notify_info(
-                                    rust_i18n::t!(
-                                        "settings.maintenance.webdav.history_restored_toast",
-                                        id = id.as_str()
-                                    )
-                                    .into_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                this.error_message = Some(crate::i18n::localize_core_error(&err));
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
+            window,
+            cx,
+        );
     }
 
     fn request_delete(&self, id: String, window: &mut Window, cx: &mut Context<Self>) {

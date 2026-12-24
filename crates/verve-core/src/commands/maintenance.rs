@@ -30,14 +30,21 @@ pub enum MaintenanceCommand {
         /// Optional reply channel receiving [`BackupMeta`].
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     },
-    /// Decrypts and restores a local `.verve-backup` archive into the syncable domain.
-    RestoreLocalBackup {
-        /// Source `.verve-backup` file path.
-        src_path: PathBuf,
-        /// Decryption passphrase.
-        passphrase: String,
-        /// Optional reply channel receiving completion status.
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    /// Check a local or WebDAV backup before any file changes.
+    PreviewBackupRestore {
+        /// Archive location.
+        source: crate::RestoreSource,
+        /// User-entered backup passphrase. WebDAV can use the saved value.
+        passphrase: Option<String>,
+        /// One-shot restore plan.
+        reply: oneshot::Sender<Result<crate::RestorePreview, CoreError>>,
+    },
+    /// Commit a reviewed archive.
+    ApplyBackupRestore {
+        /// Single-use preview bound to this coordinator.
+        preview: Box<crate::RestorePreview>,
+        /// Completion status.
+        reply: oneshot::Sender<Result<(), CoreError>>,
     },
     /// Lists managed automatic local safety snapshots (`pre-restore-*` and `import-*`) under
     /// `backups/`, sorted newest-first.
@@ -78,15 +85,6 @@ pub enum MaintenanceCommand {
     WebDavListSnapshots {
         /// Optional reply channel receiving available [`BackupMeta`] entries.
         reply: Option<oneshot::Sender<Result<Vec<BackupMeta>, CoreError>>>,
-    },
-    /// Downloads, decrypts, and restores a remote WebDAV backup snapshot by `id`.
-    WebDavRestoreSnapshot {
-        /// Remote snapshot identifier to restore.
-        id: String,
-        /// Optional passphrase overriding `local.webdav.backup_passphrase`.
-        passphrase: Option<String>,
-        /// Optional reply channel receiving completion status.
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     /// Deletes a remote WebDAV backup snapshot by `id`.
     WebDavDeleteSnapshot {
@@ -236,11 +234,40 @@ impl CommandBus {
         src_path: impl Into<PathBuf>,
         passphrase: impl Into<String>,
     ) -> Result<(), CoreError> {
+        let preview = self
+            .preview_backup_restore(
+                crate::RestoreSource::Local(src_path.into()),
+                Some(passphrase.into()),
+            )
+            .await?;
+        self.apply_backup_restore(preview).await
+    }
+
+    /// Download if needed and prepare an immutable archive without touching local settings.
+    pub async fn preview_backup_restore(
+        &self,
+        source: crate::RestoreSource,
+        passphrase: Option<String>,
+    ) -> Result<crate::RestorePreview, CoreError> {
         self.call(|reply| {
-            AppCommand::Maintenance(MaintenanceCommand::RestoreLocalBackup {
-                src_path: src_path.into(),
-                passphrase: passphrase.into(),
-                reply: Some(reply),
+            AppCommand::Maintenance(MaintenanceCommand::PreviewBackupRestore {
+                source,
+                passphrase,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Consume the reviewed backup without reading the source again.
+    pub async fn apply_backup_restore(
+        &self,
+        preview: crate::RestorePreview,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::ApplyBackupRestore {
+                preview: Box::new(preview),
+                reply,
             })
         })
         .await
@@ -322,14 +349,10 @@ impl CommandBus {
         id: impl Into<String>,
         passphrase: Option<String>,
     ) -> Result<(), CoreError> {
-        self.call(|reply| {
-            AppCommand::Maintenance(MaintenanceCommand::WebDavRestoreSnapshot {
-                id: id.into(),
-                passphrase,
-                reply: Some(reply),
-            })
-        })
-        .await
+        let preview = self
+            .preview_backup_restore(crate::RestoreSource::WebDav(id.into()), passphrase)
+            .await?;
+        self.apply_backup_restore(preview).await
     }
 
     /// Deletes a remote WebDAV snapshot by `id`.

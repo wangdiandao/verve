@@ -14,9 +14,7 @@ use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, RuleSnaps
 use verve_sync::{
     BackupMeta, DynBackupBackend, KEEP_AUTO_SNAPSHOTS, LocalSafetySnapshot, WebDavBackend,
     WebDavDirectBypass, WebDavEndpoint, create_encrypted_archive_with_fingerprint,
-    export_encrypted_archive_to_file, list_local_safety_snapshots,
-    restore_encrypted_archive_from_file_with_safety_snapshot,
-    restore_encrypted_archive_with_safety_snapshot, restore_local_safety_snapshot,
+    export_encrypted_archive_to_file, list_local_safety_snapshots, restore_local_safety_snapshot,
     select_auto_snapshots_to_prune, syncable_fingerprint,
 };
 use verve_sys::{is_process_elevated, trim_process_working_set};
@@ -359,13 +357,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_export_local_backup(dest_path, passphrase).await;
                 send_reply("export_local_backup", reply, res);
             }
-            MaintenanceCommand::RestoreLocalBackup {
-                src_path,
+            MaintenanceCommand::PreviewBackupRestore {
+                source,
                 passphrase,
                 reply,
-            } => {
-                let res = self.handle_restore_local_backup(src_path, passphrase).await;
-                send_reply("restore_local_backup", reply, res);
+            } => self.spawn_backup_preview(source, passphrase, reply),
+            MaintenanceCommand::ApplyBackupRestore { preview, reply } => {
+                let result = self.apply_backup_preview(*preview).await;
+                send_reply("apply_backup_restore", Some(reply), result);
             }
             MaintenanceCommand::ListLocalSafetySnapshots { reply } => {
                 let res = self.handle_list_local_safety_snapshots().await;
@@ -387,13 +386,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             MaintenanceCommand::WebDavListSnapshots { reply } => {
                 self.spawn_webdav_list_snapshots(reply);
-            }
-            MaintenanceCommand::WebDavRestoreSnapshot {
-                id,
-                passphrase,
-                reply,
-            } => {
-                self.spawn_webdav_restore_snapshot(id, passphrase, reply);
             }
             MaintenanceCommand::WebDavDeleteSnapshot { id, reply } => {
                 self.spawn_webdav_delete_snapshot(id, reply);
@@ -1213,27 +1205,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(meta)
     }
 
-    pub(super) async fn handle_restore_local_backup(
-        &mut self,
-        src_path: PathBuf,
-        passphrase: String,
-    ) -> Result<(), CoreError> {
-        let manager = self.config_manager.clone();
-        let (restored, safety) = tokio::task::spawn_blocking(move || {
-            restore_encrypted_archive_from_file_with_safety_snapshot(
-                &manager,
-                &passphrase,
-                &src_path,
-            )
-        })
-        .await
-        .map_err(|_| CoreError::ChannelClosed)??;
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.latest_undo_restore_snapshot = Some(safety);
-        });
-        self.apply_restored_syncable(restored).await
-    }
-
     pub(super) async fn handle_list_local_safety_snapshots(
         &mut self,
     ) -> Result<Vec<LocalSafetySnapshot>, CoreError> {
@@ -1624,76 +1595,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    pub(super) fn spawn_webdav_restore_snapshot(
-        &mut self,
-        id: String,
-        passphrase: Option<String>,
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
-    ) {
-        if self.webdav_restore_in_flight || self.webdav_backup_in_flight {
-            send_reply(
-                "webdav_restore_snapshot",
-                reply,
-                Err(CoreError::InvalidInput(
-                    "a WebDAV restore or backup is already in progress".into(),
-                )),
-            );
-            return;
-        }
-        let resolved_pass = match resolve_backup_passphrase(
-            passphrase.as_deref(),
-            &self.local.webdav.backup_passphrase,
-        ) {
-            Ok(pass) => pass,
-            Err(err) => {
-                send_reply("webdav_restore_snapshot", reply, Err(err));
-                return;
-            }
-        };
-        let backend = match self.resolve_backup_backend() {
-            Ok(backend) => backend,
-            Err(err) => {
-                send_reply("webdav_restore_snapshot", reply, Err(err));
-                return;
-            }
-        };
-        self.webdav_restore_in_flight = true;
-        let tx = self.internal_tx.clone();
-        let cancel = self.shutdown_token.child_token();
-        tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = backend.pull_snapshot_boxed(&id) => res.map_err(CoreError::from),
-            };
-            let _ = tx.send(InternalEvent::WebDavArchivePulled {
-                passphrase: resolved_pass,
-                result,
-                reply,
-            });
-        });
-    }
-
-    /// Serializes decrypting/writing a pulled WebDAV backup archive and applying it on the
-    /// single-writer coordinator loop so concurrent commands cannot race disk writes.
-    pub(super) async fn finish_webdav_restore(
-        &mut self,
-        passphrase: String,
-        pulled: Result<Vec<u8>, CoreError>,
-    ) -> Result<(), CoreError> {
-        let archive = pulled?;
-        let manager = self.config_manager.clone();
-        let (restored, safety) = tokio::task::spawn_blocking(move || {
-            restore_encrypted_archive_with_safety_snapshot(&manager, &archive, &passphrase)
-        })
-        .await
-        .map_err(|_| CoreError::ChannelClosed)??;
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.latest_undo_restore_snapshot = Some(safety);
-        });
-        self.apply_restored_syncable(restored).await
-    }
-
     pub(super) fn spawn_webdav_delete_snapshot(
         &self,
         id: String,
@@ -2045,7 +1946,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.capture_tun_direct_dns_lookup()
     }
 
-    fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
+    pub(super) fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
         if let Some(ref custom) = self.backup_backend {
             return Ok(Arc::clone(custom));
         }
@@ -2311,7 +2212,7 @@ fn format_proxy_url_with_auth(proxy_url: &str, auth: Option<&ProxyCredentials>) 
     format!("{scheme}://{user}:{pass}@{rest}")
 }
 
-fn resolve_backup_passphrase(
+pub(super) fn resolve_backup_passphrase(
     override_pass: Option<&str>,
     configured_pass: &str,
 ) -> Result<String, CoreError> {

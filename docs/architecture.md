@@ -327,6 +327,10 @@ Startup checks the source and candidate digest before restoring an interrupted w
 
 <a id="core-extension-contracts"></a>
 
+### 5.6 Archive restore preflight and commit
+
+Local and WebDAV archives share a single-use restore candidate. A worker decrypts, validates, migrates and compiles the archived profiles. Core binds the prepared files to the current syncable domain fingerprint. The UI reads only a summary. Before commit the single writer checks the fingerprint and configuration revisions and rejects stale previews. Confirmation uses the reviewed bytes, creates a local safety snapshot and reuses the rollback-aware restore path. Passphrases, archive contents and device credentials stay out of UI snapshots. Confirmation expires after ten minutes. During disk writes, `backups/restore.pending` identifies the pre-restore snapshot. Startup restores that snapshot before loading settings if the marker remains.
+
 ## 6. Core extension contracts
 
 ```rust

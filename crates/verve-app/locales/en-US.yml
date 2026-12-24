@@ -1036,6 +1036,21 @@ settings:
       flush_dns_failed: "Failed to flush DNS cache: %{error}"
   import_from_client: "Import from Other Clients"
   maintenance:
+    review:
+      title: "Review restore"
+      added: "Add"
+      replaced: "Replace"
+      removed: "Remove"
+      overrides: "Override files changed"
+      orphaned: "Unused profile files removed"
+      active: "Active profile"
+      settings: "Synced settings"
+      kept: "Device settings retained"
+      changed: "Changed"
+      unchanged: "Unchanged"
+      stale: "Configuration changed. Review the backup again."
+      checking: "Checking backup"
+      applying: "Restoring"
     local_backup:
       title: "Local Encrypted Backup & Restore"
       open_btn: "Export / Restore..."
@@ -1050,8 +1065,6 @@ settings:
       restore_btn: "Restore Backup"
       exported_toast: "Exported encrypted backup (%{size})"
       restored_toast: "Restored syncable configuration from local backup"
-      restore_confirm_title: "Restore Local Encrypted Backup?"
-      restore_confirm_desc: "Replaces syncable config while keeping local settings."
       restore_confirm_btn: "Restore Now"
     safety_snapshots:
       title: "Local Safety Snapshots"
@@ -1168,8 +1181,6 @@ settings:
       history_delete_btn: "Delete"
       history_restored_toast: "Restored configuration from snapshot %{id}"
       history_deleted_toast: "Deleted remote snapshot %{id}"
-      restore_confirm_title: "Restore Remote Snapshot?"
-      restore_confirm_desc: "Downloads and replaces syncable config (%{id})."
       delete_confirm_title: "Delete Remote Snapshot?"
       delete_confirm_desc: "Permanently deletes remote snapshot %{id}."
     logs_dirs:
