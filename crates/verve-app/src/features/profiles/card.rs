@@ -130,7 +130,13 @@ impl ProfilesView {
                     ),
             );
 
-        if let Some(mins) = remote_interval_mins {
+        if profiles.paused_subscription_ids.contains(&entry.id) && remote_interval_mins.is_some() {
+            pills_row = pills_row.child(
+                TonalPill::new(rust_i18n::t!("profiles.history.paused").into_owned())
+                    .tone(TonalPillTone::Warning)
+                    .leading_icon(symbol_icon(Symbol::PAUSE).size(px(13.0))),
+            );
+        } else if let Some(mins) = remote_interval_mins {
             pills_row = pills_row.child(
                 TonalPill::new(format_update_interval(mins))
                     .tone(TonalPillTone::Neutral)
@@ -345,6 +351,23 @@ impl ProfilesView {
                 .on_activate(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.preview_update(id.clone(), name.clone(), window, cx)
+                    });
+                }),
+            );
+        }
+
+        if is_remote {
+            let view = cx.weak_entity();
+            let history_id = entry.id.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-history-{idx}"),
+                    rust_i18n::t!("profiles.history.action").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::HISTORY))
+                .on_activate(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_subscription_history(&history_id, window, cx);
                     });
                 }),
             );

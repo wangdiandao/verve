@@ -772,6 +772,52 @@ async fn transactional_reloads_rollback_active_yaml_and_profile_yaml_on_failure(
         good_active_yaml
     );
 
+    let bus = handle.bus();
+    let id = entry.id;
+    assert!(
+        bus.subscription_history(id.clone())
+            .await
+            .unwrap()
+            .revisions
+            .is_empty()
+    );
+    // Apply a prepared preview, then fail the first attempt to restore its predecessor.
+    let preview = bus.preview_refresh(id.clone()).await.unwrap();
+    bus.apply_refresh(preview).await.unwrap();
+    let history = bus.subscription_history(id.clone()).await.unwrap();
+    assert_eq!(history.revisions.len(), 1);
+    let revision = history.revisions[0].id;
+    let v2_yaml = std::fs::read_to_string(profiles_dir.join(&entry.file_name)).unwrap();
+    assert_ne!(v2_yaml, v1_profile_yaml);
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    assert!(
+        bus.restore_subscription_revision(id.clone(), revision)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(profiles_dir.join(&entry.file_name)).unwrap(),
+        v2_yaml
+    );
+    assert_eq!(bus.subscription_history(id.clone()).await.unwrap(), history);
+    bus.restore_subscription_revision(id.clone(), revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(profiles_dir.join(&entry.file_name)).unwrap(),
+        v1_profile_yaml
+    );
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+        good_active_yaml
+    );
+    assert!(
+        handle
+            .snapshot()
+            .profiles
+            .paused_subscription_ids
+            .contains(&id)
+    );
     handle.shutdown().await.unwrap();
 }
 

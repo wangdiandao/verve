@@ -850,6 +850,93 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         })
         .unwrap();
     }
+
+    // A real update archives the previous version. The sheet must confirm before restoring it.
+    fetcher
+        .responses
+        .lock()
+        .unwrap()
+        .get_mut(active_remote_url)
+        .unwrap()
+        .raw_yaml
+        .push_str("\n# remote revision\n");
+    rt.block_on(handle.bus().refresh_profile(primary_remote_id.clone()))
+        .unwrap();
+    let history = rt
+        .block_on(handle.bus().subscription_history(primary_remote_id.clone()))
+        .unwrap();
+    assert_eq!(history.revisions.len(), 1);
+    let restore_id = format!("profile-restore-{}", history.revisions[0].id);
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.open_subscription_history("home-local", window, cx));
+                assert!(v.open_subscription_history(&primary_remote_id, window, cx));
+            });
+        })
+        .unwrap();
+        wait_until(
+            cx,
+            Duration::from_secs(5),
+            "historical subscription available",
+            |cx| {
+                cx.update_window(window, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    gpui_base::test_support::find(window, &[], &ElementId::from(restore_id.clone()))
+                        .is_some()
+                })
+                .unwrap()
+            },
+        );
+        cx.update_window(window, |_, window, cx| {
+            click_observed_element(window, restore_id.clone(), cx);
+            let _ = window.draw(cx);
+            assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+            click_observed_element(
+                window,
+                if locale == "zh-CN" {
+                    "cancel"
+                } else {
+                    "confirm"
+                },
+                cx,
+            );
+            let _ = window.draw(cx);
+            if locale == "zh-CN" {
+                assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
+                assert!(
+                    !handle
+                        .snapshot()
+                        .profiles
+                        .paused_subscription_ids
+                        .contains(&primary_remote_id)
+                );
+                shell
+                    .read(cx)
+                    .shell_handle()
+                    .clone()
+                    .close_sheet(window, cx);
+            }
+        })
+        .unwrap();
+    }
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "restore pauses scheduled updates and closes history",
+        |cx| {
+            cx.read(|cx| {
+                !shell.read(cx).sheet_host().read(cx).is_open(cx)
+                    && store
+                        .read(cx)
+                        .profiles()
+                        .paused_subscription_ids
+                        .contains(&primary_remote_id)
+            })
+        },
+    );
+
     // 6. Open destructive Delete confirmation dialog and click its real "confirm" button!
     assert!(cx.read(|cx| {
         store

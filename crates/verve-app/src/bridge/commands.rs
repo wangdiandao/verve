@@ -914,6 +914,24 @@ impl CommandDispatcher {
             .await
     }
 
+    pub(crate) async fn subscription_history(
+        &self,
+        id: String,
+    ) -> Result<verve_core::config::SubscriptionHistory, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.subscription_history(id).await })
+            .await
+    }
+    pub(crate) async fn restore_subscription_revision(
+        &self,
+        id: String,
+        revision: i64,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.restore_subscription_revision(id, revision).await })
+            .await
+    }
+
     pub(crate) async fn preview_update(
         &self,
         id: String,

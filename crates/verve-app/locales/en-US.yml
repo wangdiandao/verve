@@ -358,6 +358,15 @@ proxies:
     show_more_nodes: "Show more (%{remaining} remaining)"
 
 profiles:
+  history:
+    action: "Version history"
+    title: "Version history · %{name}"
+    empty: "No previous versions"
+    paused: "Scheduled updates paused"
+    restore: "Restore"
+    confirm: "Restore %{time} (#%{revision})?"
+    effect: "The current version will be archived. Scheduled updates pause until a manual refresh succeeds."
+    restored: "Subscription restored"
   preview:
     action: "Preview update"
     nodes: "Proxies"
