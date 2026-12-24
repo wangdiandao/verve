@@ -372,6 +372,13 @@ profiles:
     stale: "Preview expired. Preview the update again."
     same: "No runtime changes"
     title: "Update preview · %{name}"
+  inbounds:
+    scope: "Extra inbounds"
+    pending: "Pending approval"
+    allow: "Allow extra inbounds"
+    listeners: "Listeners"
+    tunnels: "Tunnels"
+    changed: "Subscription changed. Review the new request."
   title: "Profiles"
   compile_failed: "Last profile compile failed"
   overrides_skipped: "%{count} override(s) failed and were skipped; the profile runs without them"

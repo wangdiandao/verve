@@ -392,3 +392,9 @@ pub trait BackupBackend: Send + Sync + 'static {
 ### Subscription preview transaction
 
 Core reuses subscription routing and conditional requests and compiles candidates off the UI thread. Preview leaves files, validators and runtime state unchanged. The view receives a summary and an opaque single-use candidate. Raw data stays out of snapshots. Apply checks source, base file, compilation inputs, active profile and selections before reusing the downloaded and compiled bytes. A running profile follows normal kernel validation, incremental apply and rollback.
+
+### Extra inbounds from a subscription
+
+After parsing a remote source and before applying global overrides, the compiler compares the canonical digest of its `listeners` and `tunnels` with the device grant in the compile context. A missing or mismatched grant removes both source fields and records an `inbound-policy` warning. The downloaded file, proxies and unrelated settings remain intact. Preview, trial runs, activation, scheduled updates and startup use the same check. Local files and user overrides retain their existing behavior.
+
+Device-only `state.db` metadata in `kv_meta` associates a profile ID with URL and inbound digests. Backups and sync omit grants. Editing a URL or deleting a profile clears its grant. The first upgrade carries forward only the active remote profile’s inbound scope that matches the previous local `active.yaml`. Saving a grant rechecks the source and scope. If either changed, review it again. Running profiles apply immediately and restore the previous grant on failure.

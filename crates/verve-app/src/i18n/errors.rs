@@ -55,6 +55,7 @@ pub fn localize_core_error(err: &CoreError) -> String {
             rust_i18n::t!("errors.core.geo_data", detail = detail.as_str()).into_owned()
         }
         CoreError::PreviewExpired => rust_i18n::t!("profiles.preview.stale").into_owned(),
+        CoreError::InboundReviewChanged => rust_i18n::t!("profiles.inbounds.changed").into_owned(),
         CoreError::InvalidInput(detail) => {
             rust_i18n::t!("errors.core.invalid_input", detail = detail.as_str()).into_owned()
         }

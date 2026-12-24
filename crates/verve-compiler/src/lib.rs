@@ -1,6 +1,7 @@
 //! Immutable layered configuration compilation pipeline (`CompilerStage`, YAML Merge, and `ScriptEngine`).
 
 mod authority;
+mod inbounds;
 mod merge;
 mod model;
 mod normalize;
@@ -13,6 +14,7 @@ pub use authority::{
     AuthorityOwner, IgnoredFieldChange, locate_override_path_line, locate_script_path_line,
     locate_yaml_path_line,
 };
+pub use inbounds::{InboundPolicy, InboundScope};
 pub use model::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompiledConfig,
     RuntimeInjectionConfig, StageLog, StageLogLevel, TunInjectionConfig,

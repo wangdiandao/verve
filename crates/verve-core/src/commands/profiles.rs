@@ -28,6 +28,22 @@ pub enum ProfileCommand {
         /// Updated profile.
         reply: oneshot::Sender<Result<ProfileEntry, CoreError>>,
     },
+    /// Inspect additional listeners and tunnels declared by a remote profile.
+    ReviewInbounds {
+        /// Target profile.
+        profile_id: String,
+        /// Counts and device approval for this exact scope.
+        reply: oneshot::Sender<Result<Option<crate::InboundReview>, CoreError>>,
+    },
+    /// Allow or revoke the exact scope returned by the latest review.
+    SetInboundGrant {
+        /// Reviewed scope.
+        review: crate::InboundReview,
+        /// Desired device authorization.
+        allow: bool,
+        /// Updated review following a successful commit.
+        reply: oneshot::Sender<Result<crate::InboundReview, CoreError>>,
+    },
     /// Imports or updates a local profile YAML (and optional merge overlay) on disk and in `settings.toml`.
     ImportLocalProfile {
         /// Stable unique profile identifier.
@@ -197,6 +213,31 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Profile(ProfileCommand::ApplyRefresh {
                 preview: Box::new(preview),
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Read the current extra inbound scope for a remote source.
+    pub async fn review_inbounds(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<crate::InboundReview>, CoreError> {
+        self.call(|reply| AppCommand::Profile(ProfileCommand::ReviewInbounds { profile_id, reply }))
+            .await
+    }
+
+    /// Commit the device grant after verifying that the source is unchanged.
+    pub async fn set_inbound_grant(
+        &self,
+        review: crate::InboundReview,
+        allow: bool,
+    ) -> Result<crate::InboundReview, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::SetInboundGrant {
+                review,
+                allow,
                 reply,
             })
         })

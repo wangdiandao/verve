@@ -41,6 +41,8 @@ pub struct SubscriptionChanges {
     pub other: bool,
     /// Number of skipped override stages on the candidate.
     pub skipped: usize,
+    /// The remote candidate includes extra inbounds that still need device approval.
+    pub pending_inbounds: bool,
 }
 
 /// Single-use transaction. Debug output intentionally omits the source and rendered data.
@@ -201,6 +203,10 @@ impl Candidate {
                 &self.selections,
             )?;
             summary.skipped = prepared.skipped.len();
+            summary.pending_inbounds = prepared
+                .logs
+                .iter()
+                .any(|log| log.stage == "inbound-policy");
             self.prepared = Some(prepared);
         }
         Ok(SubscriptionPreview {

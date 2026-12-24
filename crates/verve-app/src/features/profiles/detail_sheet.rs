@@ -1,4 +1,4 @@
-//! Scoped read-only detail sheet for inspecting a registered profile's metadata and usage,
+//! Scoped detail sheet for inspecting a registered profile's metadata and usage,
 //! styled with Concept C ("Editorial Sanctuary") `SegmentedGroup` / `SegmentedRow` containment
 //! and animated `WavyQuotaBar` progress.
 
@@ -7,7 +7,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{ControlSize, IconButton, Text, Tooltip};
+use gpui_material::{ControlSize, IconButton, Switch, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource};
 use verve_core::{DomainKind, FetchDiagnostics, FetchRoute};
@@ -30,6 +30,9 @@ pub(super) struct ProfileDetailSheet {
     fallback_entry: ProfileEntry,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    inbounds: Option<verve_core::InboundReview>,
+    updating_inbounds: bool,
+    review_generation: u64,
     _store_sub: Subscription,
 }
 
@@ -40,18 +43,81 @@ impl ProfileDetailSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
             if matches!(ev.0, DomainKind::Profiles) {
+                if !this.updating_inbounds {
+                    this.load_inbounds(cx);
+                }
                 cx.notify();
             }
         });
-        Self {
+        let mut sheet = Self {
             profile_id: entry.id.clone(),
             fallback_entry: entry,
             store,
             commands,
+            inbounds: None,
+            updating_inbounds: false,
+            review_generation: 0,
             _store_sub: store_sub,
+        };
+        sheet.load_inbounds(cx);
+        sheet
+    }
+
+    fn load_inbounds(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.fallback_entry.source, ProfileSource::Remote { .. }) {
+            return;
         }
+        self.review_generation = self.review_generation.wrapping_add(1);
+        let generation = self.review_generation;
+        let id = self.profile_id.clone();
+        let commands = self.commands.clone();
+        cx.spawn(async move |this, cx| {
+            let result = commands.review_inbounds(id).await;
+            let _ = this.update(cx, |sheet, cx| {
+                if sheet.review_generation != generation {
+                    return;
+                }
+                sheet.inbounds = match result {
+                    Ok(review) => review,
+                    Err(err) => {
+                        commands.notify_core_error(&err);
+                        None
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_inbounds(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(review) = self.inbounds.clone() else {
+            return;
+        };
+        if self.updating_inbounds || review.allowed == allow {
+            return;
+        }
+        self.updating_inbounds = true;
+        self.review_generation = self.review_generation.wrapping_add(1);
+        cx.notify();
+        let commands = self.commands.clone();
+        cx.spawn(async move |this, cx| {
+            let result = commands.set_inbound_grant(review, allow).await;
+            if let Err(err) = &result {
+                commands.notify_core_error(err);
+            }
+            let _ = this.update(cx, |sheet, cx| {
+                sheet.updating_inbounds = false;
+                match result {
+                    Ok(current) => sheet.inbounds = Some(current),
+                    Err(_) => sheet.load_inbounds(cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -361,6 +427,54 @@ impl Render for ProfileDetailSheet {
                     .padding_x(px(16.0))
                     .padding_y(px(12.0))
                     .child(fetch_row),
+            );
+        }
+
+        if let Some(review) = &self.inbounds {
+            let weak = cx.weak_entity();
+            let label = rust_i18n::t!("profiles.inbounds.allow").into_owned();
+            let counts = [
+                (
+                    rust_i18n::t!("profiles.inbounds.listeners"),
+                    review.listeners,
+                ),
+                (rust_i18n::t!("profiles.inbounds.tunnels"), review.tunnels),
+            ]
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(label, count)| format!("{label} {count}"))
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+            info_group = info_group.row(
+                SegmentedRow::new()
+                    .padding_x(px(16.))
+                    .padding_y(px(12.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(Text::title_small(label.clone()))
+                                    .child(Text::body_medium(counts).color(ColorRole::Primary)),
+                            )
+                            .child(
+                                Switch::new("profile-inbound-grant", label, review.allowed)
+                                    .show_label(false)
+                                    .disabled(self.updating_inbounds)
+                                    .on_change(move |enabled, _, cx| {
+                                        let _ = weak.update(cx, |sheet, cx| {
+                                            sheet.apply_inbounds(enabled, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
             );
         }
 

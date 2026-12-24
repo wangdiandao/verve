@@ -1417,6 +1417,7 @@ mod tests {
     fn starter_templates_compile_cleanly_through_pipeline() {
         let pipeline = CompilerPipeline::new(std::sync::Arc::new(QuickJsScriptEngine));
         let ctx = CompileContext {
+            inbound_policy: Default::default(),
             profile_name: "demo".into(),
             profile_merge_yaml: Some(STARTER_MERGE_YAML_TEMPLATE.to_owned()),
             profile_script: Some(STARTER_JS_SCRIPT_TEMPLATE.to_owned()),

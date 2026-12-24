@@ -737,6 +737,136 @@ impl ServiceIpcClient for DelayedBootServiceIpc {
     }
 }
 
+#[tokio::test]
+async fn device_grant_tracks_exact_source_and_only_migrates_active_scope_once() {
+    const RAW: &str =
+        "listeners: [{name: requested, type: http, port: 18001}]\nrules: [\"MATCH,DIRECT\"]\n";
+    for legacy_match in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+        let mut settings = manager.load_syncable().unwrap();
+        let id = "review".to_string();
+        let url = "https://example.com/test?token=private";
+        let filename = "review.yaml";
+        let profile = ProfileEntry {
+            id: id.clone(),
+            name: "Review".into(),
+            source: ProfileSource::Remote {
+                url: url.to_owned(),
+                update_interval_mins: None,
+                use_proxy: false,
+                user_agent: None,
+                timeout_secs: None,
+                accept_invalid_certs: false,
+            },
+            file_name: filename.into(),
+            merge_file_name: None,
+            script_file_name: None,
+        };
+        manager.write_profile_yaml(filename, RAW).unwrap();
+        settings.profiles.push(profile);
+        settings.active_profile_id = Some(id.clone());
+        manager.save_syncable(&settings).unwrap();
+        let path = manager.profiles_dir().join(filename);
+        std::fs::create_dir_all(manager.runtime_dir()).unwrap();
+        let active_path = manager.active_yaml_path();
+        std::fs::write(
+            &active_path,
+            if legacy_match {
+                RAW.to_owned()
+            } else {
+                RAW.replace("18001", "18002")
+            },
+        )
+        .unwrap();
+        let spawn = |manager| {
+            AppCoordinator::spawn(
+                manager,
+                CompilerPipeline::default(),
+                KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+                Arc::new(NoopKernel),
+                CoordinatorConfig {
+                    control_endpoint: ControlEndpoint::default_for_session("inbound-review"),
+                    system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut handle = spawn(manager);
+        let bus = handle.bus();
+        let request = bus.review_inbounds(id.clone()).await.unwrap().unwrap();
+        assert_eq!(
+            (request.listeners, request.tunnels, request.allowed),
+            (1, 0, legacy_match)
+        );
+        assert!(!format!("{request:?}").contains("private"));
+        let confirmed = bus.set_inbound_grant(request, true).await.unwrap();
+        let rendered = bus
+            .preview_compile(Some(id.clone()), None)
+            .await
+            .unwrap()
+            .compiled_yaml
+            .unwrap();
+        assert!(rendered.contains("requested"));
+        let db = verve_core::config::StateStore::open(&dir.path().join("state.db")).unwrap();
+        let key = format!("{}{id}", verve_core::config::KV_META_INBOUND_PREFIX);
+        let (stored, _) = db.get_kv_meta(&key).unwrap().unwrap();
+        assert!(!stored.contains("private"));
+        assert!(!stored.contains("18001"));
+        let updated = RAW.replace("18001", "18101");
+        std::fs::write(&path, &updated).unwrap();
+        let draft = bus.preview_compile(Some(id.clone()), None).await.unwrap();
+        assert!(!draft.compiled_yaml.unwrap().contains("requested"));
+        assert!(
+            draft
+                .logs
+                .iter()
+                .any(|entry| entry.stage == "inbound-policy")
+        );
+        assert!(matches!(
+            bus.set_inbound_grant(confirmed, false).await,
+            Err(CoreError::InboundReviewChanged)
+        ));
+        let current = bus.review_inbounds(id.clone()).await.unwrap().unwrap();
+        assert!(!current.allowed);
+        bus.set_inbound_grant(current, true).await.unwrap();
+        bus.update_profile_meta(
+            id.clone(),
+            "Review",
+            Some("https://example.com/other".into()),
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(db.get_kv_meta(&key).unwrap().is_none());
+        let current = bus.review_inbounds(id.clone()).await.unwrap().unwrap();
+        assert!(!current.allowed);
+        let confirmed = bus.set_inbound_grant(current, true).await.unwrap();
+        bus.set_inbound_grant(confirmed, false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        handle.shutdown().await.unwrap();
+        drop(handle);
+        std::fs::write(active_path, &updated).unwrap();
+        let mut second = spawn(ConfigManager::open(dir.path()).unwrap());
+        let current = second
+            .bus()
+            .review_inbounds(id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!current.allowed);
+        second.bus().set_inbound_grant(current, true).await.unwrap();
+        db.remove_profile_metadata(&id).unwrap();
+        assert!(db.get_kv_meta(&key).unwrap().is_none());
+        second.shutdown().await.unwrap();
+    }
+}
+
 struct CountingFetcher {
     calls: Arc<AtomicUsize>,
 }
@@ -880,7 +1010,7 @@ async fn preview_is_read_only_single_use_and_rejects_stale_confirmations() {
                 assert!(req.to_lowercase().contains("if-none-match: \"v1\""));
             }
             let body = format!(
-                "proxies:\n  - {{ name: node-{version}, type: direct }}\nproxy-groups:\n  - {{ name: Auto, type: select, proxies: [node-{version}] }}\nrules:\n  - MATCH,Auto\n"
+                "listeners: [{{name: test, type: http, port: 1800{version}}}]\nproxies:\n  - {{ name: node-{version}, type: direct }}\nproxy-groups:\n  - {{ name: Auto, type: select, proxies: [node-{version}] }}\nrules:\n  - MATCH,Auto\n"
             );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"v{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -919,6 +1049,7 @@ async fn preview_is_read_only_single_use_and_rejects_stale_confirmations() {
     assert_eq!(current.changes.proxies.added_names, ["node-4"]);
     assert_eq!(current.changes.proxies.removed_names, ["node-1"]);
     assert_eq!(current.changes.groups.modified, 1);
+    assert!(current.changes.pending_inbounds);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     server.await.unwrap();
     bus.apply_refresh(current).await.unwrap();

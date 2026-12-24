@@ -233,16 +233,18 @@ impl CompilerPipeline {
                 column: None,
                 message: "profile YAML must not be empty".into(),
             })?;
-        let root_map = parsed.map;
-        let parse_warnings = parsed.warnings;
+        let mut root_map = parsed.map;
+        let mut logs: Vec<_> = parsed
+            .warnings
+            .into_iter()
+            .map(|msg| StageLog::warning("parse", msg))
+            .collect();
+        ctx.inbound_policy.filter(&mut root_map, &mut logs);
 
         let protected = ProtectedFields::for_runtime(&ctx.runtime);
         let mut state = RunState {
             doc: Value::Object(root_map),
-            logs: parse_warnings
-                .into_iter()
-                .map(|msg| StageLog::warning("parse", msg))
-                .collect(),
+            logs,
             diagnostics: Vec::new(),
             skipped: Vec::new(),
             ignored_changes: Vec::new(),

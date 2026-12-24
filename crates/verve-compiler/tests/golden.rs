@@ -61,6 +61,7 @@ fn base_context(settings: CaseSettings) -> CompileContext {
         _ => ProxyMode::Rule,
     };
     CompileContext {
+        inbound_policy: Default::default(),
         profile_name: "Demo".into(),
         profile_merge_yaml: None,
         profile_script: None,

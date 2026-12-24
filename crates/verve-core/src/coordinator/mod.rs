@@ -5,6 +5,8 @@ mod builder;
 mod client_import;
 mod geodata;
 mod hotkeys;
+mod inbounds;
+pub use inbounds::InboundReview;
 mod lifecycle;
 mod maintenance;
 mod network;
@@ -348,6 +350,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 "SQLite state store recovered at startup"
             );
             store_notices.push(notice);
+        }
+        if let Err(error) =
+            inbounds::carry_forward_active_scope(&config_manager, &syncable, &state_store)
+        {
+            tracing::warn!(%error, "could not carry forward subscription inbound scope");
         }
         let sysproxy_backend = config
             .system_proxy_backend
