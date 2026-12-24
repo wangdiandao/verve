@@ -1,5 +1,6 @@
 //! Profile registry, non-blocking remote subscription import/refresh, and profile activation.
 
+pub(super) mod preview;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -411,6 +412,13 @@ pub(super) fn system_proxy_url(
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_profile_command(&mut self, command: ProfileCommand) {
         match command {
+            ProfileCommand::PreviewRefresh { profile_id, reply } => {
+                self.preview_subscription(profile_id, reply)
+            }
+            ProfileCommand::ApplyRefresh { preview, reply } => {
+                let result = self.apply_subscription(*preview).await;
+                send_reply("apply_refresh", Some(reply), result);
+            }
             ProfileCommand::ImportLocalProfile {
                 id,
                 name,
@@ -1110,20 +1118,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             )));
         }
 
+        self.finish_refresh(profile_id, requested_url, outcome, None)
+            .await
+    }
+
+    async fn finish_refresh(
+        &mut self,
+        profile_id: &str,
+        requested_url: &str,
+        outcome: FetchOutcome,
+        prepared: Option<verve_compiler::CompileReport>,
+    ) -> Result<ProfileEntry, CoreError> {
         let FetchOutcome {
             result: fetched,
             diagnostics,
         } = outcome;
         let result = self
-            .commit_refreshed_profile_inner(profile_id, requested_url, fetched)
+            .commit_refreshed_profile_inner(profile_id, requested_url, fetched, prepared)
             .await;
 
         let now = now_unix_secs();
         let profile_exists = self.syncable.profiles.iter().any(|p| p.id == profile_id);
         self.snapshots.publish_profiles(|profiles| {
-            if is_current {
-                profiles.refreshing_profile_ids.remove(profile_id);
-            }
+            profiles.refreshing_profile_ids.remove(profile_id);
             match &result {
                 Ok(_) => {
                     profiles.refresh_failures.remove(profile_id);
@@ -1176,6 +1193,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
         requested_url: &str,
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
+        prepared: Option<verve_compiler::CompileReport>,
     ) -> Result<ProfileEntry, CoreError> {
         let details = fetched?;
         let not_modified = details.not_modified;
@@ -1208,7 +1226,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             if is_active
                 && self.supervisor.is_running()
                 && let Err(err) = self
-                    .compile_reload_and_refresh_active(profile_id, None)
+                    .apply_refreshed_profile(profile_id, prepared, &fetched.raw_yaml)
                     .await
             {
                 if let Some(prev) = previous_yaml

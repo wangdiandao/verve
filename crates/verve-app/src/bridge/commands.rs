@@ -895,6 +895,24 @@ impl CommandDispatcher {
             .await
     }
 
+    pub(crate) async fn preview_update(
+        &self,
+        id: String,
+    ) -> Result<verve_core::SubscriptionPreview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.preview_refresh(id).await })
+            .await
+    }
+
+    pub(crate) async fn apply_update_preview(
+        &self,
+        preview: verve_core::SubscriptionPreview,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.apply_refresh(preview).await.map(|_| ()) })
+            .await
+    }
+
     /// Refreshes all remote profiles and returns the per-profile [`BatchRefreshResult`].
     pub async fn request_refresh_all_profiles(&self) -> Result<BatchRefreshResult, CoreError> {
         let bus = self.bus.clone();

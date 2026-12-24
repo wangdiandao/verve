@@ -864,3 +864,65 @@ async fn cold_boot_gate_delays_due_profile_auto_update_until_bootstrap_settled()
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn preview_is_read_only_single_use_and_rejects_stale_confirmations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/profile?token=private_token",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move {
+        for version in 1..=4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            if version > 1 {
+                assert!(req.to_lowercase().contains("if-none-match: \"v1\""));
+            }
+            let body = format!(
+                "proxies:\n  - {{ name: node-{version}, type: direct }}\nproxy-groups:\n  - {{ name: Auto, type: select, proxies: [node-{version}] }}\nrules:\n  - MATCH,Auto\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"v{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let profiles = manager.profiles_dir();
+    let mut handle = AppCoordinator::spawn(
+        manager,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(NoopKernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("preview-test"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bus = handle.bus();
+    let entry = bus
+        .import_remote_profile(url, Some("Preview".into()))
+        .await
+        .unwrap();
+    let path = profiles.join(&entry.file_name);
+    let original = std::fs::read(&path).unwrap();
+    let cancelled = bus.preview_refresh(entry.id.clone()).await.unwrap();
+    assert!(!format!("{cancelled:?}").contains("private_token"));
+    drop(cancelled);
+    let stale = bus.preview_refresh(entry.id.clone()).await.unwrap();
+    let current = bus.preview_refresh(entry.id.clone()).await.unwrap();
+    assert_eq!(current.changes.proxies.added_names, ["node-4"]);
+    assert_eq!(current.changes.proxies.removed_names, ["node-1"]);
+    assert_eq!(current.changes.groups.modified, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    server.await.unwrap();
+    bus.apply_refresh(current).await.unwrap();
+    assert!(bus.apply_refresh(stale).await.is_err());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("node-4"));
+    handle.shutdown().await.unwrap();
+}

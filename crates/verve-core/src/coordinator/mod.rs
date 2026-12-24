@@ -10,6 +10,7 @@ mod maintenance;
 mod network;
 mod overrides;
 mod profiles;
+pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};
 mod proxies;
 mod recovery;
 

@@ -350,6 +350,41 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
         .expect("populated remote profile draw must succeed");
     }
 
+    let (id, name) = cx.read(|cx| {
+        let entry = &store.read(cx).profiles().profiles[0];
+        (entry.id.clone(), entry.name.clone())
+    });
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.preview_update(id.clone(), name.clone(), window, cx)
+            });
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        wait_until(
+            cx,
+            Duration::from_secs(5),
+            "subscription preview ready",
+            |cx| {
+                cx.update_window(window, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    gpui_base::test_support::find(window, &[], &ElementId::from("preview-cancel"))
+                        .is_some()
+                })
+                .unwrap()
+            },
+        );
+        cx.update_window(window, |_, window, cx| {
+            click_observed_element(window, "preview-cancel", cx);
+        })
+        .unwrap();
+        wait_until(cx, Duration::from_secs(3), "preview closed", |cx| {
+            cx.read(|cx| !root.read(cx).sheet_host.read(cx).is_open(cx))
+        });
+    }
+
     // 4. Submit a clash:// deep-link via the pill URL bar and wait for import completion.
     wait_until(
         cx,

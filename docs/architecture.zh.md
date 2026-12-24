@@ -387,3 +387,7 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **JS 覆写沙箱** | `rquickjs` (QuickJS-NG) | `ScriptEngine` 内存/超时沙箱隔离与日志捕获 |
 | **订阅拉取与加密同步** | `reqwest`（HTTP / WebDAV）+ `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` 实现与同步域加密归档 |
 | **观测与多语言** | `tracing` + `tracing-subscriber` + `tracing-appender` + `rust-i18n` | 结构化诊断包导出与自动日志轮转清理 |
+
+### 订阅预览事务
+
+核心复用订阅路由和条件请求，在后台编译候选。预览不写配置、缓存验证器或运行状态。只向视图暴露摘要和不可复制的一次性候选，避免将原文放入快照。提交前校验来源、原文件、编译输入、活动配置和选择是否仍匹配。应用时不重复下载或执行脚本，运行中沿用内核校验、增量应用和失败回滚。

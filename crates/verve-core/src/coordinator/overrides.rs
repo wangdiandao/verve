@@ -725,7 +725,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         let (_profile, raw_yaml, ctx) = self.build_compile_inputs(profile_id)?;
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
-
         if !report.diagnostics.is_empty() {
             self.publish_compile_report_to_profiles(
                 &report.diagnostics,
@@ -783,6 +782,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let has_dns_policy = raw_profile_has_dns_policy(&raw_yaml);
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
 
+        self.commit_profile_report(profile, has_dns_policy, report)
+            .await
+    }
+
+    pub(super) async fn commit_profile_report(
+        &mut self,
+        profile: ProfileEntry,
+        has_dns_policy: bool,
+        report: CompileReport,
+    ) -> Result<(ProfileEntry, CommittedConfig), CoreError> {
         if !report.diagnostics.is_empty() {
             self.publish_compile_report_to_profiles(
                 &report.diagnostics,

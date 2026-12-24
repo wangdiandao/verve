@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Added
+
+- Preview subscription updates from a remote profile’s menu and review changes to selections, nodes, groups, rules and DNS before applying.
+
 ## 0.8.0 - 2026-12-21
 
 ### Core & Kernel

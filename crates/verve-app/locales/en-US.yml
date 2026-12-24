@@ -358,6 +358,20 @@ proxies:
     show_more_nodes: "Show more (%{remaining} remaining)"
 
 profiles:
+  preview:
+    action: "Preview update"
+    nodes: "Proxies"
+    groups: "Groups"
+    rules: "Rules"
+    changed: "Changed"
+    other: "Other settings"
+    affected: "Affected selections"
+    skipped: "Skipped overrides"
+    latest: "Up to date"
+    updated: "Updated %{name}"
+    stale: "Preview expired. Preview the update again."
+    same: "No runtime changes"
+    title: "Update preview · %{name}"
   title: "Profiles"
   compile_failed: "Last profile compile failed"
   overrides_skipped: "%{count} override(s) failed and were skipped; the profile runs without them"
