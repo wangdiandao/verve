@@ -2124,6 +2124,7 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
 
 #[gpui::test]
 fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     cx.background_executor.allow_parking();
 
     let dir = tempfile::tempdir().expect("tempdir");
