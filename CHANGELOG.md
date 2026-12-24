@@ -8,6 +8,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Preview subscription updates from a remote profile’s menu and review changes to selections, nodes, groups, rules and DNS before applying.
 - Restore previous subscription versions from local history. A successful restore pauses scheduled updates until the next successful manual refresh. Interrupted file replacements recover on startup.
+- Compare requested and observed System Proxy and TUN states in diagnostics, including service drift and recovery status.
 
 ### Changed
 

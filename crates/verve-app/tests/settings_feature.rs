@@ -2431,6 +2431,20 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     );
 
     let preview = cx.read(|cx| diag_sheet.read(cx).preview().cloned().unwrap());
+    let current = handle.snapshot();
+    assert_eq!(
+        preview.takeover.proxy_requested,
+        current.settings.syncable.system_proxy_enabled
+    );
+    assert_eq!(
+        preview.takeover.tun_requested,
+        current.settings.syncable.tun_enabled
+    );
+    assert_eq!(
+        preview.takeover.proxy_observed,
+        current.runtime.system_proxy_enabled
+    );
+    assert_eq!(preview.takeover.tun_observed, current.runtime.tun_enabled);
     assert_eq!(preview.connection_quality_checks.len(), 5);
     assert!(preview.connection_quality_checks.iter().any(|c| {
         c.id == verve_core::ConnectionQualityCheckId::TcpConcurrentDisabled
