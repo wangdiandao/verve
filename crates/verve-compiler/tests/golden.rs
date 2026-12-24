@@ -12,6 +12,8 @@
 //!
 //! Run with `VERVE_GOLDEN_BLESS=1` to rewrite the expected files from the actual output.
 
+mod workloads;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,9 +42,19 @@ fn read(dir: &Path, name: &str) -> Option<String> {
 }
 
 fn context(dir: &Path) -> CompileContext {
-    let settings: CaseSettings = read(dir, "case.yaml")
+    let settings = read(dir, "case.yaml")
         .map(|text| serde_yaml_ng::from_str(&text).expect("case.yaml"))
         .unwrap_or_default();
+    CompileContext {
+        profile_merge_yaml: read(dir, "profile.merge.yaml"),
+        profile_script: read(dir, "profile.script.js"),
+        global_merge_yaml: read(dir, "global.merge.yaml"),
+        global_script: read(dir, "global.script.js"),
+        ..base_context(settings)
+    }
+}
+
+fn base_context(settings: CaseSettings) -> CompileContext {
     let mode = match settings.mode.as_deref() {
         Some("global") => ProxyMode::Global,
         Some("direct") => ProxyMode::Direct,
@@ -50,10 +62,10 @@ fn context(dir: &Path) -> CompileContext {
     };
     CompileContext {
         profile_name: "Demo".into(),
-        profile_merge_yaml: read(dir, "profile.merge.yaml"),
-        profile_script: read(dir, "profile.script.js"),
-        global_merge_yaml: read(dir, "global.merge.yaml"),
-        global_script: read(dir, "global.script.js"),
+        profile_merge_yaml: None,
+        profile_script: None,
+        global_merge_yaml: None,
+        global_script: None,
         quick_rules: settings.quick_rules,
         runtime: RuntimeInjectionConfig {
             mixed_port: 7897,

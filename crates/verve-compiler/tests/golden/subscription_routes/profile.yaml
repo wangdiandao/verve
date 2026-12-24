@@ -1,0 +1,9 @@
+proxies:
+  - { name: Office, type: socks5, server: 127.0.0.1, port: 1081 }
+  - { name: Home, type: socks5, server: 127.0.0.1, port: 1082 }
+proxy-groups:
+  - { name: Default, type: select, proxies: [Office, Home, DIRECT] }
+  - { name: Work, type: select, proxies: [Default, Office] }
+rules:
+  - DOMAIN-SUFFIX,example.org,Default
+  - MATCH,DIRECT

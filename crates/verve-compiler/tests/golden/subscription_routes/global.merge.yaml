@@ -1,0 +1,3 @@
+allow-lan: true
+prepend-rules:
+  - DOMAIN-SUFFIX,work.example.org,Work

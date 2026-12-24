@@ -1,0 +1,3 @@
+quick_rules:
+  - DOMAIN,mail.work.example.org,Office
+  - DOMAIN,dev.work.example.org,DIRECT
