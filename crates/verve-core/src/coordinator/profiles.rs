@@ -541,13 +541,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_resolve_override_file_path(&target);
                 send_reply("resolve_override_file_path", reply, res);
             }
-            ProfileCommand::AddQuickRule { rule, reply } => {
-                let res = self.handle_add_quick_rule(rule).await;
-                send_reply("add_quick_rule", reply, res);
-            }
-            ProfileCommand::RemoveQuickRule { rule, reply } => {
-                let res = self.handle_remove_quick_rule(rule).await;
-                send_reply("remove_quick_rule", reply, res);
+            ProfileCommand::EditQuickRule {
+                profile_id,
+                rule,
+                action,
+                reply,
+            } => {
+                let res = self.handle_edit_quick_rule(profile_id, rule, action).await;
+                send_reply("edit_quick_rule", reply, res);
             }
             ProfileCommand::DeleteProfile { profile_id, reply } => {
                 let res = self.handle_delete_profile(&profile_id).await;
@@ -1576,6 +1577,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let entry = self.syncable.profiles.remove(index);
+        self.syncable
+            .quick_rules
+            .retain(|entry| entry.profile_id.as_deref() != Some(profile_id));
         self.syncable.set_profile_web_page_url(profile_id, None);
         if was_active {
             self.syncable.active_profile_id = None;

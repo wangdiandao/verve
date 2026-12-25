@@ -1,7 +1,9 @@
 mod dns;
 mod external_controller;
 mod hotkeys;
+mod quick_rules;
 mod tun;
+pub use quick_rules::QuickRule;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -175,7 +177,8 @@ pub struct SyncableConfig {
     /// Whether global JS override script (`overrides/global.script.js`) is enabled.
     pub global_script_enabled: bool,
     /// Declarative quick rules prepended ahead of profile rules.
-    pub quick_rules: Vec<String>,
+    #[serde(flatten, with = "quick_rules")]
+    pub quick_rules: Vec<QuickRule>,
     /// UI color theme preference (`"system"`, `"light"`, or `"dark"`).
     pub theme_mode: String,
     /// Optional Material 3 dynamic-color seed color encoded as ARGB (`0xFFRRGGBB`).
@@ -485,45 +488,24 @@ impl SyncableConfig {
         }
 
         let mut normalized_quick_rules = Vec::with_capacity(self.quick_rules.len());
-        for raw_rule in &self.quick_rules {
-            let trimmed = raw_rule.trim();
-            if trimmed.is_empty() {
+        let mut seen_rules = HashSet::new();
+        for entry in &self.quick_rules {
+            if let Some(id) = &entry.profile_id
+                && !self.profiles.iter().any(|p| p.id == *id)
+            {
                 return Err(ConfigError::InvalidField {
                     field: "quick_rules",
-                    value: raw_rule.clone(),
-                    reason: "quick rule must not be empty".into(),
+                    value: id.clone(),
+                    reason: "unknown profile".into(),
                 });
             }
-            if trimmed.contains(['\r', '\n']) {
-                return Err(ConfigError::InvalidField {
-                    field: "quick_rules",
-                    value: raw_rule.clone(),
-                    reason: "quick rule must be a single line".into(),
+            let rule = QuickRule::normalize(&entry.rule)?;
+            if seen_rules.insert((entry.profile_id.as_deref(), rule.to_ascii_lowercase())) {
+                normalized_quick_rules.push(QuickRule {
+                    rule,
+                    ..entry.clone()
                 });
             }
-            let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-            if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
-                return Err(ConfigError::InvalidField {
-                    field: "quick_rules",
-                    value: raw_rule.clone(),
-                    reason: "quick rule must contain at least 2 non-empty comma-separated parts"
-                        .into(),
-                });
-            }
-            let rule_type = parts[0].to_ascii_uppercase();
-            if matches!(rule_type.as_str(), "MATCH" | "FINAL") {
-                return Err(ConfigError::InvalidField {
-                    field: "quick_rules",
-                    value: raw_rule.clone(),
-                    reason: "MATCH/FINAL rules are not allowed in quick_rules because they short-circuit all subsequent rules".into(),
-                });
-            }
-            let mut rebuilt = Vec::with_capacity(parts.len());
-            rebuilt.push(rule_type);
-            for part in &parts[1..] {
-                rebuilt.push((*part).to_owned());
-            }
-            normalized_quick_rules.push(rebuilt.join(","));
         }
         self.quick_rules = normalized_quick_rules;
 

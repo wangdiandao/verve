@@ -51,7 +51,14 @@ fn seed_source_manager(dir: &std::path::Path) -> ConfigManager {
         }],
         global_merge_enabled: true,
         global_script_enabled: true,
-        quick_rules: vec!["DOMAIN-SUFFIX,example.com,DIRECT".into()],
+        quick_rules: vec![
+            "DOMAIN-SUFFIX,example.com,DIRECT".into(),
+            verve_config::QuickRule {
+                rule: "DOMAIN,paused.example,REJECT".into(),
+                profile_id: Some("work".into()),
+                enabled: false,
+            },
+        ],
         theme_mode: "dark".into(),
         theme_seed_color: Some(0xFF00_6A6A),
         locale: "en-US".into(),

@@ -47,8 +47,8 @@ pub use syncable::{
     MAX_DELAY_TEST_TIMEOUT_MS, MAX_LOG_RETENTION_DAYS, MAX_SUBSCRIPTION_TIMEOUT_SECS,
     MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_DELAY_TEST_TIMEOUT_MS,
     MIN_EXTERNAL_CONTROLLER_SECRET_LEN, MIN_SUBSCRIPTION_TIMEOUT_SECS,
-    MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, ProfileEntry, ProfileSource, SnifferMode,
-    SyncableConfig, TunConfig, generate_controller_secret, normalize_find_process_mode,
-    normalize_geo_auto_update_interval_days, normalize_hotkey_shortcut, normalize_locale,
-    validate_tun_interface_name,
+    MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, ProfileEntry, ProfileSource, QuickRule,
+    SnifferMode, SyncableConfig, TunConfig, generate_controller_secret,
+    normalize_find_process_mode, normalize_geo_auto_update_interval_days,
+    normalize_hotkey_shortcut, normalize_locale, validate_tun_interface_name,
 };

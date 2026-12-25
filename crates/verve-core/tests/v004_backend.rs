@@ -600,6 +600,7 @@ async fn overrides_save_preview_rollback_and_global_toggles() {
 async fn quick_rules_add_dedup_remove_and_compile_injection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_manager = ConfigManager::open(dir.path()).expect("open config manager");
+    let settings_path = config_manager.settings_path();
     let runtime_dir = config_manager.runtime_dir();
     let kernel = Arc::new(V004MockKernel::default());
 
@@ -646,7 +647,7 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
         vec!["DOMAIN-SUFFIX,example.org,DIRECT"]
     );
     assert_eq!(
-        snap.settings.syncable.quick_rules,
+        snap.settings.syncable.effective_quick_rules(None),
         vec!["DOMAIN-SUFFIX,example.org,DIRECT"]
     );
     let active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
@@ -661,6 +662,102 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     assert!(handle.snapshot().profiles.quick_rules.is_empty());
     let active_yaml_after = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(!active_yaml_after.contains("DOMAIN-SUFFIX,example.org,DIRECT"));
+
+    use verve_core::QuickRuleAction::*;
+    let bus = handle.bus();
+    let local = Some("p1".to_owned());
+    let first = "DOMAIN,first.example,REJECT";
+    let second = "DOMAIN,second.example,DIRECT";
+    let global = "DOMAIN,global.example,DIRECT";
+    bus.edit_quick_rule(local.clone(), first.into(), Add)
+        .await
+        .unwrap();
+    bus.add_quick_rule(global).await.unwrap();
+    bus.edit_quick_rule(local.clone(), second.into(), Add)
+        .await
+        .unwrap();
+    bus.edit_quick_rule(local.clone(), first.into(), MoveUp)
+        .await
+        .unwrap();
+    let yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(yaml.find(first).unwrap() < yaml.find(second).unwrap());
+    assert!(yaml.find(second).unwrap() < yaml.find(global).unwrap());
+    bus.edit_quick_rule(local.clone(), first.into(), SetEnabled(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .effective_quick_rules(Some("p1")),
+        [second, global]
+    );
+
+    assert!(
+        bus.edit_quick_rule(local.clone(), "MATCH,DIRECT".into(), Add)
+            .await
+            .is_err()
+    );
+    bus.edit_quick_rule(local.clone(), first.into(), Add)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .effective_quick_rules(Some("p1")),
+        [first, second, global]
+    );
+    bus.edit_quick_rule(local.clone(), first.into(), MoveDown)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .effective_quick_rules(Some("p1")),
+        [second, first, global]
+    );
+    bus.edit_quick_rule(local.clone(), first.into(), SetEnabled(false))
+        .await
+        .unwrap();
+
+    let backup = settings_path.with_extension("original");
+    std::fs::rename(&settings_path, &backup).unwrap();
+    std::fs::create_dir(&settings_path).unwrap();
+    assert!(
+        bus.edit_quick_rule(local.clone(), second.into(), Remove)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(&settings_path).unwrap();
+    std::fs::rename(backup, &settings_path).unwrap();
+    assert!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml"))
+            .unwrap()
+            .contains(second)
+    );
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .effective_quick_rules(Some("p1")),
+        [second, global]
+    );
+
+    bus.import_local_profile("p2", "Other", minimal_profile_yaml("other.example"), None)
+        .await
+        .unwrap();
+    bus.activate_profile("p2").await.unwrap();
+    let yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(yaml.contains(global) && !yaml.contains(second) && !yaml.contains(first));
+    bus.delete_profile("p1").await.unwrap();
+    assert_eq!(handle.snapshot().settings.syncable.quick_rules.len(), 1);
+    assert!(bus.edit_quick_rule(local, first.into(), Add).await.is_err());
 
     handle.shutdown().await.unwrap();
 }

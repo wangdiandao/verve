@@ -1303,7 +1303,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
                         .read(cx)
                         .settings()
                         .syncable
-                        .quick_rules
+                        .effective_quick_rules(None)
                         .contains(&"DOMAIN-SUFFIX,example.com,Proxy".to_owned())
             })
         },
@@ -1353,6 +1353,43 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         },
     );
 
+    let domain = "DOMAIN-SUFFIX,example.com,Proxy";
+    for action in [
+        verve_core::QuickRuleAction::MoveUp,
+        verve_core::QuickRuleAction::SetEnabled(false),
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            assert!(manage_sheet.update(cx, |s, cx| s.edit_rule(
+                domain.into(),
+                action,
+                window,
+                cx
+            )));
+            assert!(!manage_sheet.update(cx, |s, cx| s.remove_rule(domain, window, cx)));
+        })
+        .expect("edit saved rule");
+        wait_until(
+            cx,
+            Duration::from_secs(3),
+            "rule retains its position while paused",
+            |cx| {
+                cx.read(|cx| {
+                    let sheet = manage_sheet.read(cx);
+                    let enabled = action == verve_core::QuickRuleAction::MoveUp;
+                    !sheet.is_busy()
+                        && sheet.saved_rules(cx).first().is_some_and(|r| r == domain)
+                        && store
+                            .read(cx)
+                            .settings()
+                            .syncable
+                            .quick_rules
+                            .first()
+                            .is_some_and(|r| r.rule == domain && r.enabled == enabled)
+                })
+            },
+        );
+    }
+
     // Delete DOMAIN-SUFFIX,example.com,Proxy via remove_quick_rule
     cx.update_window(window, |_, window, cx| {
         assert!(manage_sheet.update(cx, |s, cx| {
@@ -1373,7 +1410,11 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         |cx| {
             cx.read(|cx| {
                 !manage_sheet.read(cx).is_busy()
-                    && store.read(cx).settings().syncable.quick_rules
+                    && store
+                        .read(cx)
+                        .settings()
+                        .syncable
+                        .effective_quick_rules(None)
                         == vec!["IP-CIDR,1.1.1.1/32,DIRECT,no-resolve"]
             })
         },

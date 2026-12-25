@@ -540,7 +540,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 last_fetch_diagnostics: std::collections::BTreeMap::new(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
-                quick_rules: syncable.quick_rules.clone(),
+                quick_rules: syncable.effective_quick_rules(None),
                 last_compile_diagnostic: None,
                 last_compile_diagnostics: Vec::new(),
                 last_compile_skipped: Vec::new(),

@@ -1064,7 +1064,7 @@ pub struct ProfilesSlice {
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.
     pub global_script_enabled: bool,
-    /// Declarative quick rules prepended ahead of profile rules.
+    /// Enabled global quick rules. Settings retain the complete ordered list by scope.
     #[serde(default)]
     pub quick_rules: Vec<String>,
     /// Structured compile or preflight diagnostic from the most recent failed activation.

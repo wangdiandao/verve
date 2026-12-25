@@ -68,6 +68,7 @@ pub(crate) fn open_quick_rule_sheet_from_candidates(
 /// Scoped `420px` right-hand side sheet for constructing and saving a declarative quick rule
 /// directly from an observed [`ConnectionInfo`].
 pub struct QuickRuleSheet {
+    scope: Option<String>,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
@@ -114,6 +115,7 @@ impl QuickRuleSheet {
         });
 
         Self {
+            scope: None,
             store,
             commands,
             shell,
@@ -169,7 +171,7 @@ impl QuickRuleSheet {
         options
     }
 
-    /// Submits the currently previewed quick rule via [`CommandDispatcher::request_add_quick_rule`],
+    /// Submits the currently previewed quick rule via [`CommandDispatcher::request_edit_quick_rule`],
     /// showing a toast and closing the side sheet upon completion.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.submitting {
@@ -183,12 +185,15 @@ impl QuickRuleSheet {
         self.error_message = None;
         cx.notify();
 
+        let scope = self.scope.clone();
         let commands = self.commands.clone();
         let shell = self.shell.clone();
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let result = commands.request_add_quick_rule(rule.clone()).await;
+                let result = commands
+                    .request_edit_quick_rule(scope, rule.clone(), verve_core::QuickRuleAction::Add)
+                    .await;
                 let _ = cx.update(|window, cx| match result {
                     Ok(()) => {
                         commands.notify_info(
@@ -382,7 +387,23 @@ impl Render for QuickRuleSheet {
             });
         });
 
+        let weak = cx.weak_entity();
+        let picker = crate::features::activity::quick_rules_manage_sheet::scope_picker(
+            self.store.read(cx),
+            self.scope.as_deref(),
+            &tokens,
+            move |scope, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.submitting {
+                        this.scope = scope;
+                        this.error_message = None;
+                        cx.notify();
+                    }
+                });
+            },
+        );
         let body = SheetBody::new()
+            .child(picker)
             .child(candidates_section)
             .child(policy_section)
             .child(preview_section)

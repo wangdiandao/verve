@@ -1006,6 +1006,18 @@ impl CommandDispatcher {
         .await
     }
 
+    /// Edit one rule in its selected scope.
+    pub async fn request_edit_quick_rule(
+        &self,
+        scope: Option<String>,
+        rule: String,
+        action: verve_core::QuickRuleAction,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.edit_quick_rule(scope, rule, action).await })
+            .await
+    }
+
     /// Adds a declarative quick rule on Tokio and awaits completion.
     pub async fn request_add_quick_rule(&self, rule: String) -> Result<(), CoreError> {
         let bus = self.bus.clone();
