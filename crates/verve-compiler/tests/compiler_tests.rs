@@ -2518,3 +2518,36 @@ fn remote_inbound_grant_is_checked_against_each_candidate_before_user_overrides(
         "user"
     );
 }
+
+#[test]
+fn composed_nodes_survive_normalization_and_base_overrides() {
+    use verve_compiler::composition::{NodeSelection, NodeSource, compose_nodes};
+    let base =
+        "proxy-groups: [{name: Work, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,Work']";
+    let source = NodeSource {
+        profile_id: "subscription".into(),
+        nodes: vec![NodeSelection {
+            name: "node".into(),
+            alias: Some("alias".into()),
+            groups: vec!["Work".into()],
+        }],
+    };
+    let candidate = compose_nodes("base", base, &[source], |_| {
+        Some("proxies: [{name: node, type: direct}]")
+    })
+    .unwrap();
+    let mut ctx = base_context();
+    ctx.quick_rules = vec!["DOMAIN,local.example,alias".into()];
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(&candidate.yaml, &ctx)
+        .unwrap();
+    let out: serde_json::Value = serde_yaml_ng::from_str(&compiled.yaml).unwrap();
+    assert_eq!(
+        out["proxy-groups"][0]["proxies"],
+        serde_json::json!(["DIRECT", "alias"])
+    );
+    assert_eq!(
+        out["rules"],
+        serde_json::json!(["DOMAIN,local.example,alias", "MATCH,Work"])
+    );
+}
