@@ -732,7 +732,15 @@ impl ProxyKernel for MihomoKernel {
 
     async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
         let path = match id {
-            Some(conn_id) => format!("/connections/{}", encode_segment(conn_id)),
+            Some(conn_id) => {
+                // Mihomo looks up raw UUIDs and returns 204 even for an unmatched ID.
+                const ENCODE_ID: &percent_encoding::AsciiSet =
+                    &percent_encoding::NON_ALPHANUMERIC.remove(b'-');
+                format!(
+                    "/connections/{}",
+                    percent_encoding::utf8_percent_encode(conn_id, ENCODE_ID)
+                )
+            }
             None => "/connections".to_string(),
         };
         self.request_empty(

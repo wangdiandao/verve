@@ -112,6 +112,7 @@ pub(crate) struct ConnectionsTabState {
     stats_sort_column: StatsSortColumn,
     stats_sort_direction: SortDirection,
     paused_snapshot: Option<Arc<Vec<ConnectionInfo>>>,
+    paused_kernel_generation: u64,
     paused_stats: Option<Arc<ConnectionStatsSnapshot>>,
     pause_generation: Revision,
     cache: Option<ConnectionsFilterCache>,
@@ -123,7 +124,7 @@ pub(crate) struct ConnectionsTabState {
 }
 
 impl ConnectionsTabState {
-    pub(crate) fn new(cx: &mut Context<ActivityView>) -> Self {
+    pub(crate) fn new(cx: &mut App) -> Self {
         Self {
             search_state: None,
             _search_sub: None,
@@ -136,6 +137,7 @@ impl ConnectionsTabState {
             stats_sort_column: StatsSortColumn::Total,
             stats_sort_direction: SortDirection::Descending,
             paused_snapshot: None,
+            paused_kernel_generation: 0,
             paused_stats: None,
             pause_generation: 0,
             cache: None,
@@ -232,6 +234,7 @@ impl ConnectionsTabState {
         &mut self,
         live_connections: Arc<Vec<ConnectionInfo>>,
         live_stats: Arc<ConnectionStatsSnapshot>,
+        kernel_generation: u64,
     ) {
         self.pause_generation = self.pause_generation.saturating_add(1);
         if self.paused_snapshot.is_some() {
@@ -239,6 +242,7 @@ impl ConnectionsTabState {
             self.paused_stats = None;
         } else {
             self.paused_snapshot = Some(live_connections);
+            self.paused_kernel_generation = kernel_generation;
             self.paused_stats = Some(live_stats);
         }
     }
@@ -388,6 +392,34 @@ impl ConnectionsTabState {
         self.paused_snapshot
             .as_ref()
             .map_or_else(|| Arc::clone(live_connections), Arc::clone)
+    }
+
+    fn scoped(&self) -> bool {
+        self.is_paused()
+            || !self.search_query.trim().is_empty()
+            || self.protocol_filter != ProtocolFilter::All
+    }
+
+    pub(crate) fn selection(
+        &self,
+        activity: &verve_core::ActivitySlice,
+    ) -> Option<verve_core::ConnectionSelection> {
+        self.scoped().then(|| {
+            let source = self.active_source(&activity.connections);
+            let query = PreparedConnectionQuery::new(self.search_query.trim());
+            verve_core::ConnectionSelection {
+                generation: if self.is_paused() {
+                    self.paused_kernel_generation
+                } else {
+                    activity.connection_generation
+                },
+                targets: source
+                    .iter()
+                    .filter(|conn| connection_matches_prepared(conn, self.protocol_filter, &query))
+                    .map(|conn| (conn.id.clone(), conn.start_unix_ms))
+                    .collect(),
+            }
+        })
     }
 
     pub(crate) fn visible_connections(
@@ -606,11 +638,32 @@ impl ConnectionsTabState {
 
 /// Opens a destructive confirmation dialog to close all active connections.
 pub(crate) fn open_close_all_confirm(
+    selection: Option<verve_core::ConnectionSelection>,
     commands: CommandDispatcher,
     shell: &ShellHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(selection) = selection {
+        if selection.targets.is_empty() {
+            return;
+        }
+        let count = selection.targets.len();
+        let pending = std::cell::Cell::new(Some(selection));
+        let spec = ConfirmDialogSpec::new(
+            rust_i18n::t!("activity.connections.close_selected_title", count = count).into_owned(),
+            "",
+            rust_i18n::t!("activity.connections.close_selected_confirm").into_owned(),
+            move |_, _| {
+                if let Some(selection) = pending.take() {
+                    commands.disconnect_selection(selection);
+                }
+            },
+        )
+        .destructive(true);
+        shell.open_confirm(spec, window, cx);
+        return;
+    }
     let spec = ConfirmDialogSpec::new(
         rust_i18n::t!("activity.connections.close_all_confirm_title").into_owned(),
         rust_i18n::t!("activity.connections.close_all_confirm_desc").into_owned(),
@@ -636,7 +689,7 @@ pub(crate) fn render_connections_tab(
     let viewport_width = f32::from(window.viewport_size().width);
     let show_secondary_cols = viewport_width >= SECONDARY_COLS_MIN_WIDTH_PX;
     let activity = view.store.read(cx).activity().clone();
-    let live_is_empty = activity.connections.is_empty();
+    let scoped = view.connections_state.scoped();
     let closed_count = activity.closed_connections.len();
     let view_mode = view.connections_state.view_mode();
     let is_paused = view.connections_state.is_paused();
@@ -1020,6 +1073,7 @@ pub(crate) fn render_connections_tab(
             ))
             .into_any_element()
     } else {
+        let row_view = cx.weak_entity();
         let row_source = conn_row_source.expect("Active/Closed modes always supply row_source");
         let indices = Arc::clone(&filtered_indices);
         let row_tokens = *tokens;
@@ -1055,6 +1109,7 @@ pub(crate) fn render_connections_tab(
                                 ix,
                                 src_idx,
                                 &row_source,
+                                &row_view,
                                 show_secondary_cols,
                                 &row_tokens,
                                 &row_mono,
@@ -1164,11 +1219,15 @@ pub(crate) fn render_connections_tab(
             let close_all_btn = render_dock_icon_button(
                 "activity-connections-close-all",
                 "activity-connections-close-all-tip",
-                rust_i18n::t!("activity.connections.close_all").into_owned(),
+                if scoped {
+                    rust_i18n::t!("activity.connections.close_selected").into_owned()
+                } else {
+                    rust_i18n::t!("activity.connections.close_all").into_owned()
+                },
                 Symbol::DELETE_SWEEP,
                 false,
                 true,
-                live_is_empty,
+                visible_count == 0,
                 move |window, cx| {
                     let _ = close_all_view.update(cx, |this, cx| {
                         this.confirm_close_all_connections(window, cx);

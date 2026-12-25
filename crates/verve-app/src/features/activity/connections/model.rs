@@ -233,6 +233,14 @@ pub(crate) fn connection_elapsed_secs(conn: &ConnectionInfo, now_unix_ms: u64) -
     now_unix_ms.saturating_sub(conn.start_unix_ms) / 1_000
 }
 
+pub(crate) fn rule_set_name(conn: &ConnectionInfo) -> Option<&str> {
+    let kind = conn.rule.trim();
+    let name = conn.rule_payload.trim();
+    ((kind.eq_ignore_ascii_case("RuleSet") || kind.eq_ignore_ascii_case("RULE-SET"))
+        && !name.is_empty())
+    .then_some(name)
+}
+
 pub(crate) fn format_matched_rule(conn: &ConnectionInfo) -> String {
     let kind = conn.rule.trim();
     let payload = conn.rule_payload.trim();
@@ -569,6 +577,9 @@ pub(crate) fn connection_matches_prepared(
         return false;
     }
     query.tokens.iter().all(|(needle, needle_lower)| {
+        if let Some(host) = needle.strip_prefix("host:") {
+            return effective_host(conn).eq_ignore_ascii_case(host);
+        }
         connection_matches_token(conn, needle, needle_lower.as_deref())
     })
 }
@@ -824,6 +835,66 @@ mod tests {
             v6_candidates[0].format_rule("DIRECT"),
             "IP-CIDR6,2606:4700:4700::1111/128,DIRECT,no-resolve"
         );
+    }
+
+    #[gpui::test]
+    fn scoped_disconnect_freezes_protocol_search_and_paused_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::ConnectionsTabState;
+        use std::sync::Arc;
+        let mut state = cx.update(ConnectionsTabState::new);
+        let mut activity = verve_core::ActivitySlice {
+            connection_generation: 5,
+            connections: Arc::new(vec![
+                sample_conn("a", "a.test", "", None, "", "tcp", 0, 0, 0, 0, 11),
+                sample_conn("b", "a.test", "", None, "", "udp", 0, 0, 0, 0, 12),
+                sample_conn("c", "c.test", "", None, "", "tcp", 0, 0, 0, 0, 13),
+            ]),
+            ..Default::default()
+        };
+        assert!(state.selection(&activity).is_none());
+        state.search_query = "host:A.TEST".into();
+        let mut similar = activity.clone();
+        let rows = Arc::make_mut(&mut similar.connections);
+        rows[0].sniff_host = "sub.a.test".into();
+        rows[2].process = "a.test".into();
+        assert_eq!(
+            state.selection(&similar).unwrap().targets,
+            [("b".into(), 12)].into()
+        );
+        state.search_query = "a.test".into();
+        assert_eq!(state.selection(&activity).unwrap().targets.len(), 2);
+        state.set_protocol_filter(ProtocolFilter::Tcp);
+        let frozen = state.selection(&activity).unwrap();
+        state.toggle_pause(
+            activity.connections.clone(),
+            activity.connection_stats.clone(),
+            activity.connection_generation,
+        );
+        state.search_query.clear();
+        state.set_protocol_filter(ProtocolFilter::All);
+        activity.connection_generation = 6;
+        activity.connections = Arc::new(vec![]);
+        let paused = state.selection(&activity).unwrap();
+        assert_eq!(paused.generation, 5);
+        assert_eq!(paused.targets.len(), 3);
+        assert_eq!(frozen.targets, [("a".into(), 11)].into());
+    }
+
+    #[test]
+    fn rule_source_requires_explicit_rule_set() {
+        let mut c = sample_conn("1", "a.test", "", None, "", "tcp", 0, 0, 0, 0, 1);
+        c.rule_payload = "example".into();
+        for kind in ["RuleSet", "RULE-SET"] {
+            c.rule = kind.into();
+            assert_eq!(super::rule_set_name(&c), Some("example"));
+        }
+        c.rule_payload.clear();
+        assert_eq!(super::rule_set_name(&c), None);
+        c.rule = "DomainSuffix".into();
+        c.rule_payload = "example".into();
+        assert_eq!(super::rule_set_name(&c), None);
     }
 
     #[test]

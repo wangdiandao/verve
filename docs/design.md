@@ -98,6 +98,12 @@ Priority tiers:
 | Closed connections history tab | **P2** | Fixed 200-item ring buffer for short-lived requests. |
 | 12-column drag-width / reorder / visibility configurator (`ConnColumns`) | **Drop** | Responsive default columns hide secondary fields automatically on narrow viewports. |
 
+#### Connection routing and scoped disconnect
+
+Connection details show the rule, rule source and proxy chain reported for that connection. Only an explicit rule-set match identifies a source. Other sources appear as “Unknown”. “View same destination” returns to live connections and uses `host:` to match the displayed destination exactly across protocols (sniffed host, original host, then destination IP) so users can compare new connections.
+
+During search, protocol filtering or pause, the active list offers “Disconnect matching” and confirms the count. Results distinguish closed, gone, failed and skipped after a kernel change. The unfiltered live list retains “Close All”.
+
 ### 6. Rules
 
 | Audited Feature | Tier | Rationale & Handling |

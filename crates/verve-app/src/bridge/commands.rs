@@ -807,6 +807,25 @@ impl CommandDispatcher {
         );
     }
 
+    /// Shows the result of disconnecting the confirmed selection.
+    pub fn disconnect_selection(&self, selection: verve_core::ConnectionSelection) {
+        let dispatcher = self.clone();
+        self.spawn_unit("disconnect_selection", async move {
+            let result = dispatcher.bus.disconnect_selection(selection).await?;
+            dispatcher.notify_info(
+                rust_i18n::t!(
+                    "activity.connections.disconnect_report",
+                    disconnected = result.disconnected,
+                    gone = result.gone,
+                    failed = result.failed,
+                    skipped = result.skipped
+                )
+                .into_owned(),
+            );
+            Ok(())
+        });
+    }
+
     /// Clears the in-memory log buffer in `ActivitySlice`.
     pub fn clear_logs(&self) {
         let bus = self.bus.clone();

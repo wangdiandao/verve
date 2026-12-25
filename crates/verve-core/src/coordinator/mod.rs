@@ -8,6 +8,7 @@ mod history;
 mod hotkeys;
 mod inbounds;
 pub use inbounds::InboundReview;
+mod disconnect;
 mod lifecycle;
 mod maintenance;
 mod network;
@@ -110,6 +111,11 @@ impl ServiceProbeResult {
 
 /// Internal completion messages sent from spawned async I/O tasks back to the single-writer loop.
 pub(super) enum InternalEvent {
+    Disconnected {
+        successful: crate::ConnectionSelection,
+        report: crate::DisconnectReport,
+        reply: oneshot::Sender<Result<crate::DisconnectReport, CoreError>>,
+    },
     ImportRemote {
         url: String,
         name: Option<String>,
@@ -479,6 +485,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime: Arc::new(RuntimeSlice {
                 revision: 0,
                 proxy_mode: parse_proxy_mode(&syncable.proxy_mode),
+                kernel_generation: 0,
                 kernel_running: initial_running,
                 kernel_transition: KernelTransitionState::Idle,
                 kernel_pid: supervisor.pid(),
@@ -956,6 +963,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     async fn handle_internal_event(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::Disconnected {
+                successful,
+                report,
+                reply,
+            } => {
+                disconnect::reconcile(&self.snapshots, successful);
+                send_reply("disconnect_selection", Some(reply), Ok(report));
+            }
             InternalEvent::ImportRemote {
                 url,
                 name,

@@ -13,10 +13,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Changed
 
+- Filtered and paused connection lists now disconnect only the confirmed rows. Connection details show reported rule-set provenance and can search for new connections to the same destination.
 - Remote subscriptions now require device approval for additional listeners and tunnels. Review them in profile details. On upgrade, the active profile retains inbounds matching the last local runtime configuration. Other remote inbounds remain disabled until approved. Older versions load the unmodified source without checking this grant.
 
 ### Fixed
 
+- Disconnecting a connection now preserves the hyphens in its Mihomo ID so the kernel closes the requested connection.
 - Defer installation during service maintenance. If Mihomo fails to stop, Verve cancels installation and attempts to restore the running kernel and system proxy.
 
 ## 0.8.0 - 2026-12-21

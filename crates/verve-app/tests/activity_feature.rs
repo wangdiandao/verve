@@ -758,10 +758,20 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         );
     });
 
-    // Resume -> now sees live 1 connection; then restore all 3 for sheet tests.
+    // Target inspection from a frozen row returns to live results, even when the row is gone.
     cx.update_window(window, |_, window, cx| {
-        view.update(cx, |v, cx| v.toggle_connections_pause(cx));
+        let detail = view.update(cx, |v, cx| {
+            v.set_protocol_filter(ProtocolFilter::Udp, cx);
+            v.open_connection_detail(conns[1].clone(), window, cx)
+        });
+        detail.update(cx, |d, cx| d.view_same_target(window, cx));
+        assert_eq!(
+            view.read(cx).connections_query(),
+            format!("host:{}", conns[1].host)
+        );
+        assert_eq!(view.read(cx).protocol_filter(), ProtocolFilter::All);
         assert!(!view.read(cx).is_connections_paused());
+        view.update(cx, |v, cx| v.set_connections_query("", window, cx));
         assert_eq!(view.read(cx).visible_connections(cx).len(), 1);
         let _ = window.draw(cx);
     })
@@ -812,6 +822,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                 "conn-detail-source",
                 "conn-detail-dest",
                 "conn-detail-rule",
+                "conn-detail-rule-source",
                 "conn-detail-process-path",
             ] {
                 assert!(
