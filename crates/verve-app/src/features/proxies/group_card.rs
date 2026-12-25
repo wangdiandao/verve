@@ -468,6 +468,25 @@ impl ProxiesView {
             locate_tooltip,
         );
 
+        let details_view = cx.weak_entity();
+        let details_name = group_name.clone();
+        let details_label =
+            rust_i18n::t!("proxies.details.title", group = group_name.as_str()).into_owned();
+        let details = Tooltip::plain(
+            SharedString::from(format!("proxy-group-details-{group_idx}-tip")),
+            IconButton::new(
+                SharedString::from(format!("proxy-group-details-{group_idx}")),
+                details_label.clone(),
+                symbol_icon(Symbol::INFO),
+            )
+            .size(ControlSize::ExtraSmall)
+            .on_activate(move |window, cx| {
+                let _ = details_view.update(cx, |this, cx| {
+                    this.open_group_details(&details_name, window, cx)
+                });
+            }),
+            details_label,
+        );
         let group_test_cmd = self.commands.clone();
         let group_test_name = group_name.clone();
         let group_test_url = probe.url.clone();
@@ -549,6 +568,7 @@ impl ProxiesView {
                     .flex_none()
                     .items_center()
                     .gap(px(4.0))
+                    .child(details)
                     .child(sort_control)
                     .when_some(unfix_btn, |row, btn| row.child(btn))
                     .child(locate_btn)

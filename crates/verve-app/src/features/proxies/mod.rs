@@ -4,6 +4,7 @@
 //! contextual bottom `FloatingActionDock`, and floating external proxy providers `SideSheet`.
 
 mod group_card;
+mod group_details;
 pub mod model;
 pub mod providers_sheet;
 #[cfg(test)]
