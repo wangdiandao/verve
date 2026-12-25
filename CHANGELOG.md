@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Updated bundled Mihomo kernel from `v1.19.35` to `v1.19.36`.
+
 ### Added
 
 - Preview subscription updates from a remote profile’s menu and review changes to selections, nodes, groups, rules and DNS before applying.
