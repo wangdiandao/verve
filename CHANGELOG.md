@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Bind selected nodes from cached profiles to a base configuration, with preview and dependency checks before applying changes.
+
 - Preview local and WebDAV backup changes before restoring. Verve checks archived profiles and rejects stale confirmations before replacing files.
 - Scope quick rules to a profile or all profiles, pause individual rules and reorder them within each scope.
 - Preview subscription updates from a remote profile’s menu and review changes to selections, nodes, groups, rules and DNS before applying.

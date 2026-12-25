@@ -1,0 +1,63 @@
+//! Source bindings persisted with a base profile.
+use crate::{ConfigError, SyncableConfig};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+/// One raw profile and its ordered node selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSource {
+    /// Stable profile identifier.
+    pub profile_id: String,
+    /// Nodes in append order.
+    pub nodes: Vec<NodeSelection>,
+}
+
+/// Explicit binding to a source node. Empty groups allow a dialer-only dependency.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSelection {
+    /// Name in the original profile.
+    pub name: String,
+    /// Stable final name, or the original when omitted.
+    pub alias: Option<String>,
+    /// Existing base groups to extend.
+    pub groups: Vec<String>,
+}
+
+impl SyncableConfig {
+    /// Return profiles whose composition requires this raw source.
+    pub fn dependents_of<'a>(&'a self, source: &'a str) -> impl Iterator<Item = &'a str> {
+        self.profile_node_sources
+            .iter()
+            .filter_map(move |(id, list)| {
+                list.iter()
+                    .any(|s| s.profile_id == source)
+                    .then_some(id.as_str())
+            })
+    }
+
+    /// Check structural dependencies without reading profile files.
+    pub fn validate_node_sources(&self) -> Result<(), ConfigError> {
+        let ids: HashSet<_> = self.profiles.iter().map(|p| p.id.as_str()).collect();
+        for (base, sources) in &self.profile_node_sources {
+            let invalid = |reason: &str| ConfigError::InvalidField {
+                field: "profile_node_sources",
+                value: base.clone(),
+                reason: reason.into(),
+            };
+            if !ids.contains(base.as_str()) || sources.is_empty() {
+                return Err(invalid("missing base profile or sources"));
+            }
+            let mut seen = HashSet::new();
+            for source in sources {
+                let id = source.profile_id.as_str();
+                if !ids.contains(id)
+                    || !seen.insert(id)
+                    || self.profile_node_sources.contains_key(id)
+                    || source.nodes.is_empty()
+                {
+                    return Err(invalid("missing, repeated, empty or nested source"));
+                }
+            }
+        }
+        Ok(())
+    }
+}

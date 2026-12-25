@@ -113,8 +113,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let affected_profile_id = match &target {
             OverrideTarget::ProfileRaw(profile_id) => {
                 let file_name = self.find_profile(profile_id)?.file_name.clone();
-                self.config_manager
-                    .write_profile_yaml(&file_name, &content)?;
+                self.write_profile_draft(profile_id, &file_name, &content)
+                    .await?;
                 Some(profile_id.clone())
             }
             OverrideTarget::ProfileMerge(profile_id) => {
@@ -317,7 +317,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         if let Some((target, content)) = draft {
             match target {
-                OverrideTarget::ProfileRaw(_) => raw_yaml = content,
+                OverrideTarget::ProfileRaw(id) => {
+                    raw_yaml = self.sources(&self.syncable, id)?.render(id, &content)?
+                }
                 OverrideTarget::ProfileMerge(_) => ctx.profile_merge_yaml = Some(content),
                 OverrideTarget::ProfileScript(_) => ctx.profile_script = Some(content),
                 OverrideTarget::GlobalMerge => ctx.global_merge_yaml = Some(content),
@@ -606,6 +608,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) fn build_compile_inputs(
         &self,
+        id: &str,
+    ) -> Result<(ProfileEntry, String, CompileContext), CoreError> {
+        let (profile, raw, ctx) = self.raw_compile_inputs(id)?;
+        if !self.syncable.profile_node_sources.contains_key(id) {
+            return Ok((profile, raw, ctx));
+        }
+        let combined = self.sources(&self.syncable, id)?.render(id, &raw)?;
+        Ok((profile, combined, ctx))
+    }
+
+    pub(super) fn raw_compile_inputs(
+        &self,
         profile_id: &str,
     ) -> Result<(ProfileEntry, String, CompileContext), CoreError> {
         let profile = self.find_profile(profile_id)?.clone();
@@ -667,7 +681,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             })
     }
 
-    async fn run_preflight_dry_run(&mut self, yaml: &str) -> Result<(), Vec<CompileDiagnostic>> {
+    pub(super) async fn run_preflight_dry_run(
+        &mut self,
+        yaml: &str,
+    ) -> Result<(), Vec<CompileDiagnostic>> {
         if let Some(ref bin) = self.config.kernel_binary_path
             && !bin.is_file()
         {

@@ -172,6 +172,9 @@ pub struct SyncableConfig {
     pub profiles: Vec<ProfileEntry>,
     /// Optional provider homepage URLs keyed by profile ID (populated from `profile-web-page-url`).
     pub profile_web_page_urls: BTreeMap<String, String>,
+    /// Ordered raw node sources keyed by base profile ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_node_sources: BTreeMap<String, Vec<crate::composition::NodeSource>>,
     /// Whether global declarative Merge (`overrides/global.merge.yaml`) is enabled.
     pub global_merge_enabled: bool,
     /// Whether global JS override script (`overrides/global.script.js`) is enabled.
@@ -240,6 +243,7 @@ impl Default for SyncableConfig {
             active_profile_id: None,
             profiles: Vec::new(),
             profile_web_page_urls: BTreeMap::new(),
+            profile_node_sources: BTreeMap::new(),
             global_merge_enabled: false,
             global_script_enabled: false,
             quick_rules: Vec::new(),
@@ -410,6 +414,7 @@ impl SyncableConfig {
 
     /// Normalizes canonical string fields and validates invariants.
     pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
+        self.validate_node_sources()?;
         self.schema_version = CURRENT_SYNCABLE_SCHEMA_VERSION;
         self.proxy_mode = normalize_proxy_mode(&self.proxy_mode)?;
         if self.mixed_port == 0 {

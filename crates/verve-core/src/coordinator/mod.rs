@@ -3,7 +3,9 @@
 mod apply;
 mod builder;
 mod client_import;
+mod composition;
 mod geodata;
+pub use composition::CompositionPreview;
 mod history;
 mod hotkeys;
 mod inbounds;

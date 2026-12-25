@@ -88,7 +88,11 @@ fn compile_profiles(
         context.profile_name.clone_from(&profile.name);
         context.profile_merge_yaml = read(profile.merge_file_name.as_deref())?;
         context.profile_script = read(profile.script_file_name.as_deref())?;
-        compiler.compile_to_yaml(archive.profile(&profile.file_name)?, &context)?;
+        let sources = super::composition::Sources::load(config, &profile.id, |name| {
+            Ok(archive.profile(name)?.to_owned())
+        })?;
+        let yaml = sources.render(&profile.id, archive.profile(&profile.file_name)?)?;
+        compiler.compile_to_yaml(&yaml, &context)?;
     }
     Ok(policies)
 }

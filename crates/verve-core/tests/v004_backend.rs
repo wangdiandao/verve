@@ -597,6 +597,102 @@ async fn overrides_save_preview_rollback_and_global_toggles() {
 }
 
 #[tokio::test]
+async fn composition_preview_checks_cache_and_protects_source_dependencies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_manager = ConfigManager::open(dir.path()).expect("open config manager");
+    let runtime_dir = config_manager.runtime_dir();
+    let kernel = Arc::new(V004MockKernel::default());
+
+    let mut handle = AppCoordinator::spawn(
+        config_manager,
+        CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v004-composition"),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    use verve_compiler::composition::{NodeSelection, NodeSource};
+    let bus = handle.bus();
+    let base =
+        "proxy-groups: [{name: Work, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,Work']";
+    bus.import_local_profile("base", "Base", base, None)
+        .await
+        .unwrap();
+    bus.import_local_profile(
+        "other",
+        "Other",
+        minimal_profile_yaml("other.example"),
+        None,
+    )
+    .await
+    .unwrap();
+    bus.activate_profile("base").await.unwrap();
+    let binding = NodeSource {
+        profile_id: "other".into(),
+        nodes: vec![NodeSelection {
+            name: "hk-01".into(),
+            alias: Some("Imported".into()),
+            groups: vec!["Work".into()],
+        }],
+    };
+    assert_eq!(bus.node_inventory("base").await.unwrap().groups, ["Work"]);
+    assert_eq!(bus.node_inventory("other").await.unwrap().nodes, ["hk-01"]);
+    let review = bus
+        .preview_composition("base", vec![binding.clone()])
+        .await
+        .unwrap();
+    assert_eq!(review.origins()["Imported"].profile_id, "other");
+    let active = || std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(!active().contains("Imported"));
+    let file = handle
+        .snapshot()
+        .settings
+        .syncable
+        .profiles
+        .iter()
+        .find(|p| p.id == "other")
+        .unwrap()
+        .file_name
+        .clone();
+    let source = dir.path().join("profiles").join(file);
+    std::fs::write(&source, minimal_profile_yaml("changed.example")).unwrap();
+    assert!(matches!(
+        bus.apply_composition(review).await,
+        Err(CoreError::PreviewExpired)
+    ));
+    let review = bus
+        .preview_composition("base", vec![binding.clone()])
+        .await
+        .unwrap();
+    bus.apply_composition(review).await.unwrap();
+    assert!(active().contains("Imported"));
+    assert!(!active().contains("changed.example"));
+    assert!(bus.delete_profile("other").await.is_err());
+    let mut nested = binding;
+    nested.profile_id = "base".into();
+    assert!(
+        bus.preview_composition("other", vec![nested])
+            .await
+            .is_err()
+    );
+    let reload = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert!(reload.profile_node_sources.contains_key("base"));
+    bus.apply_composition(bus.preview_composition("base", vec![]).await.unwrap())
+        .await
+        .unwrap();
+    assert!(!active().contains("Imported"));
+    bus.delete_profile("other").await.unwrap();
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn quick_rules_add_dedup_remove_and_compile_injection() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_manager = ConfigManager::open(dir.path()).expect("open config manager");

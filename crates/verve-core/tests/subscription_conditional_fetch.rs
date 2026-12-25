@@ -1174,3 +1174,87 @@ async fn subscription_history_restores_current_source_and_resumes_on_manual_refr
     );
     restarted.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/history", server.local_addr().unwrap());
+    let requests = tokio::spawn(async move {
+        for version in [1, 2, 3] {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            let name = if version == 3 { "missing" } else { "node" };
+            let body = format!(
+                "proxies: [{{name: {name}, type: http, server: localhost, port: 800{version}}}]\nrules: ['MATCH,DIRECT']"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"version{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        AppCoordinator::spawn(
+            ConfigManager::open(dir.path()).unwrap(),
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("composition-refresh"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut handle = spawn();
+    let bus = handle.bus();
+    let entry = bus
+        .import_remote_profile(url, Some("History".into()))
+        .await
+        .unwrap();
+    let id = entry.id;
+    let file = dir.path().join("profiles").join(entry.file_name);
+    use verve_compiler::composition::{NodeSelection, NodeSource};
+    let base =
+        "proxy-groups: [{name: Work, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,Work']";
+    bus.import_local_profile("base", "Base", base, None)
+        .await
+        .unwrap();
+    bus.activate_profile("base").await.unwrap();
+    let node = NodeSelection {
+        name: "node".into(),
+        alias: Some("Imported".into()),
+        groups: vec!["Work".into()],
+    };
+    let binding = NodeSource {
+        profile_id: id.clone(),
+        nodes: vec![node],
+    };
+    bus.apply_composition(
+        bus.preview_composition("base", vec![binding])
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let active = || std::fs::read_to_string(dir.path().join("runtime/active.yaml")).unwrap();
+    assert!(active().contains("8001"));
+    bus.refresh_profile(id.clone()).await.unwrap();
+    assert!(active().contains("8002"));
+    let cached = std::fs::read(&file).unwrap();
+    assert!(bus.refresh_profile(id.clone()).await.is_err());
+    assert_eq!(cached, std::fs::read(&file).unwrap());
+    assert!(active().contains("8002"));
+    let history = bus.subscription_history(id.clone()).await.unwrap();
+    assert_eq!(history.revisions.len(), 1);
+    bus.restore_subscription_revision(id, history.revisions[0].id)
+        .await
+        .unwrap();
+    assert!(active().contains("8001"));
+    requests.await.unwrap();
+    handle.shutdown().await.unwrap();
+}

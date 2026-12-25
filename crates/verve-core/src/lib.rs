@@ -34,7 +34,7 @@ pub use connection_stats::{
     TrafficBucket, UNKNOWN_PROCESS_KEY,
 };
 pub use coordinator::{
-    AppCoordinator, BootServiceScmProbe, CoordinatorConfig, CoordinatorHandle,
+    AppCoordinator, BootServiceScmProbe, CompositionPreview, CoordinatorConfig, CoordinatorHandle,
     DEFAULT_SHUTDOWN_TIMEOUT, InboundReview, MihomoCoordinatorBuilder, NamedChanges,
     RestorePreview, RestoreSource, SubscriptionChanges, SubscriptionPreview,
     resolve_default_mihomo_kernel,

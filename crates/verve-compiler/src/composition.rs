@@ -1,29 +1,36 @@
 //! Select nodes before applying the base profile's override pipeline.
 
 use crate::merge::{BUILTIN_OUTBOUNDS, entry_name, parse_yaml_object_with_warnings, scalar_name};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-/// One raw profile and its ordered node selection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeSource {
-    /// Stable profile identifier.
-    pub profile_id: String,
-    /// Nodes in append order.
-    pub nodes: Vec<NodeSelection>,
+pub use verve_config::composition::{NodeSelection, NodeSource};
+
+/// Names available in the raw profile before overrides. Contains no connection parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeInventory {
+    /// Selectable raw nodes in source order.
+    pub nodes: Vec<String>,
+    /// Existing policy groups in source order.
+    pub groups: Vec<String>,
 }
 
-/// Explicit binding to a source node. Empty groups allow a dialer-only dependency.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeSelection {
-    /// Name in the original profile.
-    pub name: String,
-    /// Stable final name, or the original when omitted.
-    pub alias: Option<String>,
-    /// Existing base groups to extend.
-    pub groups: Vec<String>,
+/// Read only the identifiers needed by the selection UI.
+pub fn inventory(id: &str, raw: &str) -> Result<NodeInventory, CompositionError> {
+    let doc = parse(id, raw)?;
+    let read = |key: &str| {
+        doc.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(entry_name)
+            .collect()
+    };
+    Ok(NodeInventory {
+        nodes: read("proxies"),
+        groups: read("proxy-groups"),
+    })
 }
 
 /// A base YAML candidate and provenance of imported nodes by final name.

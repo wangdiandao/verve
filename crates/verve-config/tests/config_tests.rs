@@ -192,6 +192,7 @@ fn syncable_and_local_configs_round_trip() {
                 script_file_name: Some("work.js".into()),
             },
         ],
+        profile_node_sources: BTreeMap::new(),
         profile_web_page_urls: BTreeMap::from([(
             "prof-remote".into(),
             "https://example.com/dashboard".into(),

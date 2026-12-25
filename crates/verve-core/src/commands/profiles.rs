@@ -29,6 +29,22 @@ pub enum QuickRuleAction {
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
+    /// Preview source selections against current local documents.
+    PreviewComposition {
+        /// Base profile.
+        id: String,
+        /// Ordered node selections.
+        sources: Vec<verve_compiler::composition::NodeSource>,
+        /// Single-use candidate.
+        reply: oneshot::Sender<Result<crate::CompositionPreview, CoreError>>,
+    },
+    /// Commit a checked composition.
+    ApplyComposition {
+        /// Candidate returned by preview.
+        preview: Box<crate::CompositionPreview>,
+        /// Commit status.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// Fetch a one-shot candidate without changing the current subscription.
     PreviewRefresh {
         /// Remote profile to inspect.
@@ -224,6 +240,49 @@ pub enum ProfileCommand {
 }
 
 impl CommandBus {
+    /// Load names from one cached profile without passing its contents to the view.
+    pub async fn node_inventory(
+        &self,
+        id: impl Into<String>,
+    ) -> Result<verve_compiler::composition::NodeInventory, CoreError> {
+        let id = id.into();
+        let yaml = self
+            .read_override_content(OverrideTarget::ProfileRaw(id.clone()))
+            .await?;
+        tokio::task::spawn_blocking(move || verve_compiler::composition::inventory(&id, &yaml))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+            .map_err(|err| CoreError::InvalidInput(err.to_string()))
+    }
+
+    /// Preview local source bindings. Pass an empty list to remove all bindings.
+    pub async fn preview_composition(
+        &self,
+        id: impl Into<String>,
+        sources: Vec<verve_compiler::composition::NodeSource>,
+    ) -> Result<crate::CompositionPreview, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::PreviewComposition {
+                id: id.into(),
+                sources,
+                reply,
+            })
+        })
+        .await
+    }
+    /// Confirm the candidate if source files and settings still match.
+    pub async fn apply_composition(
+        &self,
+        preview: crate::CompositionPreview,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::ApplyComposition {
+                preview: Box::new(preview),
+                reply,
+            })
+        })
+        .await
+    }
     /// Fetch and compile a remote update without committing it.
     pub async fn preview_refresh(
         &self,

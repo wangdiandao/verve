@@ -125,16 +125,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
         let live =
             self.syncable.active_profile_id.as_deref() == Some(id) && self.supervisor.is_running();
-        let mut applied = false;
+        let mut applied = None;
         let result = async {
             if changed {
                 self.config_manager
                     .write_profile_yaml(&profile.file_name, raw)?;
+                self.refresh_dependents(id, &mut applied).await?;
             }
             if live {
                 self.apply_refreshed_profile(id, prepared, raw).await?;
-                applied = true;
-            } else if restored {
+                applied = Some(id.clone());
+            } else if restored || self.syncable.profile_node_sources.contains_key(id) {
                 self.preflight_compile_profile(id).await?;
             }
             self.state_store
@@ -154,8 +155,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         std::fs::remove_file(path).map_err(ConfigError::Io)?;
                     }
                 }
-                if applied {
-                    self.compile_reload_and_refresh_active(id, None).await?;
+                if let Some(target) = applied {
+                    self.compile_reload_and_refresh_active(&target, None)
+                        .await?;
                 }
                 if token.is_some() {
                     self.state_store.abort_subscription_write(id, false)?;
