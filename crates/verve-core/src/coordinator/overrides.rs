@@ -8,7 +8,6 @@ use std::sync::Arc;
 use verve_compiler::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompilerPipeline,
     IgnoredFieldChange, RuntimeInjectionConfig, StageTrial, TunInjectionConfig,
-    insert_quick_rule_dedup, normalize_quick_rule,
 };
 use verve_config::{ConfigManager, ProfileEntry};
 use verve_kernel::{ConfigDiagnostic, ProxyKernel};
@@ -310,7 +309,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     } else {
                         None
                     },
-                    quick_rules: self.syncable.quick_rules.clone(),
+                    quick_rules: self.syncable.effective_quick_rules(None),
                     runtime: self.build_runtime_injection_config(),
                 },
             ),
@@ -460,57 +459,73 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) async fn handle_add_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
-        let normalized = normalize_quick_rule(&rule).map_err(CoreError::InvalidInput)?;
-        let prev_syncable = self.syncable.clone();
-        if !insert_quick_rule_dedup(&mut self.syncable.quick_rules, normalized) {
+    pub(super) async fn handle_edit_quick_rule(
+        &mut self,
+        profile_id: Option<String>,
+        rule: String,
+        action: crate::QuickRuleAction,
+    ) -> Result<(), CoreError> {
+        use crate::QuickRuleAction;
+        if let Some(id) = &profile_id {
+            self.find_profile(id)?;
+        }
+        let rule = verve_config::QuickRule::normalize(&rule)
+            .map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+        let mut next = self.syncable.quick_rules.clone();
+        let in_scope = |entry: &verve_config::QuickRule| entry.profile_id == profile_id;
+        let index = next
+            .iter()
+            .position(|entry| in_scope(entry) && entry.rule.eq_ignore_ascii_case(&rule));
+        match (action, index) {
+            (QuickRuleAction::Add, None) => next.insert(
+                0,
+                verve_config::QuickRule {
+                    rule,
+                    profile_id,
+                    enabled: true,
+                },
+            ),
+            (QuickRuleAction::Add, Some(i)) => next[i].enabled = true,
+            (QuickRuleAction::Remove, Some(i)) => {
+                next.remove(i);
+            }
+            (QuickRuleAction::SetEnabled(enabled), Some(i)) => next[i].enabled = enabled,
+            (QuickRuleAction::MoveUp, Some(i)) => {
+                if let Some(j) = next[..i].iter().rposition(in_scope) {
+                    next.swap(i, j);
+                }
+            }
+            (QuickRuleAction::MoveDown, Some(i)) => {
+                if let Some(j) = next[i + 1..].iter().position(in_scope) {
+                    next.swap(i, i + 1 + j);
+                }
+            }
+            _ => return Ok(()),
+        }
+        if next == self.syncable.quick_rules {
             return Ok(());
         }
-
-        // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
-        // and publishing snapshots; roll back on failure.
-        if let Err(err) = self.recompile_and_reload_if_active().await {
-            self.syncable = prev_syncable;
+        let active = self.syncable.active_profile_id.as_deref();
+        let before = self.syncable.effective_quick_rules(active);
+        let previous = std::mem::replace(&mut self.syncable.quick_rules, next);
+        let reload = active.is_some() && before != self.syncable.effective_quick_rules(active);
+        if reload && let Err(err) = self.recompile_and_reload_if_active().await {
+            self.syncable.quick_rules = previous;
             return Err(err);
         }
-
-        self.config_manager.save_syncable(&self.syncable)?;
+        if let Err(err) = self.config_manager.save_syncable(&self.syncable) {
+            self.syncable.quick_rules = previous;
+            if reload {
+                self.recompile_and_reload_if_active().await?;
+            }
+            return Err(err.into());
+        }
         self.snapshots.publish_profiles(|profiles| {
-            profiles.quick_rules = self.syncable.quick_rules.clone();
+            profiles.quick_rules = self.syncable.effective_quick_rules(None);
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
-
-        Ok(())
-    }
-
-    pub(super) async fn handle_remove_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
-        let trimmed = rule.trim();
-        let prev_syncable = self.syncable.clone();
-        let before = self.syncable.quick_rules.len();
-        self.syncable
-            .quick_rules
-            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
-        if self.syncable.quick_rules.len() == before {
-            return Ok(());
-        }
-
-        // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
-        // and publishing snapshots; roll back on failure.
-        if let Err(err) = self.recompile_and_reload_if_active().await {
-            self.syncable = prev_syncable;
-            return Err(err);
-        }
-
-        self.config_manager.save_syncable(&self.syncable)?;
-        self.snapshots.publish_profiles(|profiles| {
-            profiles.quick_rules = self.syncable.quick_rules.clone();
-        });
-        self.snapshots.publish_settings(|settings| {
-            settings.syncable = self.syncable.clone();
-        });
-
         Ok(())
     }
 
@@ -627,7 +642,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profile_script,
             global_merge_yaml,
             global_script,
-            quick_rules: self.syncable.quick_rules.clone(),
+            quick_rules: self.syncable.effective_quick_rules(Some(&profile.id)),
             runtime: self.build_runtime_injection_config(),
         };
 

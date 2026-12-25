@@ -77,13 +77,14 @@ fn compile_profiles(
                 .global_script_enabled
                 .then_some(ConfigManager::GLOBAL_SCRIPT_FILE),
         )?,
-        quick_rules: config.quick_rules.clone(),
+        quick_rules: Vec::new(),
         runtime,
     };
     let mut policies = Vec::with_capacity(config.profiles.len());
     for profile in &config.profiles {
         context.inbound_policy = super::inbounds::policy_for_profile(store, profile)?;
         policies.push(context.inbound_policy.clone());
+        context.quick_rules = config.effective_quick_rules(Some(&profile.id));
         context.profile_name.clone_from(&profile.name);
         context.profile_merge_yaml = read(profile.merge_file_name.as_deref())?;
         context.profile_script = read(profile.script_file_name.as_deref())?;

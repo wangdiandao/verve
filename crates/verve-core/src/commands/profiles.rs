@@ -11,6 +11,21 @@ use crate::commands::{
 };
 use crate::error::CoreError;
 
+/// Operation on a rule identified by scope and normalized text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickRuleAction {
+    /// Insert at the beginning of the selected scope.
+    Add,
+    /// Forget the matching rule.
+    Remove,
+    /// Preserve position while changing participation in compilation.
+    SetEnabled(bool),
+    /// Raise priority by one position within the scope.
+    MoveUp,
+    /// Lower priority by one position within the scope.
+    MoveDown,
+}
+
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
@@ -174,18 +189,15 @@ pub enum ProfileCommand {
         /// Optional reply channel receiving the absolute filesystem path.
         reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
     },
-    /// Validates, deduplicates, prepends, and persists a declarative quick rule.
-    AddQuickRule {
-        /// Raw Mihomo rule line (for example `"DOMAIN,example.com,DIRECT"`).
+    /// Apply a scoped edit and reload the affected profile.
+    EditQuickRule {
+        /// Target profile or global scope.
+        profile_id: Option<String>,
+        /// Rule text.
         rule: String,
-        /// Optional reply channel receiving completion status.
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
-    },
-    /// Removes a quick rule (ASCII case-insensitive) and recompiles/reloads if active.
-    RemoveQuickRule {
-        /// Quick rule string to remove.
-        rule: String,
-        /// Optional reply channel receiving completion status.
+        /// Requested edit.
+        action: QuickRuleAction,
+        /// Optional completion channel.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     /// Deletes a profile from `settings.toml`, removes its files and SQLite metadata, and stops kernel if active.
@@ -480,20 +492,28 @@ impl CommandBus {
 
     /// Validates, deduplicates, prepends, and persists a declarative quick rule.
     pub async fn add_quick_rule(&self, rule: impl Into<String>) -> Result<(), CoreError> {
-        self.call(|reply| {
-            AppCommand::Profile(ProfileCommand::AddQuickRule {
-                rule: rule.into(),
-                reply: Some(reply),
-            })
-        })
-        .await
+        self.edit_quick_rule(None, rule.into(), QuickRuleAction::Add)
+            .await
     }
 
-    /// Removes a declarative quick rule and recompiles/reloads if active.
+    /// Remove a global rule.
     pub async fn remove_quick_rule(&self, rule: impl Into<String>) -> Result<(), CoreError> {
+        self.edit_quick_rule(None, rule.into(), QuickRuleAction::Remove)
+            .await
+    }
+
+    /// Apply an edit to one scope without relying on a stale list index.
+    pub async fn edit_quick_rule(
+        &self,
+        profile_id: Option<String>,
+        rule: String,
+        action: QuickRuleAction,
+    ) -> Result<(), CoreError> {
         self.call(|reply| {
-            AppCommand::Profile(ProfileCommand::RemoveQuickRule {
-                rule: rule.into(),
+            AppCommand::Profile(ProfileCommand::EditQuickRule {
+                profile_id,
+                rule,
+                action,
                 reply: Some(reply),
             })
         })

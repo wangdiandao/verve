@@ -1,11 +1,9 @@
-//! Scoped floating `460px` right-hand side sheet for viewing, manually adding, and deleting
-//! saved declarative quick rules (`SettingsSlice::syncable.quick_rules`) using Concept C
-//! [`SegmentedGroup`] containment.
+//! Scope, priority and activation controls for saved quick rules.
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
@@ -16,8 +14,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_ui_kit::{
-    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, ThemeTokens, TonalPill,
-    TonalPillTone, mono_font_family, theme_tokens,
+    MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, ThemeTokens, mono_font_family,
+    theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -26,6 +24,47 @@ use crate::shell::{ShellHandle, SideSheetSpec};
 
 use super::connections::rule_type_needs_no_resolve;
 use super::tonal_filter_chip;
+
+pub(super) fn scope_picker(
+    store: &UiStore,
+    scope: Option<&str>,
+    tokens: &ThemeTokens,
+    select: impl Fn(Option<String>, &mut App) + 'static,
+) -> impl IntoElement {
+    let profiles = store.profiles();
+    let target = scope.or(profiles.active_profile_id.as_deref());
+    let profile = profiles
+        .profiles
+        .iter()
+        .find(|p| Some(p.id.as_str()) == target);
+    let select = std::rc::Rc::new(select);
+    let global = select.clone();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0))
+        .when_some(profile, |row, profile| {
+            let id = profile.id.clone();
+            row.child(
+                tonal_filter_chip(
+                    "quick-rule-global",
+                    rust_i18n::t!("activity.rules.quick_rule_global").into_owned(),
+                    scope.is_none(),
+                    tokens,
+                )
+                .on_change(move |_, _, cx| global(None, cx)),
+            )
+            .child(
+                tonal_filter_chip(
+                    "quick-rule-profile",
+                    profile.name.clone(),
+                    scope.is_some(),
+                    tokens,
+                )
+                .on_change(move |_, _, cx| select(Some(id.clone()), cx)),
+            )
+        })
+}
 
 const QUICK_RULES_MANAGE_SHEET_WIDTH_PX: f32 = 460.0;
 
@@ -118,6 +157,7 @@ pub(crate) fn open_quick_rules_manage_sheet(
 /// Scoped `460px` right-hand side sheet listing saved `SettingsSlice::syncable.quick_rules`,
 /// supporting deletion via `remove_quick_rule` and manual rule creation via `request_add_quick_rule`.
 pub struct QuickRulesManageSheet {
+    scope: Option<String>,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     scroll: ScrollHandle,
@@ -126,8 +166,9 @@ pub struct QuickRulesManageSheet {
     _payload_sub: Option<Subscription>,
     payload: String,
     selected_policy: String,
+    composer_open: bool,
     adding: bool,
-    removing_rule: Option<String>,
+    editing_rule: Option<String>,
     error_message: Option<String>,
     _store_sub: Subscription,
 }
@@ -146,6 +187,7 @@ impl QuickRulesManageSheet {
         });
 
         Self {
+            scope: None,
             store,
             commands,
             scroll: ScrollHandle::new(),
@@ -154,16 +196,30 @@ impl QuickRulesManageSheet {
             _payload_sub: None,
             payload: String::new(),
             selected_policy: "DIRECT".to_owned(),
+            composer_open: false,
             adding: false,
-            removing_rule: None,
+            editing_rule: None,
             error_message: None,
             _store_sub: store_sub,
         }
     }
 
-    /// Returns all currently saved declarative quick rules from `SettingsSlice`.
+    fn entries<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a verve_core::config::QuickRule> {
+        self.store
+            .read(cx)
+            .settings()
+            .syncable
+            .quick_rules
+            .iter()
+            .filter(|entry| entry.profile_id == self.scope)
+    }
+
+    /// Returns rules in the selected scope, including paused entries.
     pub fn saved_rules(&self, cx: &App) -> Vec<String> {
-        self.store.read(cx).settings().syncable.quick_rules.clone()
+        self.entries(cx).map(|entry| entry.rule.clone()).collect()
     }
 
     /// Returns the currently selected manual rule type (e.g. `DOMAIN-SUFFIX`).
@@ -240,10 +296,10 @@ impl QuickRulesManageSheet {
 
     /// Returns `true` when an add or remove mutation is currently in flight.
     pub fn is_busy(&self) -> bool {
-        self.adding || self.removing_rule.is_some()
+        self.adding || self.editing_rule.is_some()
     }
 
-    /// Submits the manually composed quick rule via [`CommandDispatcher::request_add_quick_rule`].
+    /// Submits the manually composed quick rule via [`CommandDispatcher::request_edit_quick_rule`].
     pub fn add_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.is_busy() {
             return false;
@@ -261,11 +317,14 @@ impl QuickRulesManageSheet {
         self.error_message = None;
         cx.notify();
 
+        let scope = self.scope.clone();
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let result = commands.request_add_quick_rule(rule.clone()).await;
+                let result = commands
+                    .request_edit_quick_rule(scope, rule.clone(), verve_core::QuickRuleAction::Add)
+                    .await;
                 let _ = cx.update(|window, cx| match result {
                     Ok(()) => {
                         commands.notify_info(
@@ -275,6 +334,7 @@ impl QuickRulesManageSheet {
                         let _ = weak.update(cx, |this, cx| {
                             this.adding = false;
                             this.payload.clear();
+                            this.composer_open = false;
                             if let Some(state) = &this.payload_state {
                                 state.update(cx, |editor, cx| {
                                     editor.set_value(String::new(), window, cx);
@@ -299,7 +359,7 @@ impl QuickRulesManageSheet {
         true
     }
 
-    /// Removes `rule` via [`CommandDispatcher::request_remove_quick_rule`] with a busy guard
+    /// Removes `rule` via [`CommandDispatcher::request_edit_quick_rule`] with a busy guard
     /// and emits a snackbar notification upon completion.
     pub fn remove_rule(
         &mut self,
@@ -307,15 +367,27 @@ impl QuickRulesManageSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.edit_rule(rule.into(), verve_core::QuickRuleAction::Remove, window, cx)
+    }
+
+    /// Apply a row action to the selected scope while serializing submissions.
+    pub fn edit_rule(
+        &mut self,
+        rule: String,
+        action: verve_core::QuickRuleAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let scope = self.scope.clone();
         if self.is_busy() {
             return false;
         }
-        let rule = rule.into();
+
         if rule.trim().is_empty() {
             return false;
         }
 
-        self.removing_rule = Some(rule.clone());
+        self.editing_rule = Some(rule.clone());
         self.error_message = None;
         cx.notify();
 
@@ -323,18 +395,22 @@ impl QuickRulesManageSheet {
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let result = commands.request_remove_quick_rule(rule.clone()).await;
+                let result = commands
+                    .request_edit_quick_rule(scope, rule.clone(), action)
+                    .await;
                 let _ = cx.update(|_, cx| match result {
                     Ok(()) => {
-                        commands.notify_info(
-                            rust_i18n::t!(
-                                "activity.rules.quick_rules_removed_toast",
-                                rule = rule.as_str()
-                            )
-                            .into_owned(),
-                        );
+                        if action == verve_core::QuickRuleAction::Remove {
+                            commands.notify_info(
+                                rust_i18n::t!(
+                                    "activity.rules.quick_rules_removed_toast",
+                                    rule = rule.as_str()
+                                )
+                                .into_owned(),
+                            );
+                        }
                         let _ = weak.update(cx, |this, cx| {
-                            this.removing_rule = None;
+                            this.editing_rule = None;
                             cx.notify();
                         });
                     }
@@ -342,7 +418,7 @@ impl QuickRulesManageSheet {
                         let msg = crate::i18n::localize_core_error(&err);
                         commands.notify_error(msg.clone());
                         let _ = weak.update(cx, |this, cx| {
-                            this.removing_rule = None;
+                            this.editing_rule = None;
                             this.error_message = Some(msg);
                             cx.notify();
                         });
@@ -397,79 +473,96 @@ impl QuickRulesManageSheet {
     fn render_saved_rule_row(
         &self,
         idx: usize,
-        rule: &str,
+        entry: &verve_core::config::QuickRule,
+        last: bool,
         tokens: &ThemeTokens,
         mono_font: &SharedString,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> SegmentedRow {
-        let is_busy = self.is_busy();
-        let is_removing_this = self.removing_rule.as_deref() == Some(rule);
-        let delete_tooltip =
-            rust_i18n::t!("activity.rules.quick_rules_delete_tooltip", rule = rule).into_owned();
-
-        let trailing: AnyElement = if is_removing_this {
-            div()
-                .flex_none()
-                .size(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    MorphLoader::new(
-                        SharedString::from(format!("quick-rule-removing-{idx}")),
-                        delete_tooltip,
-                    )
-                    .size(px(18.0))
-                    .color(tokens.error),
-                )
-                .into_any_element()
+        use verve_core::QuickRuleAction::*;
+        let rule = entry.rule.as_str();
+        let mut trailing = div().flex().flex_none().items_center();
+        let (icon, label) = if entry.enabled {
+            (
+                Symbol::PAUSE,
+                rust_i18n::t!("activity.rules.quick_rule_disable"),
+            )
         } else {
+            (
+                Symbol::PLAY_ARROW,
+                rust_i18n::t!("activity.rules.quick_rule_enable"),
+            )
+        };
+        for (key, action, icon, label, disabled) in [
+            (
+                "up",
+                MoveUp,
+                Symbol::ARROW_UPWARD,
+                rust_i18n::t!("activity.rules.quick_rule_up"),
+                idx == 0,
+            ),
+            (
+                "down",
+                MoveDown,
+                Symbol::ARROW_DOWNWARD,
+                rust_i18n::t!("activity.rules.quick_rule_down"),
+                last,
+            ),
+            ("toggle", SetEnabled(!entry.enabled), icon, label, false),
+            (
+                "delete",
+                Remove,
+                Symbol::DELETE,
+                rust_i18n::t!("activity.rules.quick_rules_delete_tooltip", rule = rule),
+                false,
+            ),
+        ] {
+            let id = format!("quick-rule-{key}-{idx}");
+            let label = label.into_owned();
             let weak = cx.weak_entity();
-            let rule_owned = rule.to_owned();
-            let delete_btn = IconButton::new(
-                SharedString::from(format!("quick-rule-delete-{idx}")),
-                delete_tooltip.clone(),
-                symbol_icon(Symbol::DELETE),
+            let text = rule.to_owned();
+            let button = IconButton::new(
+                SharedString::from(id.clone()),
+                label.clone(),
+                symbol_icon(icon),
             )
             .size(ControlSize::ExtraSmall)
             .variant(IconButtonVariant::Standard)
-            .tone(SemanticTone::Danger)
-            .disabled(is_busy)
+            .when(action == Remove, |b| b.tone(SemanticTone::Danger))
+            .disabled(self.is_busy() || disabled)
             .on_activate(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.remove_rule(rule_owned.clone(), window, cx);
+                    this.edit_rule(text.clone(), action, window, cx);
                 });
             });
-            Tooltip::plain(
-                SharedString::from(format!("quick-rule-delete-{idx}-tip")),
-                delete_btn,
-                delete_tooltip,
-            )
-            .into_any_element()
-        };
-
+            trailing = trailing.child(Tooltip::plain(
+                SharedString::from(format!("{id}-tip")),
+                button,
+                label,
+            ));
+        }
         SegmentedRow::new()
             .id(SharedString::from(format!("quick-rule-saved-{idx}")))
             .padding_x(px(16.0))
-            .padding_y(px(12.0))
+            .padding_y(px(10.0))
             .child(
                 div()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Text::body_small(rule.to_owned())
-                                .emphasized(true)
-                                .font_family(mono_font.clone())
-                                .truncate_to_container()
-                                .color_override(tokens.on_surface),
-                        ),
+                        Text::body_medium(rule.to_owned())
+                            .emphasized(entry.enabled)
+                            .font_family(mono_font.clone())
+                            .wrap()
+                            .color_override(if entry.enabled {
+                                tokens.on_surface
+                            } else {
+                                tokens.on_surface_variant
+                            }),
                     )
-                    .child(trailing),
+                    .child(div().w_full().flex().justify_end().child(trailing)),
             )
     }
 }
@@ -479,7 +572,7 @@ impl Render for QuickRulesManageSheet {
         let payload_state = self.ensure_payload_state(window, cx);
         let tokens = theme_tokens(cx);
         let mono_font = mono_font_family(cx);
-        let saved_rules = self.saved_rules(cx);
+        let saved_rules: Vec<_> = self.entries(cx).collect();
         let policies = self.policy_options(cx);
         let preview = self.preview_rule();
         let is_busy = self.is_busy();
@@ -701,15 +794,6 @@ impl Render for QuickRulesManageSheet {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(
-                div().px(px(4.0)).child(
-                    Text::title_small(
-                        rust_i18n::t!("activity.rules.quick_rules_add_section").into_owned(),
-                    )
-                    .emphasized(true)
-                    .color(ColorRole::Primary),
-                ),
-            )
             .child(composer_group)
             .when_some(self.error_message.clone(), |el, err| {
                 el.child(
@@ -726,6 +810,28 @@ impl Render for QuickRulesManageSheet {
                 )
             });
 
+        let weak = cx.weak_entity();
+        let toggle = Button::tonal(
+            "quick-rule-compose",
+            if self.composer_open {
+                rust_i18n::t!("activity.rules.quick_rules_collapse").into_owned()
+            } else {
+                rust_i18n::t!("activity.rules.quick_rules_add_section").into_owned()
+            },
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(if self.composer_open {
+            Symbol::CLOSE
+        } else {
+            Symbol::ADD_CIRCLE
+        }))
+        .disabled(is_busy)
+        .on_activate(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.composer_open = !this.composer_open;
+                cx.notify();
+            });
+        });
         let saved_header = div()
             .w_full()
             .px(px(4.0))
@@ -745,20 +851,41 @@ impl Render for QuickRulesManageSheet {
                 .emphasized(true)
                 .color(ColorRole::OnSurface),
             )
-            .child(TonalPill::new(saved_rules.len().to_string()).tone(TonalPillTone::Secondary));
+            .child(toggle);
 
-        let mut body = SheetBody::new().child(composer_section).child(saved_header);
-
-        if saved_rules.is_empty() {
-            body = body.child(
-                EmptyCanvas::new(rust_i18n::t!("activity.rules.quick_rules_empty").into_owned())
-                    .icon(symbol_icon(Symbol::BOLT).size(px(28.0))),
-            );
-        } else {
+        let weak = cx.weak_entity();
+        let picker = scope_picker(
+            self.store.read(cx),
+            self.scope.as_deref(),
+            &tokens,
+            move |scope, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.is_busy() {
+                        this.scope = scope;
+                        this.error_message = None;
+                        cx.notify();
+                    }
+                });
+            },
+        );
+        let mut body = SheetBody::new().child(picker);
+        if !saved_rules.is_empty() {
+            body = body.child(saved_header);
+        }
+        if saved_rules.is_empty() || self.composer_open {
+            body = body.child(composer_section);
+        }
+        if !saved_rules.is_empty() {
             let mut saved_group = SegmentedGroup::new();
             for (idx, rule) in saved_rules.iter().enumerate() {
-                saved_group =
-                    saved_group.row(self.render_saved_rule_row(idx, rule, &tokens, &mono_font, cx));
+                saved_group = saved_group.row(self.render_saved_rule_row(
+                    idx,
+                    rule,
+                    idx + 1 == saved_rules.len(),
+                    &tokens,
+                    &mono_font,
+                    cx,
+                ));
             }
             body = body.child(saved_group);
         }

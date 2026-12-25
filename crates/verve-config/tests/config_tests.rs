@@ -1807,3 +1807,31 @@ fn geo_auto_update_interval_days_defaults_and_validates_v1_compat() {
         })
     ));
 }
+
+#[test]
+fn paused_quick_rules_round_trip_without_changing_the_legacy_string_list() {
+    let mut paused = verve_config::QuickRule::from("DOMAIN,paused.example,DIRECT");
+    paused.enabled = false;
+    let cfg = SyncableConfig {
+        quick_rules: vec![
+            "DOMAIN,a.example,DIRECT".into(),
+            paused,
+            "DOMAIN,b.example,REJECT".into(),
+        ],
+        ..Default::default()
+    };
+    let raw = cfg.to_toml_string().unwrap();
+    let legacy: toml::Value = toml::from_str(&raw).unwrap();
+    let rules = legacy["quick_rules"].as_array().unwrap();
+    assert_eq!(
+        rules
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["DOMAIN,a.example,DIRECT", "DOMAIN,b.example,REJECT"]
+    );
+    assert_eq!(
+        SyncableConfig::from_toml_str(&raw).unwrap().quick_rules,
+        cfg.quick_rules
+    );
+}

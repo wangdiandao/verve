@@ -439,7 +439,10 @@ fn golden_0_0_3_0_0_4_0_0_5_and_0_0_6_configs_load_losslessly_and_round_trip() {
     assert!(!rep_004.migrated);
     assert!(cfg_004.global_merge_enabled);
     assert!(cfg_004.global_script_enabled);
-    assert_eq!(cfg_004.quick_rules, vec!["PROCESS-NAME,curl.exe,Proxy"]);
+    assert_eq!(
+        cfg_004.effective_quick_rules(None),
+        vec!["PROCESS-NAME,curl.exe,Proxy"]
+    );
     assert!(matches!(
         &cfg_004.profiles[0].source,
         ProfileSource::Remote {

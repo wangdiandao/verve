@@ -2025,7 +2025,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             profiles.global_merge_enabled = self.syncable.global_merge_enabled;
             profiles.global_script_enabled = self.syncable.global_script_enabled;
-            profiles.quick_rules = self.syncable.quick_rules.clone();
+            profiles.quick_rules = self.syncable.effective_quick_rules(None);
         });
         let active_profile_has_dns_policy = super::overrides::detect_active_profile_dns_policy(
             &self.config_manager,

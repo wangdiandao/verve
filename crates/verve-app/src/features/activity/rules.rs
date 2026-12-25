@@ -501,7 +501,16 @@ pub(crate) fn render_rules_tab(
             store.runtime().kernel_running,
             store.activity().clone(),
             store.proxies().clone(),
-            store.settings().syncable.quick_rules.len(),
+            store
+                .settings()
+                .syncable
+                .quick_rules
+                .iter()
+                .filter(|rule| {
+                    rule.profile_id.is_none()
+                        || rule.profile_id == store.profiles().active_profile_id
+                })
+                .count(),
         )
     };
     let jumpable_groups = view
