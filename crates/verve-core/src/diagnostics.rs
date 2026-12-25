@@ -17,7 +17,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::CoreError;
 use crate::http::redact_urls_in_error_text;
-use crate::snapshot::ServiceStatus;
+use crate::snapshot::{RuntimeFault, RuntimeSlice, ServiceStatus};
 use crate::subscription::{FetchDiagnostics, FetchRouteAttempt};
 use crate::updater::{UpdateRuntimeState, UpdateStage};
 
@@ -187,9 +187,56 @@ pub fn evaluate_connection_quality_checks(
     ]
 }
 
+/// Requested and observed takeover state captured in the same coordinator turn.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverDiagnostics {
+    /// Saved system proxy preference.
+    pub proxy_requested: bool,
+    /// Whether the system proxy currently routes through Verve.
+    pub proxy_observed: bool,
+    /// Saved TUN preference.
+    pub tun_requested: bool,
+    /// Last confirmed TUN state.
+    pub tun_observed: bool,
+    /// Mihomo has not finished verifying the adapter yet.
+    pub tun_verifying: bool,
+    /// Whether the kernel is running.
+    pub kernel_running: bool,
+    /// Installed service version as reported by its local handshake.
+    pub service_version: Option<String>,
+    /// Current runtime fault with free-form details omitted.
+    pub fault: Option<RuntimeFault>,
+}
+
+impl TakeoverDiagnostics {
+    pub(crate) fn capture(
+        config: &SyncableConfig,
+        runtime: &RuntimeSlice,
+        service_mode: bool,
+    ) -> Self {
+        let mut fault = runtime.active_fault(service_mode);
+        if let Some(f) = &mut fault {
+            f.detail = None;
+        }
+        Self {
+            proxy_requested: config.system_proxy_enabled,
+            proxy_observed: runtime.system_proxy_enabled,
+            tun_requested: config.tun_enabled,
+            tun_observed: runtime.tun_enabled,
+            tun_verifying: runtime.tun_verifying,
+            kernel_running: runtime.kernel_running,
+            service_version: runtime.service_version.clone(),
+            fault,
+        }
+    }
+}
+
 /// Sanitized diagnostic snapshot suitable for in-app preview and `.zip` bundle export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticPreview {
+    /// Local takeover readback and recovery status.
+    #[serde(default)]
+    pub takeover: TakeoverDiagnostics,
     /// Concise human-readable summary header (version, OS/arch, runtime status, counts).
     pub summary_text: String,
     /// Automated connection quality self-check results evaluated from runtime and syncable config.
@@ -215,12 +262,10 @@ pub(crate) struct DiagnosticBuildInput {
     pub local: LocalMachineConfig,
     pub runtime_dir: PathBuf,
     pub logs_dir: PathBuf,
-    pub kernel_running: bool,
+    pub takeover: TakeoverDiagnostics,
     pub kernel_version: Option<String>,
     pub proxy_mode: ProxyMode,
     pub mixed_port: u16,
-    pub system_proxy_enabled: bool,
-    pub tun_enabled: bool,
     pub service_status: ServiceStatus,
     pub active_profile_id: Option<String>,
     pub active_profile_name: Option<String>,
@@ -260,6 +305,7 @@ struct UpdateDiagnosticInfo {
 
 #[derive(Debug, Serialize)]
 struct RuntimeDiagnosticInfo {
+    takeover: TakeoverDiagnostics,
     kernel_running: bool,
     kernel_version: Option<String>,
     proxy_mode: ProxyMode,
@@ -313,8 +359,8 @@ pub(crate) fn build_diagnostic_preview(
 
     let connection_quality_checks = evaluate_connection_quality_checks(
         &input.syncable,
-        input.system_proxy_enabled,
-        input.tun_enabled,
+        input.takeover.proxy_observed,
+        input.takeover.tun_observed,
     );
     let optimal_checks = connection_quality_checks
         .iter()
@@ -386,13 +432,17 @@ pub(crate) fn build_diagnostic_preview(
         arch: std::env::consts::ARCH,
         generated_at_unix_secs,
         runtime: RuntimeDiagnosticInfo {
-            kernel_running: input.kernel_running,
+            takeover: input.takeover.clone(),
+            kernel_running: input.takeover.kernel_running,
             kernel_version: input.kernel_version.clone(),
             proxy_mode: input.proxy_mode,
             mixed_port: input.mixed_port,
-            system_proxy_enabled: input.system_proxy_enabled,
-            tun_enabled: input.tun_enabled,
-            service_status: input.service_status.clone(),
+            system_proxy_enabled: input.takeover.proxy_observed,
+            tun_enabled: input.takeover.tun_observed,
+            service_status: match &input.service_status {
+                ServiceStatus::Unavailable { .. } => ServiceStatus::Unavailable { reason: None },
+                status => status.clone(),
+            },
             active_profile_id: input.active_profile_id.clone(),
             active_profile_name: input.active_profile_name.clone(),
             has_control_endpoint: input.has_control_endpoint,
@@ -424,7 +474,7 @@ pub(crate) fn build_diagnostic_preview(
         std::env::consts::OS,
         std::env::consts::ARCH,
         input.install_mode,
-        if input.kernel_running {
+        if input.takeover.kernel_running {
             "running"
         } else {
             "stopped"
@@ -432,8 +482,8 @@ pub(crate) fn build_diagnostic_preview(
         input.kernel_version.as_deref().unwrap_or("unknown"),
         input.proxy_mode,
         input.mixed_port,
-        input.system_proxy_enabled,
-        input.tun_enabled,
+        input.takeover.proxy_observed,
+        input.takeover.tun_observed,
         update_summary,
         input.syncable.profiles.len(),
         input.active_connections_count,
@@ -445,6 +495,7 @@ pub(crate) fn build_diagnostic_preview(
     );
 
     Ok(DiagnosticPreview {
+        takeover: input.takeover,
         summary_text,
         connection_quality_checks,
         system_info_json,
@@ -1279,6 +1330,7 @@ proxies:
 
         let zip_path = dir.path().join("diag.zip");
         let preview = DiagnosticPreview {
+            takeover: Default::default(),
             summary_text: "{}".into(),
             connection_quality_checks: Vec::new(),
             system_info_json: "{}".into(),
@@ -1349,6 +1401,35 @@ proxies:
     }
 
     #[test]
+    fn takeover_preserves_mismatches_without_raw_failure_details() {
+        let settings = SyncableConfig {
+            tun_enabled: true,
+            ..Default::default()
+        };
+        let runtime = RuntimeSlice {
+            system_proxy_enabled: true,
+            tun_verifying: true,
+            service_version: Some("0.8.0".into()),
+            service_needs_repair: true,
+            service_status: ServiceStatus::Unavailable {
+                reason: Some("private detail".into()),
+            },
+            ..Default::default()
+        };
+        let state = TakeoverDiagnostics::capture(&settings, &runtime, true);
+        assert!(state.proxy_observed && !state.proxy_requested);
+        assert!(state.tun_requested && !state.tun_observed && state.tun_verifying);
+        let report = serde_json::to_string(&state).unwrap();
+        assert!(!report.contains("private detail"));
+        let fault = state.fault.unwrap();
+        assert_eq!(
+            fault.primary_action,
+            Some(crate::RecoveryAction::RepairService)
+        );
+        assert!(fault.detail.is_none());
+    }
+
+    #[test]
     fn diagnostics_records_install_mode_and_redacted_update_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         let runtime_dir = dir.path().join("runtime");
@@ -1361,13 +1442,11 @@ proxies:
             local: LocalMachineConfig::default(),
             runtime_dir: runtime_dir.clone(),
             logs_dir: logs_dir.clone(),
-            kernel_running: true,
+            takeover: TakeoverDiagnostics {kernel_running:true,proxy_observed:true,..Default::default()},
             kernel_version: Some("Mihomo v1.19.35".into()),
             proxy_mode: ProxyMode::Rule,
             mixed_port: 7897,
-            system_proxy_enabled: true,
-            tun_enabled: false,
-            service_status: ServiceStatus::default(),
+            service_status: ServiceStatus::Unavailable{reason:Some("private service error".into())},
             active_profile_id: None,
             active_profile_name: None,
             has_control_endpoint: true,
@@ -1400,6 +1479,17 @@ proxies:
         );
         assert!(!installed_preview.summary_text.contains("topsecret"));
         assert!(!installed_preview.summary_text.contains("tok123"));
+        assert!(
+            !installed_preview
+                .system_info_json
+                .contains("private service error")
+        );
+        let exported: serde_json::Value =
+            serde_json::from_str(&installed_preview.system_info_json).unwrap();
+        assert_eq!(
+            exported["runtime"]["takeover"],
+            serde_json::to_value(&installed_preview.takeover).unwrap()
+        );
 
         let installed_json: serde_json::Value =
             serde_json::from_str(&installed_preview.system_info_json).expect("valid json");
@@ -1417,12 +1507,14 @@ proxies:
             local: LocalMachineConfig::default(),
             runtime_dir,
             logs_dir,
-            kernel_running: false,
+            takeover: TakeoverDiagnostics {
+                kernel_running: false,
+                proxy_observed: false,
+                ..Default::default()
+            },
             kernel_version: None,
             proxy_mode: ProxyMode::Rule,
             mixed_port: 7897,
-            system_proxy_enabled: false,
-            tun_enabled: false,
             service_status: ServiceStatus::default(),
             active_profile_id: None,
             active_profile_name: None,

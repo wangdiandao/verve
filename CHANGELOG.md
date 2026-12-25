@@ -9,6 +9,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Preview local and WebDAV backup changes before restoring. Verve checks archived profiles and rejects stale confirmations before replacing files.
 - Preview subscription updates from a remote profile’s menu and review changes to selections, nodes, groups, rules and DNS before applying.
 - Restore previous subscription versions from local history. A successful restore pauses scheduled updates until the next successful manual refresh. Interrupted file replacements recover on startup.
+- Compare requested and observed System Proxy and TUN states in diagnostics, including service drift and recovery status.
 
 ### Changed
 
@@ -18,6 +19,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 ### Fixed
 
 - Disconnecting a connection now preserves the hyphens in its Mihomo ID so the kernel closes the requested connection.
+- Defer installation during service maintenance. If Mihomo fails to stop, Verve cancels installation and attempts to restore the running kernel and system proxy.
 
 ## 0.8.0 - 2026-12-21
 
