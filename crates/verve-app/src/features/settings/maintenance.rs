@@ -1182,66 +1182,25 @@ impl SettingsView {
         cx.notify();
 
         let weak = cx.weak_entity();
-        let src_path = PathBuf::from(path_str);
-        let spec = ConfirmDialogSpec::new(
-            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_title").into_owned(),
-            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_desc").into_owned(),
-            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_btn").into_owned(),
+        super::restore_review::open(
+            &self.shell,
+            self.commands.clone(),
+            verve_core::RestoreSource::Local(PathBuf::from(path_str)),
+            Some(passphrase),
             move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.execute_restore_local_backup(
-                        src_path.clone(),
-                        passphrase.clone(),
-                        window,
-                        cx,
+                    this.sync_appearance_from_store(window, cx);
+                    this.commands.notify_info(
+                        rust_i18n::t!("settings.maintenance.local_backup.restored_toast")
+                            .into_owned(),
                     );
+                    cx.notify();
                 });
             },
-        )
-        .destructive(true);
-        self.shell.open_confirm(spec, window, cx);
+            window,
+            cx,
+        );
         true
-    }
-
-    fn execute_restore_local_backup(
-        &mut self,
-        src_path: PathBuf,
-        passphrase: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.maintenance.local_backup_busy = true;
-        cx.notify();
-
-        let commands = self.commands.clone();
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                let res = commands
-                    .request_restore_local_backup(src_path, passphrase)
-                    .await;
-                let _ = cx.update(|window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.maintenance.local_backup_busy = false;
-                        match res {
-                            Ok(()) => {
-                                this.sync_appearance_from_store(window, cx);
-                                this.commands.notify_info(
-                                    rust_i18n::t!(
-                                        "settings.maintenance.local_backup.restored_toast"
-                                    )
-                                    .into_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                this.commands.notify_core_error(&err);
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
     }
 
     fn collect_webdav_config_from_form(

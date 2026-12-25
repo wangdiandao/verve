@@ -196,6 +196,7 @@ pub fn localize_webdav_sync_error(detail: &str) -> String {
 #[must_use]
 pub fn localize_sync_error(err: &SyncError) -> String {
     match err {
+        SyncError::StaleRestore => rust_i18n::t!("settings.maintenance.review.stale").into_owned(),
         SyncError::InvalidPassphraseOrCorrupt(_) => {
             rust_i18n::t!("errors.sync.invalid_passphrase_or_corrupt").into_owned()
         }

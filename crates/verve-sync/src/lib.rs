@@ -19,10 +19,11 @@ use thiserror::Error;
 
 pub use archive::{
     ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC, AUTO_SNAPSHOT_SUFFIX, ArchiveKdfParams, ArchiveManifest,
-    KEEP_AUTO_SNAPSHOTS, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, create_encrypted_archive,
-    create_encrypted_archive_with_fingerprint, create_encrypted_archive_with_params,
-    export_encrypted_archive_to_file, is_auto_snapshot_id, restore_encrypted_archive,
-    restore_encrypted_archive_from_file, restore_encrypted_archive_from_file_with_safety_snapshot,
+    KEEP_AUTO_SNAPSHOTS, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, PreparedRestore, RestoreChanges,
+    create_encrypted_archive, create_encrypted_archive_with_fingerprint,
+    create_encrypted_archive_with_params, export_encrypted_archive_to_file, is_auto_snapshot_id,
+    recover_interrupted_restore, restore_encrypted_archive, restore_encrypted_archive_from_file,
+    restore_encrypted_archive_from_file_with_safety_snapshot,
     restore_encrypted_archive_with_safety_snapshot, select_auto_snapshots_to_prune, sha256_hex,
     syncable_fingerprint, validate_snapshot_id,
 };
@@ -80,6 +81,9 @@ pub struct BackupMeta {
 /// Errors returned by [`BackupBackend`] implementations and encrypted archive helpers.
 #[derive(Debug, Error)]
 pub enum SyncError {
+    /// Files or configuration changed between review and commit.
+    #[error("restore preview expired")]
+    StaleRestore,
     /// Requested backup snapshot identifier was not found.
     #[error("backup snapshot not found: {0}")]
     NotFound(String),

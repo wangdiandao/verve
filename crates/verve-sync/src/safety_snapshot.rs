@@ -533,7 +533,7 @@ fn count_regular_files(dir: &Path) -> usize {
         .count()
 }
 
-fn read_snapshot_subdir<V>(
+pub(crate) fn read_snapshot_subdir<V>(
     dir: &Path,
     total_entries: &mut usize,
     total_bytes: &mut u64,

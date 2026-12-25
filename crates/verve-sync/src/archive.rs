@@ -18,6 +18,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{BackupMeta, SyncError};
 
+mod preview;
+pub use preview::{PreparedRestore, RestoreChanges, recover_interrupted_restore};
+
 /// Magic header prefix identifying Verve encrypted backup archives.
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"VRVB";
 
@@ -528,25 +531,41 @@ pub fn restore_encrypted_archive_with_safety_snapshot(
     archive: &[u8],
     passphrase: &str,
 ) -> Result<(SyncableConfig, crate::LocalSafetySnapshot), SyncError> {
+    let plan = decode_and_validate_encrypted_archive(manager, archive, passphrase)?;
+    commit_with_safety_snapshot(manager, plan)
+}
+
+fn commit_with_safety_snapshot(
+    manager: &ConfigManager,
+    plan: ValidatedEncryptedArchive,
+) -> Result<(SyncableConfig, crate::LocalSafetySnapshot), SyncError> {
     let ValidatedEncryptedArchive {
         restored,
         profiles,
         overrides,
-    } = decode_and_validate_encrypted_archive(manager, archive, passphrase)?;
-
+    } = plan;
+    let marker = manager.backups_dir().join(preview::JOURNAL);
+    if marker.try_exists()? {
+        return Err(SyncError::InvalidConfig(
+            "pending restore requires recovery".into(),
+        ));
+    }
     let safety = crate::create_local_safety_snapshot(
         manager,
         crate::LocalSafetySnapshotKind::PreRestore,
         None,
     )?;
 
-    if let Err(err) = apply_restore_files_and_commit(manager, &profiles, &overrides, || {
+    atomic_write_bytes(&marker, safety.id.as_bytes())?;
+    let commit = apply_restore_files_and_commit(manager, &profiles, &overrides, || {
         manager.save_syncable(&restored)?;
         Ok(())
-    }) {
-        // Disk was rolled back cleanly; remove the just-created safety snapshot so failed writes
-        // do not leave orphan pre-restore entries behind.
-        let _ = std::fs::remove_dir_all(manager.backups_dir().join(&safety.id));
+    })
+    .and_then(|()| std::fs::remove_file(&marker).map_err(SyncError::from));
+    if let Err(err) = commit {
+        // Rollback within the file writer is best effort. Keep the marker until a complete
+        // safety snapshot has been restored, even if storage is temporarily unavailable.
+        recover_interrupted_restore(manager)?;
         return Err(err);
     }
 

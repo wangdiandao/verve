@@ -62,22 +62,28 @@ pub(super) fn carry_forward_active_scope(
     Ok(())
 }
 
+pub(super) fn policy_for_profile(
+    store: &StateStore,
+    profile: &ProfileEntry,
+) -> Result<InboundPolicy, CoreError> {
+    let ProfileSource::Remote { url, .. } = &profile.source else {
+        return Ok(InboundPolicy::Local);
+    };
+    let approved = store
+        .get_kv_meta(&key(&profile.id))?
+        .and_then(|(value, _)| {
+            let (source, digest) = value.split_once(':')?;
+            (source == url_sha256_hex(url)).then(|| digest.to_owned())
+        });
+    Ok(InboundPolicy::Remote { approved })
+}
+
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) fn inbound_policy(
         &self,
         profile: &ProfileEntry,
     ) -> Result<InboundPolicy, CoreError> {
-        let ProfileSource::Remote { url, .. } = &profile.source else {
-            return Ok(InboundPolicy::Local);
-        };
-        let approved = self
-            .state_store
-            .get_kv_meta(&key(&profile.id))?
-            .and_then(|(value, _)| {
-                let (source, digest) = value.split_once(':')?;
-                (source == url_sha256_hex(url)).then(|| digest.to_owned())
-            });
-        Ok(InboundPolicy::Remote { approved })
+        policy_for_profile(&self.state_store, profile)
     }
 
     pub(super) async fn review_inbounds(

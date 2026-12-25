@@ -26,7 +26,7 @@ use verve_core::sync::{
 use verve_core::sys::{InMemoryAutoLaunchBackend, InMemorySystemProxyBackend};
 use verve_core::{
     AppCoordinator, ClientImportPart, ClientImportPlan, CoordinatorConfig, CoordinatorHandle,
-    ImportClient,
+    ImportClient, RestoreSource,
 };
 
 #[derive(Clone, Default)]
@@ -221,9 +221,43 @@ async fn local_and_webdav_restore_create_pre_restore_snapshot_and_undo_restores_
     );
 
     // 1. Local encrypted archive restore creates `pre-restore-*` and projects it on RuntimeSlice.
-    bus.restore_local_backup(&local_backup_file, "pass-1")
+    let source = || RestoreSource::Local(local_backup_file.clone());
+    let preview = bus
+        .preview_backup_restore(source(), Some("pass-1".into()))
         .await
-        .expect("local restore succeeds");
+        .unwrap();
+    assert_eq!(preview.changes().added, ["Restored from-local"]);
+    assert_eq!(preview.changes().removed, ["Original"]);
+    assert!(preview.changes().settings_changed);
+    assert_eq!(
+        preview.changes().active.as_deref(),
+        Some("Restored from-local")
+    );
+    assert!(bus.list_local_safety_snapshots().await.unwrap().is_empty());
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 17777);
+    drop(preview);
+
+    // External edits to files about to be pruned must also invalidate a preview.
+    let stale = bus
+        .preview_backup_restore(source(), Some("pass-1".into()))
+        .await
+        .unwrap();
+    let orphan = data_dir.path().join("profiles").join("external.yaml");
+    std::fs::write(&orphan, "mode: rule\n").unwrap();
+    assert!(bus.apply_backup_restore(stale).await.is_err());
+    assert!(orphan.exists());
+    assert!(bus.list_local_safety_snapshots().await.unwrap().is_empty());
+
+    let preview = bus
+        .preview_backup_restore(source(), Some("pass-1".into()))
+        .await
+        .unwrap();
+    assert_eq!(preview.changes().orphaned, 1);
+    std::fs::remove_file(&local_backup_file).unwrap();
+    bus.apply_backup_restore(preview)
+        .await
+        .expect("apply uses only the reviewed candidate");
+    assert!(!orphan.exists());
     let snap_after_local = handle.snapshots().snapshot();
     assert_eq!(snap_after_local.settings.syncable.mixed_port, 18080);
     assert_eq!(
@@ -278,9 +312,16 @@ async fn local_and_webdav_restore_create_pre_restore_snapshot_and_undo_restores_
         ..Default::default()
     };
     bus.update_webdav_settings(wd).await.unwrap();
-    bus.webdav_restore_snapshot(&remote_meta.id, None)
+    let preview = bus
+        .preview_backup_restore(RestoreSource::WebDav(remote_meta.id.clone()), None)
         .await
-        .expect("webdav restore succeeds");
+        .expect("webdav preview succeeds");
+    assert_eq!(preview.changes().added, ["Restored from-webdav"]);
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 17777);
+    backend.delete_snapshot(&remote_meta.id).await.unwrap();
+    bus.apply_backup_restore(preview)
+        .await
+        .expect("apply does not download the archive again");
     let snap_after_webdav = handle.snapshots().snapshot();
     assert_eq!(snap_after_webdav.settings.syncable.mixed_port, 19090);
     let undo_webdav = snap_after_webdav
@@ -320,6 +361,213 @@ async fn local_and_webdav_restore_create_pre_restore_snapshot_and_undo_restores_
     );
 
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn device_inbound_grant_changes_invalidate_the_reviewed_restore() {
+    use verve_core::config::{ProfileEntry, ProfileSource, SyncableConfig};
+
+    let data = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(data.path()).unwrap();
+    let profile = ProfileEntry {
+        id: "subscription".into(),
+        name: "Subscription".into(),
+        source: ProfileSource::Remote {
+            url: "https://example.org/sub.yaml".into(),
+            update_interval_mins: None,
+            use_proxy: false,
+            user_agent: None,
+            timeout_secs: None,
+            accept_invalid_certs: false,
+        },
+        file_name: "subscription.yaml".into(),
+        merge_file_name: None,
+        script_file_name: None,
+    };
+    manager.write_profile_yaml(&profile.file_name,
+        "proxies: [{name: TestNode, type: direct}]\nlisteners: [{name: device-only, type: http, port: 18001}]\nrules: ['MATCH,DIRECT']\n"
+    ).unwrap();
+    manager
+        .save_syncable(&SyncableConfig {
+            profiles: vec![profile],
+            ..Default::default()
+        })
+        .unwrap();
+    let (bytes, _) =
+        create_encrypted_archive_with_params(&manager, "pass", ArchiveKdfParams::fast_for_tests())
+            .unwrap();
+    let path = data.path().join("remote.verve-backup");
+    std::fs::write(&path, bytes).unwrap();
+    let mut handle = spawn_test_coordinator(data.path(), None);
+    let bus = handle.bus();
+    let request = bus
+        .review_inbounds("subscription".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let approved = bus.set_inbound_grant(request, true).await.unwrap();
+    let preview = bus
+        .preview_backup_restore(RestoreSource::Local(path), Some("pass".into()))
+        .await
+        .unwrap();
+    bus.set_inbound_grant(approved, false).await.unwrap();
+    assert!(matches!(
+        bus.apply_backup_restore(preview).await,
+        Err(verve_core::CoreError::Sync(
+            verve_core::sync::SyncError::StaleRestore
+        ))
+    ));
+    assert!(bus.list_local_safety_snapshots().await.unwrap().is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn failed_safety_snapshot_creation_preserves_the_destination() {
+    let data = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(data.path()).unwrap();
+    let current = verve_core::config::SyncableConfig::default();
+    manager.save_syncable(&current).unwrap();
+    manager
+        .write_profile_yaml("old.yaml", "mode: rule")
+        .unwrap();
+    let path = data.path().join("candidate.verve-backup");
+    make_backup_archive_file(&path, 18181, "new", "pass");
+    let preview = verve_core::sync::PreparedRestore::from_file(&manager, &path, "pass").unwrap();
+
+    // A regular file blocks creation of the snapshot directory even with elevated privileges.
+    std::fs::write(manager.backups_dir(), "blocked").unwrap();
+    assert!(preview.commit(&manager).is_err());
+    assert_eq!(manager.load_syncable().unwrap(), current);
+    assert_eq!(manager.read_profile_yaml("old.yaml").unwrap(), "mode: rule");
+    assert!(!manager.profiles_dir().join("new.yaml").exists());
+}
+
+#[tokio::test]
+async fn startup_recovers_interrupted_restore_from_complete_snapshot() {
+    use verve_core::sync::{create_local_safety_snapshot, recover_interrupted_restore};
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let cfg = verve_core::config::SyncableConfig {
+        mixed_port: 17801,
+        ..Default::default()
+    };
+    manager.save_syncable(&cfg).unwrap();
+    manager
+        .write_profile_yaml("prior.yaml", "mode: rule")
+        .unwrap();
+    let snapshot =
+        create_local_safety_snapshot(&manager, LocalSafetySnapshotKind::PreRestore, None).unwrap();
+    let journal = manager.backups_dir().join("restore.pending");
+    std::fs::write(&journal, "../unmanaged").unwrap();
+    assert!(recover_interrupted_restore(&manager).is_err());
+    assert!(journal.exists());
+    std::fs::write(&journal, &snapshot.id).unwrap();
+    std::fs::write(manager.settings_path(), "invalid = [").unwrap();
+    manager
+        .write_profile_yaml("prior.yaml", "mode: global")
+        .unwrap();
+    manager
+        .write_profile_yaml("new.yaml", "mode: global")
+        .unwrap();
+    let mut handle = spawn_test_coordinator(dir.path(), None);
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 17801);
+    assert_eq!(
+        manager.read_profile_yaml("prior.yaml").unwrap(),
+        "mode: rule"
+    );
+    assert!(!manager.profiles_dir().join("new.yaml").exists());
+    assert!(!journal.exists());
+    assert!(!recover_interrupted_restore(&manager).unwrap());
+    handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn preview_detects_content_changes_without_metadata_changes() {
+    use verve_core::sync::PreparedRestore;
+    let data = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(data.path()).unwrap();
+    let mut cfg = verve_core::config::SyncableConfig::default();
+    cfg.profiles.push(verve_core::config::ProfileEntry {
+        id: "local".into(),
+        name: "Local".into(),
+        file_name: "local.yaml".into(),
+        source: verve_core::config::ProfileSource::Local,
+        merge_file_name: Some("local-merge.yaml".into()),
+        script_file_name: None,
+    });
+    manager.save_syncable(&cfg).unwrap();
+    manager
+        .write_profile_yaml("local.yaml", "mode: rule")
+        .unwrap();
+    manager
+        .write_override_file("local-merge.yaml", "log-level: info")
+        .unwrap();
+    let (bytes, _) =
+        create_encrypted_archive_with_params(&manager, "test", ArchiveKdfParams::fast_for_tests())
+            .unwrap();
+    let prepare = || PreparedRestore::from_bytes(&manager, &bytes, "test").unwrap();
+    let original = prepare();
+    assert!(original.changes().replaced.is_empty());
+    manager
+        .write_override_file("local-merge.yaml", "log-level: debug")
+        .unwrap();
+    assert!(original.commit(&manager).is_err());
+    let changed = prepare();
+    assert_eq!(changed.changes().replaced, ["Local"]);
+    assert_eq!(changed.changes().overrides, 1);
+    assert!(!changed.changes().settings_changed);
+    manager
+        .write_override_file("local-merge.yaml", "log-level: info")
+        .unwrap();
+    manager
+        .write_profile_yaml("local.yaml", "mode: global")
+        .unwrap();
+    let changed = prepare();
+    assert_eq!(changed.changes().replaced, ["Local"]);
+    assert_eq!(changed.changes().overrides, 0);
+}
+
+#[tokio::test]
+async fn invalid_candidate_never_modifies_the_destination() {
+    let data = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(src.path()).unwrap();
+    let mut cfg = verve_core::config::SyncableConfig::default();
+    cfg.profiles.push(verve_core::config::ProfileEntry {
+        id: "invalid".into(),
+        name: "Invalid".into(),
+        file_name: "invalid.yaml".into(),
+        source: verve_core::config::ProfileSource::Local,
+        merge_file_name: None,
+        script_file_name: None,
+    });
+    manager.save_syncable(&cfg).unwrap();
+    manager
+        .write_profile_yaml("invalid.yaml", "proxies: [")
+        .unwrap();
+    let (bytes, _) = create_encrypted_archive_with_params(
+        &manager,
+        "restore-pass",
+        ArchiveKdfParams::fast_for_tests(),
+    )
+    .unwrap();
+    let path = src.path().join("backup.verve-backup");
+    let mut handle = spawn_test_coordinator(data.path(), None);
+    let bus = handle.bus();
+    for input in [bytes, vec![0; 32]] {
+        std::fs::write(&path, input).unwrap();
+        assert!(
+            bus.preview_backup_restore(
+                RestoreSource::Local(path.clone()),
+                Some("restore-pass".into())
+            )
+            .await
+            .is_err()
+        );
+        assert!(bus.list_local_safety_snapshots().await.unwrap().is_empty());
+        assert!(handle.snapshot().settings.syncable.profiles.is_empty());
+    }
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -1036,6 +1036,21 @@ settings:
       flush_dns_failed: "清理 DNS 缓存失败：%{error}"
   import_from_client: "从其他客户端导入"
   maintenance:
+    review:
+      title: "恢复预览"
+      added: "新增"
+      replaced: "替换"
+      removed: "移除"
+      overrides: "覆写文件变更"
+      orphaned: "清理未使用的配置文件"
+      active: "活动配置"
+      settings: "同步设置"
+      kept: "保留本机设置"
+      changed: "已更改"
+      unchanged: "无变化"
+      stale: "配置已变更，请重新预览"
+      checking: "正在检查备份"
+      applying: "正在恢复"
     local_backup:
       title: "本地加密备份与恢复"
       open_btn: "导出 / 恢复…"
@@ -1050,8 +1065,6 @@ settings:
       restore_btn: "从备份恢复"
       exported_toast: "已导出加密备份（%{size}）"
       restored_toast: "已从本地备份恢复同步配置"
-      restore_confirm_title: "恢复本地加密备份？"
-      restore_confirm_desc: "覆盖当前同步配置，保留本机设置。"
       restore_confirm_btn: "立即恢复"
     safety_snapshots:
       title: "本地保护快照"
@@ -1168,8 +1181,6 @@ settings:
       history_delete_btn: "删除"
       history_restored_toast: "已从远端快照 %{id} 恢复配置"
       history_deleted_toast: "已删除远端快照 %{id}"
-      restore_confirm_title: "恢复远端快照？"
-      restore_confirm_desc: "下载并覆盖当前同步配置（%{id}）。"
       delete_confirm_title: "删除远端快照？"
       delete_confirm_desc: "永久删除远端快照 %{id}，不可撤销。"
     logs_dirs:

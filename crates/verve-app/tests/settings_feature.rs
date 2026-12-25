@@ -3625,14 +3625,54 @@ fn maintenance_restore_undo_snapshot_one_click_and_safety_snapshots_sheet(cx: &m
     })
     .unwrap();
 
-    // Restore the local encrypted backup -> mixed_port becomes 18888 and pre-restore snapshot projects.
-    rt.block_on(async {
-        handle
-            .bus()
-            .restore_local_backup(&backup_path, "pass-undo")
-            .await
-            .expect("restore backup");
-    });
+    // Dismissing an inspected archive must not change local data or create an undo entry.
+    for (locale, action) in [
+        ("zh-CN", "restore-preview-cancel"),
+        ("en-US", "restore-preview-confirm"),
+    ] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            settings_view.update(cx, |v, cx| {
+                v.set_local_backup_drafts(
+                    "pass-undo",
+                    backup_path.to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                );
+                assert!(v.request_restore_local_backup(window, cx));
+            });
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        wait_until(cx, Duration::from_secs(5), "backup preview ready", |cx| {
+            cx.update_window(window, |_, window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("restore-preview-confirm"),
+                )
+                .is_some_and(|item| item.disabled() != Some(true))
+            })
+            .unwrap()
+        });
+        assert_eq!(handle.snapshot().settings.syncable.mixed_port, 17777);
+        assert!(
+            handle
+                .snapshot()
+                .runtime
+                .latest_undo_restore_snapshot
+                .is_none()
+        );
+        cx.update_window(window, |_, window, cx| {
+            click_observed_element(window, action, cx);
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+        wait_until(cx, Duration::from_secs(5), "preview dismissed", |cx| {
+            cx.read(|cx| !host.read(cx).modal_host.read(cx).is_open(cx))
+        });
+    }
 
     wait_until(
         cx,

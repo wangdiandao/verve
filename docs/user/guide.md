@@ -69,6 +69,10 @@ Overrides change a profile without editing the downloaded file, so they survive 
 
 <a id="migration"></a>
 
+### Restore an encrypted backup
+
+Under **Settings → Data & Maintenance**, choose a local encrypted backup or a WebDAV snapshot, enter the backup passphrase and select Restore. Review additions, replacements and removals before confirming. Device settings stay in place. The previous configuration is available in local safety snapshots. If the configuration changes during review, select Restore again to refresh the preview.
+
 ## Migrating from another client
 
 Verve can import profiles, overrides, DNS, network settings, and preferences from 9 Clash / Mihomo clients without modifying the source client's files:

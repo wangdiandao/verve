@@ -852,33 +852,45 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) fn build_runtime_injection_config(&self) -> RuntimeInjectionConfig {
-        RuntimeInjectionConfig {
-            mixed_port: self.syncable.mixed_port,
-            allow_lan: self.syncable.allow_lan,
-            ipv6: self.syncable.ipv6,
-            mode: parse_proxy_mode(&self.syncable.proxy_mode),
-            log_level: parse_log_level(&self.syncable.log_level),
-            control_endpoint: self.config.control_endpoint.clone(),
-            tun_enabled: self.syncable.tun_enabled,
-            tun: TunInjectionConfig {
-                stack: self.syncable.tun.stack.clone(),
-                auto_route: self.syncable.tun.auto_route,
-                strict_route: self.syncable.tun.strict_route,
-                dns_hijack: self.syncable.tun.dns_hijack.clone(),
-                mtu: self.syncable.tun.mtu,
-                route_exclude_address: self.syncable.tun.route_exclude_address.clone(),
-                interface_name: self.local.tun_interface_name.clone(),
-                exclude_interface: self.syncable.tun.exclude_interface.clone(),
-                include_interface: self.syncable.tun.include_interface.clone(),
-                auto_detect_interface: self.syncable.tun.auto_detect_interface,
-            },
-            unified_delay: self.syncable.unified_delay,
-            tcp_concurrent: self.syncable.tcp_concurrent,
-            sniffer_mode: Some(self.syncable.effective_sniffer_mode()),
-            find_process_mode: self.syncable.find_process_mode.clone(),
-            dns: self.syncable.dns.clone(),
-            external_controller: self.syncable.external_controller.clone(),
-        }
+        runtime_for_config(
+            &self.syncable,
+            self.config.control_endpoint.clone(),
+            self.local.tun_interface_name.clone(),
+        )
+    }
+}
+
+pub(super) fn runtime_for_config(
+    syncable: &verve_config::SyncableConfig,
+    endpoint: verve_kernel::ControlEndpoint,
+    interface_name: Option<String>,
+) -> RuntimeInjectionConfig {
+    RuntimeInjectionConfig {
+        mixed_port: syncable.mixed_port,
+        allow_lan: syncable.allow_lan,
+        ipv6: syncable.ipv6,
+        mode: parse_proxy_mode(&syncable.proxy_mode),
+        log_level: parse_log_level(&syncable.log_level),
+        control_endpoint: endpoint,
+        tun_enabled: syncable.tun_enabled,
+        tun: TunInjectionConfig {
+            stack: syncable.tun.stack.clone(),
+            auto_route: syncable.tun.auto_route,
+            strict_route: syncable.tun.strict_route,
+            dns_hijack: syncable.tun.dns_hijack.clone(),
+            mtu: syncable.tun.mtu,
+            route_exclude_address: syncable.tun.route_exclude_address.clone(),
+            interface_name,
+            exclude_interface: syncable.tun.exclude_interface.clone(),
+            include_interface: syncable.tun.include_interface.clone(),
+            auto_detect_interface: syncable.tun.auto_detect_interface,
+        },
+        unified_delay: syncable.unified_delay,
+        tcp_concurrent: syncable.tcp_concurrent,
+        sniffer_mode: Some(syncable.effective_sniffer_mode()),
+        find_process_mode: syncable.find_process_mode.clone(),
+        dns: syncable.dns.clone(),
+        external_controller: syncable.external_controller.clone(),
     }
 }
 
