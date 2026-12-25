@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use verve_compiler::{CompileContext, CompilerPipeline};
-use verve_config::ConfigManager;
+use verve_compiler::{CompileContext, CompilerPipeline, InboundPolicy};
+use verve_config::{ConfigManager, StateStore};
 use verve_kernel::{ControlEndpoint, ProxyKernel};
 use verve_sync::{PreparedRestore, RestoreChanges, SyncError};
 
@@ -27,10 +27,11 @@ pub enum RestoreSource {
 
 /// A validated archive and a guard against intervening edits. Only the comparison is public.
 pub struct RestorePreview {
-    prepared: PreparedRestore,
+    prepared: Box<PreparedRestore>,
     compiler: Arc<CompilerPipeline>,
     settings_revision: u64,
     profiles_revision: u64,
+    policies: Vec<InboundPolicy>,
     created: Instant,
 }
 
@@ -49,10 +50,11 @@ impl RestorePreview {
 
 fn compile_profiles(
     archive: &PreparedRestore,
+    store: &StateStore,
     compiler: &CompilerPipeline,
     endpoint: ControlEndpoint,
     interface_name: Option<String>,
-) -> Result<(), CoreError> {
+) -> Result<Vec<InboundPolicy>, CoreError> {
     let config = archive.settings();
     let runtime = runtime_for_config(config, endpoint, interface_name);
     let read = |name: Option<&str>| -> Result<Option<String>, SyncError> {
@@ -61,6 +63,7 @@ fn compile_profiles(
             .map(|text| text.flatten().map(str::to_owned))
     };
     let mut context = CompileContext {
+        inbound_policy: Default::default(),
         profile_name: String::new(),
         profile_merge_yaml: None,
         profile_script: None,
@@ -77,13 +80,16 @@ fn compile_profiles(
         quick_rules: config.quick_rules.clone(),
         runtime,
     };
+    let mut policies = Vec::with_capacity(config.profiles.len());
     for profile in &config.profiles {
+        context.inbound_policy = super::inbounds::policy_for_profile(store, profile)?;
+        policies.push(context.inbound_policy.clone());
         context.profile_name.clone_from(&profile.name);
         context.profile_merge_yaml = read(profile.merge_file_name.as_deref())?;
         context.profile_script = read(profile.script_file_name.as_deref())?;
         compiler.compile_to_yaml(archive.profile(&profile.file_name)?, &context)?;
     }
-    Ok(())
+    Ok(policies)
 }
 
 impl<K: ProxyKernel> AppCoordinator<K> {
@@ -149,9 +155,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         }
                         _ => return Err(CoreError::ChannelClosed),
                     };
-                    compile_profiles(&prepared, &compiler, endpoint, interface_name)?;
+                    let policies = compile_profiles(
+                        &prepared,
+                        &manager.open_state_store()?,
+                        &compiler,
+                        endpoint,
+                        interface_name,
+                    )?;
                     Ok(RestorePreview {
-                        prepared,
+                        prepared: Box::new(prepared),
+                        policies,
                         compiler,
                         settings_revision,
                         profiles_revision,
@@ -184,6 +197,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             || preview.profiles_revision != snapshot.profiles.revision
         {
             return Err(SyncError::StaleRestore.into());
+        }
+        for (profile, policy) in preview
+            .prepared
+            .settings()
+            .profiles
+            .iter()
+            .zip(&preview.policies)
+        {
+            if self.inbound_policy(profile)? != *policy {
+                return Err(SyncError::StaleRestore.into());
+            }
         }
         let manager = self.config_manager.clone();
         let (restored, safety) =

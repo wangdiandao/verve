@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_material::{Button, ButtonVariant, ControlSize, SemanticTone, Text};
 use verve_core::{RestorePreview, RestoreSource};
-use verve_ui_kit::{MorphLoader, SegmentedGroup, SegmentedRow, SheetFooter};
+use verve_ui_kit::{MorphLoader, SegmentedGroup, SegmentedRow, SheetFooter, theme_tokens};
 
 type Success = Box<dyn FnOnce(&mut Window, &mut App)>;
 
@@ -107,7 +107,21 @@ fn row(label: String, value: String) -> SegmentedRow {
 impl Render for Review {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let applying = self.success.is_none();
-        let mut body = div().w_full().flex().flex_col().gap(px(16.));
+        let tokens = theme_tokens(cx);
+        let mut body = div()
+            .id("restore-preview-card")
+            .w(px(440.))
+            .max_w_full()
+            .p(px(24.))
+            .rounded(px(28.))
+            .bg(tokens.surface_container_high)
+            .text_color(tokens.on_surface)
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(Text::title_large(
+                rust_i18n::t!("settings.maintenance.review.title").into_owned(),
+            ));
         if let Some(preview) = &self.preview {
             let changes = preview.changes();
             let mut group = SegmentedGroup::new().row(row(
