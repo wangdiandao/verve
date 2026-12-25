@@ -24,6 +24,126 @@ use super::tonal_banner;
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
+fn takeover_row(
+    label: String,
+    requested: bool,
+    observed: bool,
+    verifying: bool,
+    running: bool,
+) -> SegmentedRow {
+    let target = if requested {
+        rust_i18n::t!("settings.maintenance.diagnostics.requested_on")
+    } else {
+        rust_i18n::t!("settings.maintenance.diagnostics.requested_off")
+    };
+    let (actual, tone) = if verifying {
+        (
+            rust_i18n::t!("settings.maintenance.diagnostics.verifying"),
+            TonalPillTone::Info,
+        )
+    } else {
+        let status = if observed {
+            rust_i18n::t!("settings.maintenance.diagnostics.observed_on")
+        } else {
+            rust_i18n::t!("settings.maintenance.diagnostics.observed_off")
+        };
+        let tone = if requested != observed || (observed && !running) {
+            TonalPillTone::Warning
+        } else if observed {
+            TonalPillTone::Success
+        } else {
+            TonalPillTone::Neutral
+        };
+        (status, tone)
+    };
+    SegmentedRow::new()
+        .padding_x(px(14.))
+        .padding_y(px(12.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(Text::title_small(label))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(TonalPill::new(target.into_owned()))
+                        .child(TonalPill::new(actual.into_owned()).tone(tone)),
+                ),
+        )
+}
+
+fn takeover_section(preview: &DiagnosticPreview) -> impl IntoElement {
+    let state = &preview.takeover;
+    let mut header = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .items_center()
+        .child(
+            EditorialHeader::new(
+                rust_i18n::t!("settings.maintenance.diagnostics.takeover").into_owned(),
+            )
+            .section(),
+        );
+    if !state.kernel_running {
+        header = header.child(
+            TonalPill::new(rust_i18n::t!("settings.maintenance.diagnostics.stopped").into_owned())
+                .tone(TonalPillTone::Warning),
+        );
+    }
+    if let Some(version) = state.service_version.as_deref() {
+        header = header.child(TonalPill::new(
+            rust_i18n::t!(
+                "settings.maintenance.diagnostics.service",
+                version = version
+            )
+            .into_owned(),
+        ));
+    }
+    let mut group = SegmentedGroup::new()
+        .row(takeover_row(
+            rust_i18n::t!("tray.system_proxy").into_owned(),
+            state.proxy_requested,
+            state.proxy_observed,
+            false,
+            state.kernel_running,
+        ))
+        .row(takeover_row(
+            rust_i18n::t!("tray.tun_mode").into_owned(),
+            state.tun_requested,
+            state.tun_observed,
+            state.tun_verifying,
+            state.kernel_running,
+        ));
+    if let Some(fault) = &state.fault {
+        group = group.row(
+            SegmentedRow::new()
+                .padding_x(px(14.))
+                .padding_y(px(12.))
+                .child(
+                    Text::body_medium(crate::i18n::localize_runtime_fault(fault))
+                        .color(ColorRole::Error),
+                ),
+        );
+    }
+    div()
+        .id("diagnostics-takeover")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(header)
+        .child(group)
+}
+
 /// Active section displayed inside [`DiagnosticPreviewSheet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiagnosticSection {
@@ -597,6 +717,7 @@ impl Render for DiagnosticPreviewSheet {
                             self.selection_group.clone(),
                             0,
                         ))
+                        .child(takeover_section(preview))
                         .child(quality_section)
                         .child(iface_section)
                         .child(Self::render_code_block(

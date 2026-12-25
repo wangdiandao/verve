@@ -40,8 +40,8 @@ pub use coordinator::{
 };
 pub use diagnostics::{
     ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,
-    evaluate_connection_quality_checks, format_filtered_logs_text, format_logs_text,
-    log_entry_matches_filter, log_level_rank, sanitize_log_text,
+    TakeoverDiagnostics, evaluate_connection_quality_checks, format_filtered_logs_text,
+    format_logs_text, log_entry_matches_filter, log_level_rank, sanitize_log_text,
 };
 pub use dynamic_kernel::DynamicMihomoKernel;
 pub use error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
