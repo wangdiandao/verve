@@ -147,6 +147,7 @@ struct FakeService {
     running: AtomicBool,
     available: AtomicBool,
     fail_start: AtomicBool,
+    fail_stop: AtomicBool,
     pid: AtomicU32,
     starts: AtomicUsize,
     last_exit_reason: Mutex<Option<String>>,
@@ -158,6 +159,7 @@ impl Default for FakeService {
             running: AtomicBool::new(false),
             available: AtomicBool::new(true),
             fail_start: AtomicBool::new(false),
+            fail_stop: AtomicBool::new(false),
             pid: AtomicU32::new(9000),
             starts: AtomicUsize::new(0),
             last_exit_reason: Mutex::new(None),
@@ -192,6 +194,9 @@ impl ServiceIpcClient for FakeService {
 
     fn stop_remote<'a>(&'a self) -> BoxFut<'a, ()> {
         Box::pin(async move {
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(KernelError::Protocol("simulated stop failure".into()));
+            }
             self.running.store(false, Ordering::SeqCst);
             Ok(())
         })
@@ -323,7 +328,7 @@ fn spawn_service_mode(
         KernelSupervisor::Service(DaemonIpcSupervisor::new(
             Arc::clone(&service) as Arc<dyn ServiceIpcClient>,
             "mihomo",
-            "pipe://runtime-resilience",
+            config.control_endpoint.as_str_lossy(),
         )),
         Arc::new(kernel.clone()),
         config,
@@ -1222,12 +1227,190 @@ async fn overlapping_service_install_is_rejected_while_busy() {
     h.handle.shutdown().await.expect("shutdown");
 }
 
+fn configure_update(config: &mut CoordinatorConfig) {
+    use verve_core::{StaticUpdateChecker, StaticUpdateDownloader, UpdateAsset, UpdateCheckResult};
+    let payload = b"MZ-uac-cancel-rollback-installer".to_vec();
+    let release = UpdateCheckResult {
+        current_version: "0.7.0".into(),
+        latest_version: "0.8.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.8.0".into(),
+        release_notes: Some("notes".into()),
+        published_at: None,
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.8.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.8.0/Verve-0.8.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(payload.len() as u64),
+            sha256: None,
+            checksum_url: None,
+        }),
+    };
+
+    config.update_checker = Some(Arc::new(StaticUpdateChecker::new(release)));
+    config.update_downloader = Some(Arc::new(StaticUpdateDownloader::new(payload)));
+}
+
+async fn running_update_fixture(
+    portable: bool,
+) -> (Harness, Arc<verve_core::RecordingUpdateInstaller>) {
+    let installer = Arc::new(verve_core::RecordingUpdateInstaller::default());
+    let (h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, _, _| {
+        configure_update(config);
+        config.portable_mode = portable;
+        config.update_installer = Some(installer.clone());
+    });
+    h.activate(&yaml).await;
+    h.handle.bus().start_kernel().await.unwrap();
+    h.handle.bus().set_system_proxy(true).await.unwrap();
+    (h, installer)
+}
+
+#[tokio::test]
+async fn portable_update_keeps_release_link_without_downloading_or_stopping() {
+    let (mut h, installer) = running_update_fixture(true).await;
+    let original = h.handle.snapshot().runtime.kernel_pid;
+    let bus = h.handle.bus();
+    let release = bus.check_for_updates().await.unwrap();
+    assert!(release.has_update && release.release_url.ends_with("/v0.8.0"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            &bus.build_diagnostic_preview()
+                .await
+                .unwrap()
+                .system_info_json
+        )
+        .unwrap()["install_mode"],
+        "portable"
+    );
+    assert!(release.installer_asset.is_none());
+    assert_eq!(
+        h.handle.snapshot().runtime.update.latest.as_ref(),
+        Some(&release)
+    );
+    assert!(bus.download_update().await.is_err());
+    assert!(bus.install_update().await.is_err());
+    assert!(installer.launched_paths().is_empty());
+    assert_eq!(h.handle.snapshot().runtime.kernel_pid, original);
+    assert!(h.sysproxy.snapshot().enable);
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_update_installer_does_not_interrupt_running_service() {
+    let (mut h, installer) = running_update_fixture(false).await;
+    let original = h.handle.snapshot().runtime.kernel_pid;
+    let bus = h.handle.bus();
+    bus.check_for_updates().await.unwrap();
+    let path = bus.download_update().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(bus.install_update().await.is_err());
+    assert!(matches!(
+        h.handle.snapshot().runtime.update.stage,
+        verve_core::UpdateStage::Failed { .. }
+    ));
+    assert!(installer.launched_paths().is_empty());
+    assert_eq!(h.handle.snapshot().runtime.kernel_pid, original);
+    assert!(h.sysproxy.snapshot().enable);
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_aborts_when_service_refuses_stop_and_readopts_existing_kernel() {
+    let (mut h, installer) = running_update_fixture(false).await;
+    let original = h.handle.snapshot().runtime.kernel_pid;
+    let bus = h.handle.bus();
+    bus.check_for_updates().await.unwrap();
+    let path = bus.download_update().await.unwrap();
+    let active = h.runtime_dir.join("active.yaml");
+    let settings = h._dir.path().join("settings.toml");
+    let before = std::fs::read(&active).unwrap();
+    let saved = std::fs::read(&settings).unwrap();
+    h.service.fail_stop.store(true, Ordering::SeqCst);
+    let err = bus.install_update().await.unwrap_err();
+    h.service.fail_stop.store(false, Ordering::SeqCst);
+    assert!(err.to_string().contains("simulated stop failure"));
+    assert!(installer.launched_paths().is_empty());
+    assert!(path.is_file());
+    assert_eq!(std::fs::read(&active).unwrap(), before);
+    assert_eq!(std::fs::read(&settings).unwrap(), saved);
+    assert_eq!(
+        std::fs::read(h._dir.path().join("dummy-mihomo.bin")).unwrap(),
+        b"dummy"
+    );
+    assert_eq!(h.handle.snapshot().runtime.kernel_pid, original);
+    assert_eq!(h.service.starts.load(Ordering::SeqCst), 1);
+    assert!(h.sysproxy.snapshot().enable && h.handle.snapshot().runtime.system_proxy_enabled);
+    assert!(matches!(
+        h.handle.snapshot().runtime.update.stage,
+        verve_core::UpdateStage::Failed { .. }
+    ));
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_waits_for_service_maintenance_and_keeps_installer_for_retry() {
+    #[derive(Default)]
+    struct PausedRepair {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl ServiceControlBackend for PausedRepair {
+        fn install_service<'a>(
+            &'a self,
+            _trusted_dirs: &'a [PathBuf],
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(())
+            })
+        }
+        fn uninstall_service<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            unreachable!()
+        }
+    }
+    let installer = Arc::new(verve_core::RecordingUpdateInstaller::default());
+    let repair = Arc::new(PausedRepair::default());
+    let (mut h, _) = spawn_service_mode(SIMPLE_PROFILE, |config, _, _| {
+        configure_update(config);
+        config.update_installer = Some(installer.clone());
+        config.service_control_backend = Some(repair.clone());
+    });
+    let bus = h.handle.bus();
+    bus.check_for_updates().await.unwrap();
+    let path = bus.download_update().await.unwrap();
+    let maintenance = bus.service_action(ServiceControlAction::Install);
+    let try_update = async {
+        repair.started.notified().await;
+        let blocked = bus.install_update().await;
+        repair.resume.notify_one();
+        assert!(
+            blocked
+                .unwrap_err()
+                .to_string()
+                .contains("service maintenance")
+        );
+        assert!(installer.launched_paths().is_empty());
+        assert_eq!(
+            h.handle.snapshot().runtime.update.ready_installer_path(),
+            Some(path.as_path())
+        );
+    };
+    tokio::time::timeout(WAIT, async { tokio::join!(maintenance, try_update) })
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    bus.install_update().await.unwrap();
+    assert_eq!(installer.launched_paths(), [path]);
+    h.handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn install_update_failure_restores_running_kernel_and_system_proxy() {
-    use verve_core::{
-        StaticUpdateChecker, StaticUpdateDownloader, UpdateAsset, UpdateCheckResult,
-        UpdateInstaller, UpdateStage,
-    };
+    use verve_core::{UpdateInstaller, UpdateStage};
 
     struct FailingUpdateInstaller {
         service: Arc<FakeService>,
@@ -1250,23 +1433,6 @@ async fn install_update_failure_restores_running_kernel_and_system_proxy() {
         }
     }
 
-    let payload = b"MZ-uac-cancel-rollback-installer".to_vec();
-    let release = UpdateCheckResult {
-        current_version: "0.7.0".into(),
-        latest_version: "0.8.0".into(),
-        has_update: true,
-        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.8.0".into(),
-        release_notes: Some("notes".into()),
-        published_at: None,
-        installer_asset: Some(UpdateAsset {
-            name: "Verve-0.8.0-windows-x64-setup.exe".into(),
-            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.8.0/Verve-0.8.0-windows-x64-setup.exe".into(),
-            size_bytes: Some(payload.len() as u64),
-            sha256: None,
-            checksum_url: None,
-        }),
-    };
-
     let installer_holder: Arc<Mutex<Option<Arc<FailingUpdateInstaller>>>> =
         Arc::new(Mutex::new(None));
     let holder_clone = Arc::clone(&installer_holder);
@@ -1279,8 +1445,7 @@ async fn install_update_failure_restores_running_kernel_and_system_proxy() {
             saw_stopped_before_launch: AtomicBool::new(false),
         });
         *holder_clone.lock().unwrap() = Some(Arc::clone(&failing));
-        config.update_checker = Some(Arc::new(StaticUpdateChecker::new(release)));
-        config.update_downloader = Some(Arc::new(StaticUpdateDownloader::new(payload)));
+        configure_update(config);
         config.update_installer = Some(failing as Arc<dyn UpdateInstaller>);
     });
     let installer = installer_holder.lock().unwrap().clone().expect("installer");
@@ -1348,6 +1513,26 @@ async fn install_update_failure_restores_running_kernel_and_system_proxy() {
         "updater stage should record Failed after launch failure: {:?}",
         snap.runtime.update.stage
     );
+
+    // A second cancellation coincides with a service restart failure.
+    let bus = h.handle.bus();
+    bus.download_update().await.unwrap();
+    h.service.fail_start.store(true, Ordering::SeqCst);
+    assert!(
+        bus.install_update()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("code 5")
+    );
+    assert_eq!(installer.attempts.load(Ordering::SeqCst), 2);
+    assert!(!h.handle.snapshot().runtime.kernel_running);
+    assert!(!h.sysproxy.snapshot().enable);
+    assert!(h.handle.snapshot().settings.syncable.system_proxy_enabled);
+
+    h.service.fail_start.store(false, Ordering::SeqCst);
+    bus.start_kernel().await.expect("manual restart");
+    assert!(h.handle.snapshot().runtime.kernel_running && h.sysproxy.snapshot().enable);
 
     h.handle.shutdown().await.expect("shutdown");
 }
