@@ -29,6 +29,12 @@ A downloaded subscription must be a YAML document with a `proxies` or `proxy-pro
 
 Remote profiles show traffic usage and expiry when the provider sends a `subscription-userinfo` header, and update on the interval the provider suggests (or the one you set). **Update All** refreshes every remote profile; a failed refresh keeps the previous copy and shows the error on the profile card.
 
+### Subscription version history
+
+Open **Profiles → More actions → Version history** on a subscription, choose a saved version and confirm **Restore**. Verve recompiles it with current overrides, device approvals and network settings. After restoration the previous version enters history. Scheduled updates pause until the next successful manual refresh.
+
+Previous source files stay on this device in `state.db`. Verve retains up to five versions per subscription and 100 MiB of source content across all subscriptions, evicting the oldest first. Changing a subscription URL or deleting the profile clears its history. Backups exclude version history.
+
 <a id="system-proxy-and-tun"></a>
 
 ## System proxy and TUN

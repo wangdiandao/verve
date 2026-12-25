@@ -1,3 +1,5 @@
+pub(crate) mod history;
+
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -353,6 +355,7 @@ impl StateStore {
             "DELETE FROM proxy_selections WHERE profile_id = ?1",
             params![profile_id],
         )?;
+        history::purge(&tx, profile_id)?;
         let sub_http_key = format!("{KV_META_SUB_HTTP_PREFIX}{profile_id}");
         let inbound_key = format!("{KV_META_INBOUND_PREFIX}{profile_id}");
         tx.execute(
@@ -607,6 +610,7 @@ fn quarantine_corrupt_sqlite_files(path: &Path) -> Option<PathBuf> {
 fn ensure_additive_tables(conn: &mut rusqlite::Connection) -> Result<(), ConfigError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(ADDITIVE_TABLES_DDL)?;
+    tx.execute_batch(history::DDL)?;
     tx.commit()?;
     Ok(())
 }
@@ -735,6 +739,7 @@ fn apply_migration_step(
                 );",
             )?;
             tx.execute_batch(ADDITIVE_TABLES_DDL)?;
+            tx.execute_batch(history::DDL)?;
 
             let now_secs = current_unix_secs();
             tx.execute(

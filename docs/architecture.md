@@ -319,6 +319,12 @@ sequenceDiagram
  `clash://` and `clash-verge://` deep-link URLs to the primary instance; UAC elevation captures diagnostic output via `--log-file` so install/uninstall failures surface concrete details to the UI.
 - **Window-decoupled rich tray & unprivileged login auto-launch**: `tray-icon` on Windows/macOS (hidden message-only HWND on Windows for deadlock-free drops, with 5 bounded cold-boot retries over ~5.75 s while Explorer's taskbar notification area initializes; main-thread `NSStatusItem` on macOS) and pure D-Bus `ksni` on Linux (zero GTK dependency), supporting dynamic **Profiles** and **Primary Outbound** submenus plus **Restart Kernel**. `TrayBackend::is_native()` distinguishes real OS icons from `HeadlessTrayBackend`; when `silent_start` is requested but no native tray is available, `verve-app` opens the main window instead of running as an unreachable ghost process. Login auto-launch strictly uses unprivileged `HKCU\...\Run` (never elevated Task Scheduler tasks) with `--autostart` (plus `--silent` when silent start is enabled), verifies target executable/argument drift during startup reconciliation, and respects Windows Task Manager `StartupApproved\Run` disables on both boot reconciliation and `silent_start` toggles.
 
+### Subscription revisions and interrupted writes
+
+`verve-config` uses additive tables in `state.db` v1 for device-local revisions, source digests and scheduled update holds. Before replacing a source file it journals the previous contents and candidate digest. Pending records stay out of history. After file replacement and any required kernel apply succeed, the coordinator confirms the revision, rotates history and invalidates old HTTP validators in one SQLite transaction. Identical content and HTTP 304 do not add revisions. A restore uses the current compiler and kernel validation, then pauses scheduled updates until a manual refresh succeeds.
+
+Startup checks the source and candidate digest before restoring an interrupted write and invalidating validators. External edits are preserved. Kernel startup or adoption recompiles the active configuration. The UI receives only revision IDs, archival times, sizes and hold state. Original contents and pending records stay out of backups, diagnostics and logs.
+
 <a id="core-extension-contracts"></a>
 
 ## 6. Core extension contracts

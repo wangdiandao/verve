@@ -106,6 +106,22 @@ pub enum ProfileCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// List locally archived subscription versions.
+    SubscriptionHistory {
+        /// Remote profile.
+        profile_id: String,
+        /// Available revisions.
+        reply: oneshot::Sender<Result<verve_config::SubscriptionHistory, CoreError>>,
+    },
+    /// Restore one archived source with the current compilation and approval settings.
+    RestoreSubscriptionRevision {
+        /// Remote profile.
+        profile_id: String,
+        /// Revision selected in the corresponding history.
+        revision: i64,
+        /// Restoration outcome.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// Reads the raw text of a profile, override file, or `runtime/active.yaml`.
     ReadOverrideContent {
         /// Target file or runtime artifact to read.
@@ -303,6 +319,33 @@ impl CommandBus {
             AppCommand::Profile(ProfileCommand::RefreshProfile {
                 profile_id: profile_id.into(),
                 reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// List subscription history without exposing the original files.
+    pub async fn subscription_history(
+        &self,
+        profile_id: String,
+    ) -> Result<verve_config::SubscriptionHistory, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::SubscriptionHistory { profile_id, reply })
+        })
+        .await
+    }
+
+    /// Restore one version of the current subscription.
+    pub async fn restore_subscription_revision(
+        &self,
+        profile_id: String,
+        revision: i64,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::RestoreSubscriptionRevision {
+                profile_id,
+                revision,
+                reply,
             })
         })
         .await

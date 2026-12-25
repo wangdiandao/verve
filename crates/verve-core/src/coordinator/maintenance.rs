@@ -2070,6 +2070,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         restored: SyncableConfig,
     ) -> Result<(), CoreError> {
         let prev_ext_ctrl = self.syncable.external_controller.clone();
+        let paused = super::history::reconcile(&self.config_manager, &self.state_store, &restored)?;
         self.syncable = restored;
 
         let active_profile_name =
@@ -2095,6 +2096,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
         self.snapshots.publish_profiles(|profiles| {
+            profiles.paused_subscription_ids = paused;
             profiles.profiles = self.syncable.profiles.clone();
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             profiles.global_merge_enabled = self.syncable.global_merge_enabled;

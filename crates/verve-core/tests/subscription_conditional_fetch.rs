@@ -1057,3 +1057,120 @@ async fn preview_is_read_only_single_use_and_rejects_stale_confirmations() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("node-4"));
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn subscription_history_restores_current_source_and_resumes_on_manual_refresh() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/history", server.local_addr().unwrap());
+    let requests = tokio::spawn(async move {
+        for version in [1, 2, 2, 3] {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            if version == 3 {
+                assert!(!request.to_ascii_lowercase().contains("if-none-match"));
+            }
+            let body = format!(
+                "listeners: [{{name: requested, type: http, port: 1800{version}}}]\nproxies:\n  - {{ name: v{version}, type: direct }}\nrules: [\"MATCH,DIRECT\"]\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"version{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        AppCoordinator::spawn(
+            ConfigManager::open(dir.path()).unwrap(),
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("history-test"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut handle = spawn();
+    let bus = handle.bus();
+    let entry = bus
+        .import_remote_profile(url, Some("History".into()))
+        .await
+        .unwrap();
+    let id = entry.id;
+    let file = dir.path().join("profiles").join(entry.file_name);
+    let old = std::fs::read(&file).unwrap();
+    bus.refresh_profile(id.clone()).await.unwrap();
+    bus.refresh_profile(id.clone()).await.unwrap();
+    let current = bus.review_inbounds(id.clone()).await.unwrap().unwrap();
+    assert!(bus.set_inbound_grant(current, true).await.unwrap().allowed);
+    let history = bus.subscription_history(id.clone()).await.unwrap();
+    assert!(!history.paused);
+    assert_eq!(history.revisions.len(), 1);
+    assert_eq!(history.revisions[0].bytes, old.len() as u64);
+    assert!(
+        bus.restore_subscription_revision(id.clone(), i64::MAX)
+            .await
+            .is_err()
+    );
+    assert_ne!(std::fs::read(&file).unwrap(), old);
+    bus.restore_subscription_revision(id.clone(), history.revisions[0].id)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    assert!(
+        !bus.review_inbounds(id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        handle
+            .snapshot()
+            .profiles
+            .paused_subscription_ids
+            .contains(&id)
+    );
+    assert_eq!(
+        bus.subscription_history(id.clone())
+            .await
+            .unwrap()
+            .revisions
+            .len(),
+        2
+    );
+    handle.shutdown().await.unwrap();
+
+    let mut restarted = spawn();
+    assert!(
+        restarted
+            .snapshot()
+            .profiles
+            .paused_subscription_ids
+            .contains(&id)
+    );
+    restarted.bus().refresh_profile(id.clone()).await.unwrap();
+    requests.await.unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("v3"));
+    assert!(
+        !restarted
+            .snapshot()
+            .profiles
+            .paused_subscription_ids
+            .contains(&id)
+    );
+    assert!(
+        !restarted
+            .bus()
+            .subscription_history(id.clone())
+            .await
+            .unwrap()
+            .paused
+    );
+    restarted.shutdown().await.unwrap();
+}

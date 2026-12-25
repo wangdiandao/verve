@@ -29,6 +29,7 @@ pub use schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, CURRENT_STATE_DB_SCHEMA_VERSION,
     CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
+pub use state::history::{SubscriptionHistory, SubscriptionRevision};
 pub use state::{
     KV_META_GEO_LAST_CHECKED, KV_META_GEO_LAST_RESULT, KV_META_INBOUND_PREFIX,
     KV_META_SERVICE_RECEIPT_KEY, KV_META_SUB_HTTP_PREFIX, KV_META_WEBDAV_FINGERPRINT,

@@ -225,3 +225,7 @@ Choose **Preview update** from a remote profile’s overflow menu. The sheet lis
 ### Subscription inbound review
 
 A remote profile’s details sheet shows the requested inbound counts and an **Allow extra inbounds** switch when the source requests extra inbounds. Review targets the current profile. Disable repeated submissions during apply and show the confirmed state when it completes. The update preview flags extra inbounds pending approval.
+
+### Subscription version history
+
+The remote profile menu opens a version history sheet ordered newest first. Each revision shows its local date, time and size. Confirm the selected timestamp before restoring. A status chip identifies suspended scheduling. The existing profile refresh action resumes updates.

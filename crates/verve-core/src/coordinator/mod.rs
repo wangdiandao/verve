@@ -4,6 +4,7 @@ mod apply;
 mod builder;
 mod client_import;
 mod geodata;
+mod history;
 mod hotkeys;
 mod inbounds;
 pub use inbounds::InboundReview;
@@ -351,6 +352,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             );
             store_notices.push(notice);
         }
+        let paused_subscription_ids = history::reconcile(&config_manager, &state_store, &syncable)?;
         if let Err(error) =
             inbounds::carry_forward_active_scope(&config_manager, &syncable, &state_store)
         {
@@ -524,6 +526,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 profiles: syncable.profiles.clone(),
                 usages,
                 active_profile_id: syncable.active_profile_id.clone(),
+                paused_subscription_ids,
                 refreshing_profile_ids: std::collections::BTreeSet::new(),
                 refresh_failures: std::collections::BTreeMap::new(),
                 last_fetch_diagnostics: std::collections::BTreeMap::new(),
