@@ -1757,6 +1757,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.update.triggered_automatically = automatic;
         });
 
+        let portable = self.config.portable_mode;
         let checker = Arc::clone(&self.update_checker);
         let kernel_proxy = self.running_kernel_proxy();
         let tun_dns_lookup = self.capture_tun_direct_dns_lookup();
@@ -1771,7 +1772,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     env!("CARGO_PKG_VERSION"),
                     kernel_proxy,
                     direct_bypass,
-                ) => checked,
+                ) => checked.map(|mut release| {
+                    if portable {
+                        release.installer_asset = None;
+                    }
+                    release
+                }),
             };
             let _ = internal_tx.send(InternalEvent::UpdateChecked {
                 automatic,
@@ -1911,6 +1917,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 "no verified installer is ready to launch".into(),
             ));
         };
+        if self.service_maintenance.is_some() {
+            return Err(CoreError::UpdateCheck(
+                "service maintenance in progress; retry installation when it completes".into(),
+            ));
+        }
         let installer_path = installer_path.to_path_buf();
         if !installer_path.is_file() {
             let err = CoreError::UpdateCheck(format!(
@@ -1934,23 +1945,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         // Gracefully restore OS system proxy and stop Mihomo before handing off to NSIS.
         self.reset_crash_recovery();
-        if self.supervisor.is_running() {
-            if let Err(err) = self.handle_stop_kernel().await {
-                tracing::warn!(
-                    error = %err,
-                    "failed to stop kernel cleanly before launching update installer"
-                );
-            }
+        let stopped = if self.supervisor.is_running() {
+            self.handle_stop_kernel().await
         } else {
             self.disable_os_sysproxy_best_effort("install_update").await;
-        }
+            Ok(())
+        };
 
-        if let Err(err) = self.update_installer.launch_installer(&installer_path) {
+        if let Err(err) =
+            stopped.and_then(|()| self.update_installer.launch_installer(&installer_path))
+        {
             tracing::warn!(
                 error = %err,
                 was_running,
                 desired_sysproxy,
-                "failed to launch update installer; rolling back kernel and system proxy"
+                "update handoff failed; rolling back kernel and system proxy"
             );
             if was_running {
                 let _ = self.supervisor.refresh_running().await;
@@ -1963,14 +1972,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         Ok(pid) => {
                             tracing::info!(
                                 pid,
-                                "restored proxy kernel after update installer launch failure"
+                                "restored proxy kernel after update handoff failure"
                             );
                             true
                         }
                         Err(restart_err) => {
                             tracing::warn!(
                                 error = %restart_err,
-                                "failed to restore proxy kernel after update installer launch failure"
+                                "failed to restore proxy kernel after update handoff failure"
                             );
                             self.disable_os_sysproxy_best_effort("install_update_rollback_failed")
                                 .await;
@@ -1985,7 +1994,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 {
                     tracing::warn!(
                         error = %proxy_err,
-                        "failed to restore OS system proxy after update installer launch failure"
+                        "failed to restore OS system proxy after update handoff failure"
                     );
                 }
             }
@@ -2204,7 +2213,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             closed_connections_count: snap.activity.closed_connections.len(),
             rules_count: snap.activity.rules.len(),
             logs: (*snap.activity.logs).clone(),
-            install_mode: install_mode_label(verve_config::is_portable_install()),
+            install_mode: install_mode_label(self.config.portable_mode),
             update_state: snap.runtime.update.clone(),
             profile_fetch_diagnostics: snap.profiles.last_fetch_diagnostics.clone(),
         }
