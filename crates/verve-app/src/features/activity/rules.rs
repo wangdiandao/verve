@@ -792,6 +792,16 @@ pub(crate) fn render_rules_tab(
         providers_btn = providers_btn.trailing_icon(Badge::standalone_count(provider_count, 99));
     }
 
+    let fragments_view = cx.weak_entity();
+    let fragments_btn = Button::tonal(
+        "activity-rule-fragments",
+        rust_i18n::t!("activity.rules.fragment_title").into_owned(),
+    )
+    .size(ControlSize::Small)
+    .leading_icon(symbol_icon(Symbol::LAYERS))
+    .on_activate(move |window, cx| {
+        let _ = fragments_view.update(cx, |this, cx| this.open_fragments(window, cx));
+    });
     let quick_rules_view = cx.weak_entity();
     let mut quick_rules_btn = Button::tonal(
         "activity-rules-quick-rules",
@@ -836,6 +846,7 @@ pub(crate) fn render_rules_tab(
     .child(DockDivider::new())
     .child(providers_btn)
     .child(quick_rules_btn)
+    .child(fragments_btn)
     .child(refresh_btn)
     .into_any_element();
 
