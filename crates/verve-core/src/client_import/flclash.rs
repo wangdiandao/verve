@@ -266,10 +266,9 @@ fn plan_v0_profiles(
         let name = json_str(item, "label").unwrap_or(&id).to_owned();
 
         if json_str(item, "type").is_some_and(|t| t.eq_ignore_ascii_case("custom")) {
-            ctx.notes.push(ClientImportNote::PartialMapping {
-                detail: format!(
-                    "FlClash custom profile `{name}` uses internal composition and was skipped"
-                ),
+            ctx.notes.push(ClientImportNote::FlClashCompositionSkipped {
+                profile: id.parse().ok(),
+                references: Vec::new(),
             });
             continue;
         }

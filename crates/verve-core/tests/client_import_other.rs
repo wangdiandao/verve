@@ -364,7 +364,7 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
     );
     assert!(plan.notes.iter().any(|n| matches!(
         n,
-        ClientImportNote::PartialMapping { detail } if detail.contains("FlClash Custom")
+        ClientImportNote::FlClashCompositionSkipped{profile:None,references} if references.is_empty()
     )));
     assert!(plan.notes.iter().any(|n| matches!(
         n,
@@ -458,20 +458,45 @@ fn flclash_custom_sources_follow_group_order_and_stay_separate() {
     assert!(rules.find("second.example").unwrap() < rules.find("last.example").unwrap());
     assert!(!rules.contains("custom.example"));
     assert!(plan.global_merge.is_none());
+    use verve_core::{FlClashReference as R, FlClashSource as S};
+    let entry = |group, position, source| R::Entry {
+        group,
+        position,
+        source,
+    };
     let notes = plan
         .notes
         .iter()
         .filter_map(|note| match note {
-            ClientImportNote::PartialMapping { detail } => Some(detail.as_str()),
+            ClientImportNote::FlClashCompositionSkipped {
+                profile,
+                references,
+            } => Some((*profile, references.clone())),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(
         notes,
         [
-            "FlClash custom profile 17 skipped. group 11 [1] → profile 2 (needs refresh) · group 11 [2] → profile 1 (planned separately) · group 10 [1] → ambiguous source · group 10 [2] → profile 5 (not in import plan) · group 10 [3] → missing source · group 12: unreadable references",
-            "FlClash custom profile 18 skipped. no profile references",
+            (
+                Some(17),
+                vec![
+                    entry(11, 1, S::NeedsRefresh(2)),
+                    entry(11, 2, S::Standalone(1)),
+                    entry(10, 1, S::Ambiguous),
+                    entry(10, 2, S::Excluded(5)),
+                    entry(10, 3, S::Missing),
+                    R::UnreadableGroup(12),
+                ]
+            ),
+            (Some(18), vec![R::Empty]),
         ]
+    );
+    let encoded = serde_json::to_string(&plan.notes).unwrap();
+    assert!(!encoded.contains("secret"));
+    assert_eq!(
+        serde_json::from_str::<Vec<ClientImportNote>>(&encoded).unwrap(),
+        plan.notes
     );
     assert!(!format!("{:?}", plan.notes).contains("secret"));
 }
@@ -503,12 +528,31 @@ fn flclash_custom_source_report_bounds_untrusted_lists() {
     )
     .unwrap();
     assert!(plan.profiles.is_empty());
-    assert!(plan.notes.iter().any(
-        |note| matches!(note, ClientImportNote::PartialMapping { detail }
-        if detail.contains("group 1: unreadable references")
-        && detail.matches("missing source").count() == 63
-        && detail.ends_with("further references omitted"))
-    ));
+    use verve_core::{FlClashReference as R, FlClashSource as S};
+    let details = plan
+        .notes
+        .iter()
+        .find_map(|note| match note {
+            ClientImportNote::FlClashCompositionSkipped {
+                profile: Some(1),
+                references,
+            } => Some(references),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(details.len(), 65);
+    assert_eq!(details[0], R::UnreadableGroup(1));
+    for (position, detail) in details[1..64].iter().enumerate() {
+        assert_eq!(
+            *detail,
+            R::Entry {
+                group: 2,
+                position: position + 1,
+                source: S::Missing
+            }
+        );
+    }
+    assert_eq!(details[64], R::Truncated);
 }
 
 #[tokio::test]
@@ -657,8 +701,8 @@ async fn flclash_v1_sqlite_backup_zip_reads_tables_scripts_and_dns_override_keys
     let p = &plan.profiles[0];
     assert_eq!(p.name, "V1 Remote");
     assert!(plan.notes.iter().any(
-        |note| matches!(note, ClientImportNote::PartialMapping { detail }
-        if detail.contains("custom profile 2 skipped. unreadable source metadata"))
+        |note| matches!(note,ClientImportNote::FlClashCompositionSkipped{profile:Some(2),references}
+        if references==&[verve_core::FlClashReference::UnreadableMetadata])
     ));
     assert!(p.current);
     assert_eq!(

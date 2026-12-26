@@ -18,7 +18,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
 use verve_core::{
-    ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ImportClient,
+    ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, FlClashReference,
+    FlClashSource, ImportClient,
 };
 use verve_ui_kit::{
     EditorialHeader, EmptyCanvas, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter,
@@ -574,19 +575,99 @@ impl Render for ClientImportSheet {
     }
 }
 
+fn composition_rows(
+    profile: Option<i64>,
+    references: &[FlClashReference],
+) -> impl Iterator<Item = (String, String, TonalPillTone)> + '_ {
+    use FlClashReference as R;
+    use FlClashSource as S;
+    use TonalPillTone as Tone;
+    let key = |name: &str| format!("settings.maintenance.client_import.note.composition.{name}");
+    let label = move |name: &str| rust_i18n::t!(key(name)).into_owned();
+    let mut title = label("title");
+    if let Some(id) = profile {
+        title.push_str(&format!(" {id}"));
+    }
+    std::iter::once((title, label("skipped"), Tone::Neutral)).chain(references.iter().map(
+        move |reference| {
+            let group_name = |id: i64| rust_i18n::t!(key("group"), group = id).into_owned();
+            match *reference {
+                R::Entry {
+                    group,
+                    position,
+                    source,
+                } => {
+                    let (id, status, tone) = match source {
+                        S::Standalone(id) => (Some(id), "standalone", Tone::Success),
+                        S::NeedsRefresh(id) => (Some(id), "refresh", Tone::Warning),
+                        S::Excluded(id) => (Some(id), "excluded", Tone::Neutral),
+                        S::Ambiguous => (None, "ambiguous", Tone::Warning),
+                        S::Missing => (None, "missing", Tone::Error),
+                    };
+                    let mut text = format!(
+                        "{} · {}",
+                        group_name(group),
+                        rust_i18n::t!(key("position"), position = position)
+                    );
+                    if let Some(id) = id {
+                        text.push_str(&format!(" → {}", rust_i18n::t!(key("source"), source = id)));
+                    }
+                    (text, label(status), tone)
+                }
+                R::UnreadableGroup(id) => (group_name(id), label("unreadable"), Tone::Error),
+                R::UnreadableMetadata => (label("metadata"), label("unreadable"), Tone::Error),
+                R::Empty => (label("empty"), String::new(), Tone::Neutral),
+                R::Truncated => (label("truncated"), String::new(), Tone::Neutral),
+            }
+        },
+    ))
+}
+
 fn render_notes(
     id: &'static str,
     notes: &[ClientImportNote],
     _cx: &mut Context<ClientImportSheet>,
 ) -> impl IntoElement {
-    let group = SegmentedGroup::new().rows(notes.iter().map(|note| {
-        SegmentedRow::new().padding_y(px(10.0)).child(
-            Text::body_small(note_text(note))
-                .color(ColorRole::OnSurface)
-                .wrap(),
-        )
-    }));
-
+    let mut groups = Vec::new();
+    let mut ordinary: Option<SegmentedGroup> = None;
+    for note in notes {
+        if let ClientImportNote::FlClashCompositionSkipped {
+            profile,
+            references,
+        } = note
+        {
+            if let Some(previous) = ordinary.take() {
+                groups.push(previous);
+            }
+            let mut group = SegmentedGroup::new();
+            for (index, (label, status, tone)) in composition_rows(*profile, references).enumerate()
+            {
+                let mut line = div().w_full().flex().items_center().gap(px(8.0)).child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(Text::body_medium(label).emphasized(index == 0).wrap()),
+                );
+                if !status.is_empty() {
+                    line = line.child(div().flex_none().child(TonalPill::new(status).tone(tone)));
+                }
+                group = group.row(SegmentedRow::new().padding_y(px(10.0)).child(line));
+            }
+            groups.push(group);
+        } else {
+            let group = ordinary.take().unwrap_or_default();
+            ordinary = Some(
+                group.row(
+                    SegmentedRow::new().padding_y(px(10.0)).child(
+                        Text::body_small(note_text(note))
+                            .color(ColorRole::OnSurface)
+                            .wrap(),
+                    ),
+                ),
+            );
+        }
+    }
+    groups.extend(ordinary);
     div()
         .id(id)
         .w_full()
@@ -601,7 +682,7 @@ fn render_notes(
                 .section(),
             ),
         )
-        .child(group)
+        .children(groups)
 }
 
 fn part_id(part: ClientImportPart) -> &'static str {
@@ -775,6 +856,21 @@ pub fn note_text(note: &ClientImportNote) -> String {
                 target = target.as_str(),
                 count = count
             )
+        }
+        ClientImportNote::FlClashCompositionSkipped {
+            profile,
+            references,
+        } => {
+            return composition_rows(*profile, references)
+                .map(|(text, status, _)| {
+                    if status.is_empty() {
+                        text
+                    } else {
+                        format!("{text} · {status}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
         }
         ClientImportNote::PartialMapping { detail } => {
             rust_i18n::t!(key("partial_mapping"), detail = detail.as_str())
