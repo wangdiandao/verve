@@ -375,6 +375,7 @@ proxies:
 
 profiles:
   sources:
+    all_nodes: "All nodes"
     provider: "Inline provider"
     add_provider: "Add provider"
     title: "Node sources"

@@ -634,6 +634,7 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
     bus.activate_profile("base").await.unwrap();
     let binding = NodeSource {
         profile_id: "other".into(),
+        all_nodes: None,
         providers: vec![NodeSelection {
             name: "pool".into(),
             alias: Some("shared-pool".into()),

@@ -375,6 +375,7 @@ proxies:
 
 profiles:
   sources:
+    all_nodes: "全部节点"
     provider: "内联提供方"
     add_provider: "添加提供方"
     title: "节点来源"

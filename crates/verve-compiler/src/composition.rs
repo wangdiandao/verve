@@ -208,7 +208,12 @@ fn append_providers(
     origins: &mut BTreeMap<String, NodeOrigin>,
 ) -> Result<(), CompositionError> {
     let mut selected = HashSet::new();
-    for binding in &source.providers {
+    for (whole, binding) in source
+        .providers
+        .iter()
+        .map(|p| (false, p))
+        .chain(source.all_nodes.iter().map(|p| (true, p)))
+    {
         let invalid = || ErrorKind::InvalidProvider {
             profile: source.profile_id.clone(),
             name: binding.name.clone(),
@@ -219,7 +224,7 @@ fn append_providers(
             || name.is_empty()
             || name == "default"
             || binding.groups.is_empty()
-            || !selected.insert(&binding.name)
+            || (!whole && !selected.insert(&binding.name))
         {
             return Err(invalid());
         }
@@ -233,11 +238,18 @@ fn append_providers(
                 return Err(ErrorKind::InvalidGroup(group.clone()));
             }
         }
-        let definition = doc
-            .get_mut("proxy-providers")
-            .and_then(Value::as_object_mut)
-            .and_then(|p| p.remove(&binding.name))
-            .ok_or_else(invalid)?;
+        let definition = if whole {
+            let payload = doc.remove("proxies").ok_or_else(invalid)?;
+            Value::Object(Map::from_iter([
+                ("type".into(), Value::String("inline".into())),
+                ("payload".into(), payload),
+            ]))
+        } else {
+            doc.get_mut("proxy-providers")
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.remove(&binding.name))
+                .ok_or_else(invalid)?
+        };
         let provider = definition.as_object().ok_or_else(invalid)?;
         if provider.len() != 2 || provider.get("type").and_then(Value::as_str) != Some("inline") {
             return Err(invalid());
@@ -297,20 +309,34 @@ fn append_providers(
 }
 
 fn source_nodes(
-    mut doc: Map<String, Value>,
+    doc: &mut Map<String, Value>,
+    preserve_list: bool,
     selected: &HashMap<&str, &str>,
 ) -> Result<HashMap<String, Value>, CompositionError> {
     let mut available = HashMap::new();
+    if selected.is_empty() {
+        return Ok(available);
+    }
     for key in ["proxies", "proxy-groups"] {
-        if let Some(Value::Array(nodes)) = doc.remove(key) {
-            for node in nodes {
-                if let Some(name) = entry_name(&node)
-                    && selected.contains_key(name.as_str())
-                    && (key == "proxy-groups" || available.insert(name.clone(), node).is_some())
-                {
-                    return Err(ErrorKind::Conflict(name));
-                }
+        let Some(Value::Array(nodes)) = doc.get_mut(key) else {
+            continue;
+        };
+        for node in nodes {
+            let Some(name) = entry_name(node).filter(|n| selected.contains_key(n.as_str())) else {
+                continue;
+            };
+            if key == "proxy-groups" || available.contains_key(&name) {
+                return Err(ErrorKind::Conflict(name));
             }
+            // A whole-list binding needs the original payload even when an individual node is aliased.
+            available.insert(
+                name,
+                if preserve_list {
+                    node.clone()
+                } else {
+                    node.take()
+                },
+            );
         }
     }
     Ok(available)
@@ -359,7 +385,7 @@ pub fn compose_nodes<'a>(
         if !ids.insert(id) {
             return Err(ErrorKind::DuplicateProfile(id.into()));
         }
-        if id.trim().is_empty() || (source.nodes.is_empty() && source.providers.is_empty()) {
+        if id.trim().is_empty() || source.is_empty() {
             return Err(ErrorKind::InvalidProfile(id.into()));
         }
         let raw = resolve(id).ok_or_else(|| ErrorKind::MissingProfile(id.into()))?;
@@ -375,8 +401,8 @@ pub fn compose_nodes<'a>(
                 return Err(ErrorKind::Conflict(node.name.clone()));
             }
         }
+        let mut available = source_nodes(&mut doc, source.all_nodes.is_some(), &selected)?;
         append_providers(&mut base, &groups, source, &mut doc, &mut provider_origins)?;
-        let mut available = source_nodes(doc, &selected)?;
         let mut edges = HashMap::new();
         let missing = |name: &str| ErrorKind::MissingNode {
             profile: id.into(),

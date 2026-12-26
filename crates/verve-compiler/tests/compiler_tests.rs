@@ -2526,6 +2526,7 @@ fn composed_nodes_survive_normalization_and_base_overrides() {
         "proxy-groups: [{name: Work, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,Work']";
     let source = NodeSource {
         profile_id: "subscription".into(),
+        all_nodes: None,
         providers: vec![],
         nodes: vec![NodeSelection {
             name: "node".into(),

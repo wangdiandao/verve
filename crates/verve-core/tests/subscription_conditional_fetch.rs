@@ -1184,8 +1184,13 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
             let (mut socket, _) = server.accept().await.unwrap();
             let _ = read_http_request(&mut socket).await;
             let name = if version == 3 { "missing" } else { "node" };
+            let extra = if version == 2 {
+                ", {name: new-node, type: direct}"
+            } else {
+                ""
+            };
             let body = format!(
-                "proxies: [{{name: {name}, type: http, server: localhost, port: 800{version}}}]\nrules: ['MATCH,DIRECT']"
+                "proxies: [{{name: {name}, type: http, server: localhost, port: 800{version}}}{extra}]\nrules: ['MATCH,DIRECT']"
             );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nETag: \"version{version}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1232,6 +1237,11 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
     };
     let binding = NodeSource {
         profile_id: id.clone(),
+        all_nodes: Some(NodeSelection {
+            name: "All".into(),
+            alias: None,
+            groups: vec!["Work".into()],
+        }),
         providers: vec![],
         nodes: vec![node],
     };
@@ -1246,6 +1256,7 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
     assert!(active().contains("8001"));
     bus.refresh_profile(id.clone()).await.unwrap();
     assert!(active().contains("8002"));
+    assert!(active().contains("new-node"));
     let cached = std::fs::read(&file).unwrap();
     assert!(bus.refresh_profile(id.clone()).await.is_err());
     assert_eq!(cached, std::fs::read(&file).unwrap());
@@ -1256,6 +1267,7 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
         .await
         .unwrap();
     assert!(active().contains("8001"));
+    assert!(!active().contains("new-node"));
     requests.await.unwrap();
     handle.shutdown().await.unwrap();
 }

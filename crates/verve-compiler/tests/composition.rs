@@ -24,6 +24,7 @@ script: {code: ignored}
 fn source(id: &str) -> NodeSource {
     NodeSource {
         profile_id: id.into(),
+        all_nodes: None,
         providers: vec![],
         nodes: vec![
             NodeSelection {
@@ -132,6 +133,7 @@ const INLINE: &str = "proxy-providers: {pool: {type: inline, payload: [{name: Lo
 fn provider_source() -> NodeSource {
     NodeSource {
         profile_id: "other".into(),
+        all_nodes: None,
         nodes: vec![],
         providers: vec![NodeSelection {
             name: "pool".into(),
@@ -214,4 +216,49 @@ fn provider_scope_must_cover_automatic_groups() {
     assert!(compose_nodes("base", &base, std::slice::from_ref(&src), |_| Some(INLINE)).is_ok());
     src.providers[0].alias = Some("Work".into());
     assert!(compose_nodes("base", &base, &[src], |_| Some(INLINE)).is_err());
+}
+
+#[test]
+fn whole_list_tracks_cached_nodes_and_excludes_source_settings() {
+    let mut src = provider_source();
+    src.all_nodes = src.providers.pop();
+    let raw = "proxies: [{name: first, type: direct}, {name: second, type: reject}]\nlisteners: [{name: remote, type: http, port: 9999}]\nrules: ['MATCH,REJECT']\ndns: {enable: true}\nscript: private";
+    let out = compose_nodes("base", BASE, std::slice::from_ref(&src), |_| Some(raw)).unwrap();
+    let doc: Value = serde_yaml_ng::from_str(&out.yaml).unwrap();
+    let mut expected: Value = serde_yaml_ng::from_str(BASE).unwrap();
+    expected["proxy-groups"][0]["use"] = json!(["office"]);
+    expected["proxy-providers"] = json!({"office":{"type":"inline","payload":[{"name":"first","type":"direct"},{"name":"second","type":"reject"}]}});
+    assert_eq!(doc, expected);
+    assert_eq!(out.provider_origins["office"].profile_id, "other");
+    for bad in [
+        "{}",
+        "proxies: []",
+        "proxies: [{name: a, type: direct},{name: a,type: direct}]",
+        "proxies: [{name: first, type: direct, dialer-proxy: outside}]",
+    ] {
+        assert!(compose_nodes("base", BASE, std::slice::from_ref(&src), |_| Some(bad)).is_err());
+    }
+}
+#[test]
+fn whole_list_and_named_provider_share_the_destination_namespace() {
+    let mut src = provider_source();
+    let mut whole = src.providers[0].clone();
+    src.all_nodes = Some(whole.clone());
+    let raw = format!("{INLINE}\nproxies: [{{name: single, type: direct}}]");
+    assert!(compose_nodes("base", BASE, std::slice::from_ref(&src), |_| Some(&raw)).is_err());
+    whole.alias = Some("full".into());
+    src.all_nodes = Some(whole);
+    src.nodes.push(NodeSelection {
+        name: "single".into(),
+        alias: Some("renamed".into()),
+        groups: vec!["Work".into()],
+    });
+    let out = compose_nodes("base", BASE, &[src], |_| Some(&raw)).unwrap();
+    let doc: Value = serde_yaml_ng::from_str(&out.yaml).unwrap();
+    assert_eq!(doc["proxy-groups"][0]["use"], json!(["office", "full"]));
+    assert_eq!(
+        doc["proxy-providers"]["full"]["payload"][0]["name"],
+        "single"
+    );
+    assert_eq!(doc["proxies"][1]["name"], "renamed");
 }

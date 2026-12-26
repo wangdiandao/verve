@@ -231,7 +231,7 @@ The sanitized diagnostic summary pairs requested and observed states for System 
 
 ### Node sources
 
-Open Node sources from the profile card to review bindings. Choose a source, search its nodes and inline providers, select destination groups and optionally set an alias. Inline providers require a group. Groups that include every provider stay selected. Dialer-only nodes need no group. Preview the final names and groups, return to edit or confirm to apply. Confirming the removal of the last binding restores the base profile.
+Open Node sources from the profile card to review bindings. Choose a source, search its nodes and inline providers, select destination groups and optionally set an alias. All nodes follows additions and removals in the source profile. Like inline providers, it requires a group. Groups that include every provider stay selected. Dialer-only nodes need no group. Preview the final names and groups, return to edit or confirm to apply. Confirming the removal of the last binding restores the base profile.
 
 ### Rule fragments
 
