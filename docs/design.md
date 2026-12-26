@@ -231,7 +231,7 @@ When multiple profiles are available the import sheet shows the selected count a
 
 ### FlClash import results
 
-The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references.
+The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references. Eligible compositions show their ID and group and rule counts. Each starts off and requires all its sources to be selected.
 
 ### Takeover diagnostics
 

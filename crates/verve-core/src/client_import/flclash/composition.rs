@@ -10,7 +10,7 @@ use crate::{FlClashReference as Detail, FlClashSource as Source};
 const MAX_DETAILS: usize = 64;
 const MAX_USE_BYTES: i64 = 1024 * 1024;
 
-fn real_label(profile: &SqliteProfileRow) -> String {
+pub(super) fn real_label(profile: &SqliteProfileRow) -> String {
     if let Some(label) = profile.label.as_ref().filter(|s| !s.trim().is_empty()) {
         return label.clone();
     }

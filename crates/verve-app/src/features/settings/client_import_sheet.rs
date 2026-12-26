@@ -183,8 +183,16 @@ impl ClientImportSheet {
         self.update_profile_selection(cx);
     }
 
+    fn set_composition(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
+        if let Some(plan) = self.plan.as_mut()
+            && plan.composition_available(index, &self.selected_profiles)
+        {
+            plan.compositions[index].selected = on;
+            self.update_profile_selection(cx);
+        }
+    }
     fn update_profile_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(plan) = &self.plan else {
+        let Some(plan) = &mut self.plan else {
             return;
         };
         if self.selected_profiles.is_empty() {
@@ -192,7 +200,10 @@ impl ClientImportSheet {
         } else {
             self.selected.insert(ClientImportPart::Profiles);
         }
+        plan.reconcile_compositions(&self.selected_profiles);
         self.selection_notes = plan.selected_profile_notes(&self.selected_profiles);
+        self.selection_notes
+            .retain(|note| !plan.replaces_skip_note(note));
         cx.notify();
     }
 
@@ -441,6 +452,33 @@ impl ClientImportSheet {
                     choices,
                     &tokens,
                 ));
+            }
+            if part == ClientImportPart::Profiles {
+                for (index, composition) in plan.compositions.iter().enumerate() {
+                    let weak = cx.weak_entity();
+                    let label = rust_i18n::t!(
+                        "settings.maintenance.client_import.note.composition.convert",
+                        id = composition.id,
+                        groups = composition.group_count,
+                        rules = composition.rule_count
+                    )
+                    .into_owned();
+                    section = section.item(
+                        SwitchTile::new(
+                            format!("import-composition-{index}"),
+                            label,
+                            composition.selected,
+                        )
+                        .disabled(
+                            self.applying
+                                || !plan.composition_available(index, &self.selected_profiles),
+                        )
+                        .colors(editorial_list_item_colors(&tokens))
+                        .on_change(move |on, _, cx| {
+                            let _ = weak.update(cx, |this, cx| this.set_composition(index, on, cx));
+                        }),
+                    );
+                }
             }
         }
         section

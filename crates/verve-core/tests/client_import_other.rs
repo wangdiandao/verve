@@ -1455,3 +1455,143 @@ fn flclash_clash_mi_and_gfc_import_tcp_concurrent_and_normalize_delay_defaults()
         DEFAULT_DELAY_TEST_TIMEOUT_MS
     );
 }
+
+fn custom_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("profiles")).unwrap();
+    for i in [1, 2] {
+        std::fs::write(
+            dir.path().join(format!("profiles/{i}.yaml")),
+            format!("proxies: [{{name: N{i}, type: direct}}]\nrules: ['MATCH,DIRECT']"),
+        )
+        .unwrap();
+    }
+    Connection::open(dir.path().join("database.sqlite")).unwrap().execute_batch(r#"CREATE TABLE profiles (id INTEGER PRIMARY KEY, type TEXT, label TEXT, url TEXT, "order" TEXT, match_target TEXT);
+INSERT INTO profiles VALUES (1,'file','Home',NULL,'a',NULL),(2,'file','Work',NULL,'b',NULL),(17,'custom','Combined',NULL,'c','Route');
+CREATE TABLE proxy_groups (id INTEGER PRIMARY KEY, profile_id INTEGER, name TEXT, type TEXT, proxies TEXT, "use" TEXT, definition TEXT, "order" TEXT);
+INSERT INTO proxy_groups VALUES (11,17,'Route','select','["DIRECT"]','["Work","Home"]','{}','a');
+CREATE TABLE rules (id INTEGER PRIMARY KEY, profile_id INTEGER, rule_action TEXT, content TEXT, rule_target TEXT, "order" TEXT);
+INSERT INTO rules VALUES (41,17,'DOMAIN','block.example','REJECT','b'),(42,17,'DOMAIN_SUFFIX','home.test','DIRECT','a');"#).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn flclash_composition_import_remaps_sources_and_rejects_partial_writes() {
+    let src = custom_fixture();
+    let db = src.path().join("database.sqlite");
+    let original = std::fs::read(&db).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut handle = spawn(data.path(), "custom-convert");
+    let bus = handle.bus();
+    let mut plan = bus
+        .plan_client_import(ImportClient::FlClash, Some(src.path().to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(plan.compositions.len(), 1);
+    assert!(!plan.compositions[0].selected);
+    assert_eq!(
+        plan.compositions[0].sources().collect::<Vec<_>>(),
+        ["2", "1"]
+    );
+    plan.compositions[0].selected = true;
+    let subset = plan.clone().select_profiles(&BTreeSet::from([0]));
+    assert!(!subset.compositions[0].selected);
+    let mut stale = plan.clone();
+    stale.profiles.pop();
+    let parts = BTreeSet::from([ClientImportPart::Profiles]);
+    let failed = bus.apply_client_import(stale, parts.clone()).await.unwrap();
+    assert_eq!(failed.failed.len(), 1);
+    assert!(failed.imported_profiles.is_empty());
+    assert!(handle.snapshot().settings.syncable.profiles.is_empty());
+    assert!(!data.path().join("profiles/home.yaml").exists());
+    let report = bus.apply_client_import(plan, parts).await.unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported_profiles, ["Home", "Work", "Combined"]);
+    assert!(!report.notes.iter().any(|n| matches!(
+        n,
+        ClientImportNote::FlClashCompositionSkipped {
+            profile: Some(17),
+            ..
+        }
+    )));
+    let cfg = ConfigManager::open(data.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    let links = &cfg.profile_node_sources["combined"];
+    assert_eq!(links[0].profile_id, "work");
+    assert_eq!(links[1].profile_id, "home");
+    bus.activate_profile("combined").await.unwrap();
+    let runtime = || std::fs::read_to_string(data.path().join("runtime/active.yaml")).unwrap();
+    let doc: YamlValue = serde_yaml_ng::from_str(&runtime()).unwrap();
+    assert_eq!(
+        doc["proxy-groups"][0]["use"],
+        serde_yaml_ng::to_value(["Work", "Home"]).unwrap()
+    );
+    assert_eq!(
+        doc["rules"],
+        serde_yaml_ng::to_value([
+            "DOMAIN-SUFFIX,home.test,DIRECT",
+            "DOMAIN,block.example,REJECT",
+            "MATCH,Route"
+        ])
+        .unwrap()
+    );
+    assert!(runtime().contains("N2"));
+    let target = || verve_core::OverrideTarget::ProfileRaw("work".into());
+    bus.save_override_content(
+        target(),
+        "proxies: [{name: Replacement, type: direct}]\nrules: ['MATCH,DIRECT']",
+    )
+    .await
+    .unwrap();
+    assert!(runtime().contains("Replacement"));
+    assert!(!runtime().contains("N2"));
+    assert!(
+        bus.save_override_content(target(), "proxies: []\nrules: ['MATCH,DIRECT']")
+            .await
+            .is_err()
+    );
+    assert!(runtime().contains("Replacement"));
+    assert!(
+        bus.read_override_content(target())
+            .await
+            .unwrap()
+            .contains("Replacement")
+    );
+    assert_eq!(original, std::fs::read(&db).unwrap());
+    handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn flclash_incomplete_or_unsupported_compositions_keep_the_skip_report() {
+    for sql in [
+        "UPDATE proxy_groups SET type='url-test'",
+        "UPDATE proxy_groups SET definition='{\"filter\":\"x\"}'",
+        "UPDATE profiles SET match_target='missing' WHERE id=17",
+        "UPDATE proxy_groups SET \"use\"='[\"missing\"]'",
+        "UPDATE rules SET rule_action='RULE_SET'",
+    ] {
+        let src = custom_fixture();
+        Connection::open(src.path().join("database.sqlite"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let plan = verve_core::read_client_import_plan(
+            ImportClient::FlClash,
+            src.path(),
+            &Default::default(),
+            &|_| true,
+            &|_| None,
+        )
+        .unwrap();
+        assert!(plan.compositions.is_empty(), "{sql}");
+        assert!(plan.notes.iter().any(|n| matches!(
+            n,
+            ClientImportNote::FlClashCompositionSkipped {
+                profile: Some(17),
+                ..
+            }
+        )));
+    }
+}

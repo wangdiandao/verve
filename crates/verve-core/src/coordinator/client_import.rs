@@ -109,6 +109,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let mut written: Vec<(bool, String)> = Vec::new();
         let mut usages = Vec::new();
         let mut needs_refresh = Vec::new();
+        let mut imported_ids = std::collections::HashMap::new();
         let mut current_id = None;
         let now = now_unix_secs();
 
@@ -117,6 +118,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let existing: Vec<&str> =
                     candidate.profiles.iter().map(|p| p.id.as_str()).collect();
                 let id = generate_profile_id(&profile.name, &existing);
+                imported_ids.insert(profile.source_id.as_str(), id.clone());
                 let file_name = format!("{id}.yaml");
                 let yaml = profile
                     .yaml
@@ -175,6 +177,43 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 report.imported_profiles.push(profile.name.clone());
             }
+            for composition in plan.compositions.iter().filter(|c| c.selected) {
+                let invalid = || {
+                    CoreError::InvalidInput(format!(
+                        "invalid FlClash composition {}",
+                        composition.id
+                    ))
+                };
+                if plan.client != crate::ImportClient::FlClash
+                    || composition.bindings.is_empty()
+                    || !composition.verify(&plan.profiles)
+                {
+                    return Err(invalid());
+                }
+                let mut bindings = composition.bindings.clone();
+                for source in &mut bindings {
+                    source.profile_id = imported_ids
+                        .get(source.profile_id.as_str())
+                        .cloned()
+                        .ok_or_else(invalid)?;
+                }
+                let existing: Vec<_> = candidate.profiles.iter().map(|p| p.id.as_str()).collect();
+                let id = generate_profile_id(&composition.name, &existing);
+                let file_name = format!("{id}.yaml");
+                self.config_manager
+                    .write_profile_yaml(&file_name, &composition.yaml)?;
+                written.push((true, file_name.clone()));
+                candidate.profiles.push(ProfileEntry {
+                    id: id.clone(),
+                    name: composition.name.clone(),
+                    source: ProfileSource::Local,
+                    file_name,
+                    merge_file_name: None,
+                    script_file_name: None,
+                });
+                candidate.profile_node_sources.insert(id, bindings);
+                report.imported_profiles.push(composition.name.clone());
+            }
             candidate.normalize_and_validate()?;
             self.config_manager.save_syncable(&candidate)?;
             Ok(())
@@ -195,6 +234,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Err(err);
         }
 
+        report.notes.retain(|note| !plan.replaces_skip_note(note));
         self.syncable = candidate;
         for usage in &usages {
             if let Err(err) = self.state_store.upsert_profile_usage(usage) {

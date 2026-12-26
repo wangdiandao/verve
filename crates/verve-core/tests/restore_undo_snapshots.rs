@@ -603,6 +603,7 @@ async fn unified_retention_keeps_five_each_for_pre_restore_and_import_and_preser
         client: ImportClient::ClashVergeRev,
         source_dir: archive_dir.path().to_path_buf(),
         profiles: Vec::new(),
+        compositions: Vec::new(),
         global_merge: None,
         global_script: None,
         dns: None,

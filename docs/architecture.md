@@ -354,6 +354,10 @@ Startup checks the source and candidate digest before restoring an interrupted w
 
 Local and WebDAV archives share a single-use restore candidate. A worker decrypts, validates, migrates and compiles the archived profiles. Core binds the prepared files to the current syncable domain fingerprint. The UI reads only a summary. Before commit the single writer checks the fingerprint, configuration revisions and device inbound grants used during compilation and rejects stale previews. Confirmation uses the reviewed bytes, creates a local safety snapshot and reuses the rollback-aware restore path. Passphrases, archive contents and device credentials stay out of UI snapshots. Confirmation expires after ten minutes. During disk writes, `backups/restore.pending` identifies the pre-restore snapshot. Startup restores that snapshot before loading settings if the marker remains.
 
+### FlClash composition import
+
+After cache validation and deduplication, the SQLite planner resolves selection groups by profile ID. Conversion requires complete sources, reproducible order and known rule targets. Each optional composition binds whole node lists by source ID. On confirmation the importer remaps those IDs to newly imported profiles and verifies composition against the cached inputs. The base YAML, sources and bindings share the existing profile save and failure cleanup. Imported compositions start inactive.
+
 ## 6. Core extension contracts
 
 ```rust

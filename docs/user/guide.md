@@ -109,6 +109,8 @@ Before changing anything, Verve automatically backs up your current `settings.to
 
 **FlClash composition sources**  Verve reads SQLite profiles, groups and rules in source order from directories and backups. It converts stored rule names such as `DOMAIN_SUFFIX` to their kernel form (`DOMAIN-SUFFIX`). The scan and import results group skipped `custom` profiles by ID. Each row shows the group ID, reference position, matched source ID when available and its status in the plan. The first 64 details distinguish standalone profiles, sources needing refresh, excluded profiles, missing or ambiguous names and unreadable references. Matching uses the FlClash label, falling back to the subscription host or profile ID for empty labels. The composition, group settings and its rules are not applied to other profiles.
 
+Plain select groups can reference cached profiles, DIRECT and REJECT. Conversion supports DOMAIN, DOMAIN-SUFFIX and DOMAIN-KEYWORD rules followed by MATCH. Additional group options, scripts, missing sources or incompatible ordering cause the composition to be skipped. Select all required sources, then enable the composition. Edit the resulting whole-list bindings in Node sources.
+
 <a id="files-and-logs"></a>
 
 ## Where Verve keeps its files

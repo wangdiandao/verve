@@ -564,6 +564,39 @@ impl ClientPreferencesPlan {
     }
 }
 
+/// An optional local base backed by imported FlClash profile IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlClashComposition {
+    /// Original custom profile identifier.
+    pub id: i64,
+    /// Display name for the new local base.
+    pub name: String,
+    /// Number of groups in the converted base.
+    pub group_count: usize,
+    /// Number of active rules, including the final match.
+    pub rule_count: usize,
+    /// Requires an explicit selection after scanning.
+    pub selected: bool,
+    pub(crate) yaml: String,
+    pub(crate) bindings: Vec<verve_config::composition::NodeSource>,
+}
+
+impl FlClashComposition {
+    /// IDs in the original database, in provider order.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        self.bindings.iter().map(|s| s.profile_id.as_str())
+    }
+    pub(crate) fn verify(&self, profiles: &[ClientProfilePlan]) -> bool {
+        verve_compiler::composition::compose_nodes(
+            &self.id.to_string(),
+            &self.yaml,
+            &self.bindings,
+            |id| profiles.iter().find(|p| p.source_id == id)?.yaml.as_deref(),
+        )
+        .is_ok()
+    }
+}
+
 /// Read-only import plan computed from an external client's data directory or `.zip` backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientImportPlan {
@@ -573,6 +606,9 @@ pub struct ClientImportPlan {
     pub source_dir: PathBuf,
     /// Profiles to import, in source order.
     pub profiles: Vec<ClientProfilePlan>,
+    /// Optional, fully resolved custom profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compositions: Vec<FlClashComposition>,
     /// Global Merge YAML.
     pub global_merge: Option<String>,
     /// Global Script.
@@ -594,12 +630,45 @@ impl ClientImportPlan {
             client,
             source_dir,
             profiles: Vec::new(),
+            compositions: Vec::new(),
             global_merge: None,
             global_script: None,
             dns: None,
             network: None,
             preferences: None,
             notes: Vec::new(),
+        }
+    }
+
+    /// Whether an explicitly selected composition replaces this skip report.
+    pub fn replaces_skip_note(&self, note: &ClientImportNote) -> bool {
+        let ClientImportNote::FlClashCompositionSkipped {
+            profile: Some(id), ..
+        } = note
+        else {
+            return false;
+        };
+        self.compositions.iter().any(|c| c.selected && c.id == *id)
+    }
+
+    /// Require every bound source to be part of the current selection.
+    pub fn composition_available(&self, index: usize, selected: &BTreeSet<usize>) -> bool {
+        self.compositions.get(index).is_some_and(|c| {
+            c.sources().all(|id| {
+                selected
+                    .iter()
+                    .filter_map(|i| self.profiles.get(*i))
+                    .any(|p| p.source_id == id && p.yaml.is_some())
+            })
+        })
+    }
+
+    /// Clear dependent selections when any of their sources is deselected.
+    pub fn reconcile_compositions(&mut self, selected: &BTreeSet<usize>) {
+        for i in 0..self.compositions.len() {
+            if self.compositions[i].selected && !self.composition_available(i, selected) {
+                self.compositions[i].selected = false;
+            }
         }
     }
 
@@ -653,6 +722,7 @@ impl ClientImportPlan {
 
     /// Consume the scan in source order, dropping unselected YAML and per-profile overrides.
     pub fn select_profiles(mut self, selected: &BTreeSet<usize>) -> Self {
+        self.reconcile_compositions(selected);
         self.notes = self.selected_profile_notes(selected);
         let mut index = 0;
         self.profiles.retain(|_| {
@@ -760,6 +830,7 @@ pub fn read_client_import_plan(
     finalize_client_import_plan(&mut plan);
     // Cached YAML validation and deduplication can change which sources survive.
     if !compositions.is_empty() {
+        plan.compositions.retain(|c| c.verify(&plan.profiles));
         flclash::describe_compositions(compositions, &plan.profiles, &mut plan.notes);
     }
     Ok(plan)

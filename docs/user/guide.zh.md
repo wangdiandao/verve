@@ -109,6 +109,8 @@ Verve 支持从 9 款 Clash / Mihomo 客户端只读导入配置、覆写、DNS�
 
 **FlClash 组合来源**　扫描 SQLite 数据目录和备份时，Verve 按原有顺序读取配置、组与规则，并将 `DOMAIN_SUFFIX` 等规则名还原为 `DOMAIN-SUFFIX` 等内核格式。扫描和导入结果按配置 ID 分组列出跳过的 `custom` 组合。每行显示组 ID、引用位置、匹配到的来源 ID 和计划状态。每个组合最多显示 64 项明细，区分可单独导入、待刷新、未列入计划、缺失、重名和无法解析的来源。匹配使用 FlClash 的配置标签，空标签回退到订阅主机名或配置 ID。组合本身、组设置及其规则不会自动写入其他配置。
 
+支持按需导入只引用已缓存配置的普通选择组。组内可保留 DIRECT 和 REJECT，规则支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD 和末尾的 MATCH。额外组参数、脚本、来源缺失或顺序无法保持时会跳过组合。选齐来源后打开对应组合开关。导入后可在「节点来源」调整整份列表绑定。
+
 <a id="files-and-logs"></a>
 
 ## Verve 的文件位置
