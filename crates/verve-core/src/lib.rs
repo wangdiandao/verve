@@ -35,8 +35,8 @@ pub use connection_stats::{
 };
 pub use coordinator::{
     AppCoordinator, BootServiceScmProbe, CompositionPreview, CoordinatorConfig, CoordinatorHandle,
-    DEFAULT_SHUTDOWN_TIMEOUT, InboundReview, MihomoCoordinatorBuilder, NamedChanges,
-    RestorePreview, RestoreSource, SubscriptionChanges, SubscriptionPreview,
+    DEFAULT_SHUTDOWN_TIMEOUT, FragmentPreview, InboundReview, MihomoCoordinatorBuilder,
+    NamedChanges, RestorePreview, RestoreSource, SubscriptionChanges, SubscriptionPreview,
     resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{

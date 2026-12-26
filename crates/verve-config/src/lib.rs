@@ -6,6 +6,7 @@ mod error;
 mod local;
 mod manager;
 mod recovery;
+pub mod rule_library;
 mod sanitize;
 mod schema;
 mod state;

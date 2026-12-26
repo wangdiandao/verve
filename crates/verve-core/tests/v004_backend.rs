@@ -1461,3 +1461,112 @@ async fn startup_recovers_corrupt_settings_and_opens_newer_schema_read_only() {
         )
     );
 }
+#[tokio::test]
+async fn rule_library_preflights_affected_profiles_and_preserves_priority() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_manager = ConfigManager::open(dir.path()).expect("open config manager");
+    let runtime_dir = config_manager.runtime_dir();
+    let kernel = Arc::new(V004MockKernel::default());
+
+    let mut handle = AppCoordinator::spawn(
+        config_manager,
+        CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v004-fragments"),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    use verve_config::rule_library::{FragmentRef, RuleFragment, RuleLibrary};
+    let bus = handle.bus();
+    for id in ["one", "two"] {
+        bus.import_local_profile(id, id, minimal_profile_yaml("base.example"), None)
+            .await
+            .unwrap();
+    }
+    bus.activate_profile("one").await.unwrap();
+    let quick = "DOMAIN,quick.example,DIRECT";
+    bus.add_quick_rule(quick).await.unwrap();
+    let mut library = RuleLibrary::default();
+    for key in ["a", "b"] {
+        library.fragments.insert(
+            key.into(),
+            RuleFragment {
+                name: key.into(),
+                rules: vec![format!("DOMAIN,{key}.example,DIRECT"), quick.into()],
+            },
+        );
+    }
+    let link = |id: &str, enabled: bool| FragmentRef {
+        id: id.into(),
+        enabled,
+    };
+    library
+        .profiles
+        .insert("one".into(), vec![link("b", true), link("a", true)]);
+    library
+        .profiles
+        .insert("two".into(), vec![link("a", false), link("b", true)]);
+    let review = bus.preview_rule_library(library.clone()).await.unwrap();
+    assert_eq!(review.affected().collect::<Vec<_>>(), ["one", "two"]);
+    let active = || std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(!active().contains("b.example"));
+    let stale = bus.preview_rule_library(library.clone()).await.unwrap();
+    bus.apply_rule_library(review).await.unwrap();
+    assert!(matches!(
+        bus.apply_rule_library(stale).await,
+        Err(CoreError::PreviewExpired)
+    ));
+    let yaml = active();
+    assert_eq!(yaml.matches(quick).count(), 1);
+    let pos = |s: &str| yaml.find(s).unwrap();
+    assert!(
+        pos(quick) < pos("b.example")
+            && pos("b.example") < pos("a.example")
+            && pos("a.example") < pos("base.example")
+    );
+    assert_eq!(
+        ConfigManager::open(dir.path())
+            .unwrap()
+            .load_syncable()
+            .unwrap()
+            .rule_library,
+        library
+    );
+    bus.activate_profile("two").await.unwrap();
+    assert!(!active().contains("a.example") && active().contains("b.example"));
+    let mut invalid = library.clone();
+    invalid.fragments.remove("a");
+    assert!(bus.preview_rule_library(invalid).await.is_err());
+    let mut invalid = library.clone();
+    invalid
+        .profiles
+        .get_mut("two")
+        .unwrap()
+        .push(link("a", true));
+    assert!(bus.preview_rule_library(invalid).await.is_err());
+    library.fragments.get_mut("a").unwrap().rules = vec!["MATCH,REJECT".into()];
+    assert!(bus.preview_rule_library(library.clone()).await.is_err());
+    library.fragments.get_mut("a").unwrap().rules = vec!["DOMAIN,new.example,DIRECT".into()];
+    let update = bus.preview_rule_library(library).await.unwrap();
+    assert_eq!(update.affected().collect::<Vec<_>>(), ["one"]);
+    bus.activate_profile("one").await.unwrap();
+    assert!(matches!(
+        bus.apply_rule_library(update).await,
+        Err(CoreError::PreviewExpired)
+    ));
+    bus.delete_profile("two").await.unwrap();
+    assert!(
+        !handle
+            .snapshot()
+            .settings
+            .syncable
+            .rule_library
+            .profiles
+            .contains_key("two")
+    );
+    handle.shutdown().await.unwrap();
+}

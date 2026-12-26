@@ -416,6 +416,12 @@ pub(super) fn system_proxy_url(
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_profile_command(&mut self, command: ProfileCommand) {
         match command {
+            ProfileCommand::PreviewRuleLibrary { library, reply } => {
+                let _ = reply.send(self.preview_rule_library(library).await);
+            }
+            ProfileCommand::ApplyRuleLibrary { preview, reply } => {
+                let _ = reply.send(self.apply_rule_library(*preview).await);
+            }
             ProfileCommand::PreviewComposition { id, sources, reply } => {
                 let _ = reply.send(self.preview_composition(id, sources).await);
             }
@@ -1592,6 +1598,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .quick_rules
             .retain(|entry| entry.profile_id.as_deref() != Some(profile_id));
         self.syncable.profile_node_sources.remove(profile_id);
+        self.syncable.rule_library.profiles.remove(profile_id);
         self.syncable.set_profile_web_page_url(profile_id, None);
         if was_active {
             self.syncable.active_profile_id = None;

@@ -84,7 +84,7 @@ fn compile_profiles(
     for profile in &config.profiles {
         context.inbound_policy = super::inbounds::policy_for_profile(store, profile)?;
         policies.push(context.inbound_policy.clone());
-        context.quick_rules = config.effective_quick_rules(Some(&profile.id));
+        context.quick_rules = config.rule_library.resolve(config, &profile.id);
         context.profile_name.clone_from(&profile.name);
         context.profile_merge_yaml = read(profile.merge_file_name.as_deref())?;
         context.profile_script = read(profile.script_file_name.as_deref())?;

@@ -29,6 +29,20 @@ pub enum QuickRuleAction {
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
+    /// Review a replacement rule library against affected profiles.
+    PreviewRuleLibrary {
+        /// Proposed library.
+        library: verve_config::rule_library::RuleLibrary,
+        /// Single-use candidate.
+        reply: oneshot::Sender<Result<crate::FragmentPreview, CoreError>>,
+    },
+    /// Apply the preflighted rules.
+    ApplyRuleLibrary {
+        /// Reviewed changes.
+        preview: Box<crate::FragmentPreview>,
+        /// Completion.
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     /// Preview source selections against current local documents.
     PreviewComposition {
         /// Base profile.
@@ -240,6 +254,30 @@ pub enum ProfileCommand {
 }
 
 impl CommandBus {
+    /// Preflight proposed shared rules across all dependent profiles.
+    pub async fn preview_rule_library(
+        &self,
+        library: verve_config::rule_library::RuleLibrary,
+    ) -> Result<crate::FragmentPreview, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::PreviewRuleLibrary { library, reply })
+        })
+        .await
+    }
+
+    /// Commit a checked library if its dependencies are unchanged.
+    pub async fn apply_rule_library(
+        &self,
+        preview: crate::FragmentPreview,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::ApplyRuleLibrary {
+                preview: Box::new(preview),
+                reply,
+            })
+        })
+        .await
+    }
     /// Load names from one cached profile without passing its contents to the view.
     pub async fn node_inventory(
         &self,

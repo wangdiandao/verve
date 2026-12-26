@@ -656,7 +656,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profile_script,
             global_merge_yaml,
             global_script,
-            quick_rules: self.syncable.effective_quick_rules(Some(&profile.id)),
+            quick_rules: self
+                .syncable
+                .rule_library
+                .resolve(&self.syncable, &profile.id),
             runtime: self.build_runtime_injection_config(),
         };
 

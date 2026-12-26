@@ -282,6 +282,12 @@ Before the override pipeline, `verve-compiler` can build a candidate from one ba
 
 The optional `profile_node_sources` settings map binds a base profile ID to an ordered list of node selections. A binding uses cached raw YAML, not another composition. Referenced profiles cannot be deleted and compositions cannot be nested. Preview captures the base, selected sources and compilation settings. Confirmation rechecks them before applying the prepared result. Removing all bindings returns to the raw base. Source refresh and history restore preflight dependent profiles and reload the active dependent before committing. Archive review uses archived source files. The base retains its own device inbound policy. Older clients discard bindings on save.
 
+#### Shared rule fragments
+
+The optional `rule_library` field in settings.toml stores named fragments by stable ID. Each profile has an ordered list of independently enabled references. Profile quick rules precede global quick rules, enabled fragments and base rules, in that order. The first three layers keep the first occurrence of each rule. Catch-all rules and duplicate or dangling references are rejected. Deleting a profile removes its references and leaves the library available to others. Older clients drop this extension on save.
+
+Preview compiles and preflights every profile whose effective rules change. Confirmation checks the library, active profile and compilation inputs again. Failed application or persistence restores the original configuration. Archive review respects the archived reference order.
+
 ### 5.3 Kernel transport & on-demand telemetry (`verve-kernel-mihomo` & `TelemetryHub`)
 
 - **Local pipe control plane by default**: Communicates with Mihomo via `external-controller-pipe` (Windows Named Pipe) or `external-controller-unix` (Unix Domain Socket) with decoupled reload timeouts (`DEFAULT_RELOAD_TIMEOUT`) and transient retry/backoff, eliminating local TCP port collisions and unauthenticated exposure. TCP listening is strictly opt-in with a high-entropy secret.

@@ -4,6 +4,8 @@ mod apply;
 mod builder;
 mod client_import;
 mod composition;
+mod fragments;
+pub use fragments::FragmentPreview;
 mod geodata;
 pub use composition::CompositionPreview;
 mod history;
