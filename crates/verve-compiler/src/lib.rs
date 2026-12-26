@@ -1,6 +1,7 @@
 //! Immutable layered configuration compilation pipeline (`CompilerStage`, YAML Merge, and `ScriptEngine`).
 
 mod authority;
+pub mod composition;
 mod inbounds;
 mod merge;
 mod model;

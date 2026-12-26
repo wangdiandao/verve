@@ -273,6 +273,10 @@ flowchart LR
 - **权威控制面、TUN 与 DNS 不变量（`RuntimeInjectionStage`）**：注入 `mixed-port` 与 `allow-lan` 时自动剥离冲突的旧监听端口（`port`、`socks-port`、`redir-port`、`tproxy-port` 及冲突 `bind-address`）；注入 `profile: { store-selected: true, store-fake-ip: true }` 保持重载后的 Fake-IP 缓存连续；启用 TUN 时强制保证 `auto-detect-interface: true`、默认 `tcp://any:53` DNS 劫持与 `dns.enable: true` 不变量，缺省 DNS 时以低延迟 IP DoT（`tls://223.5.5.5:853`）+ `https://doh.pub/dns-query` 与 `system` 引导解析兜底，并补齐 `use-hosts: true`、`use-system-hosts: true` 与 `ipv6-timeout: 100`（启用 IPv6 时）；精简 DNS 覆写采用深度合并语义（保留订阅自带的 `prefer-h3`、`cache-algorithm`、`proxy-server-nameserver`、`nameserver-policy` 等高级字段），默认 `respect-rules: false` 且 `fallback` 留空以降低常规解析延迟，仅在用户显式开启或填写时注入 `fallback-filter` 与 Windows NCSI/NTP/LAN `fake-ip-filter`。
 - **可诊断闭环**：任一阶段出错均返回结构化 `CompileDiagnostic { stage, line, col, message }` 与脚本控制台输出，直接投射至 `verve-editor` 行内高亮；内核维持旧配置在线不断网。`StageLog` 带有 `level`（`info` / `warning` / `error`），编辑器控制台据此高亮修正、被忽略的修改与被跳过的覆写。
 
+#### 组合选定节点
+
+进入覆写管线前，`verve-compiler` 可以从一份基础文档和其他原始配置中按顺序选取节点，生成候选配置。其他来源只提供被选中的节点定义。组成员以基础配置为准，按选择追加节点，规则、DNS、监听和提供者均沿用基础配置。每项选择记录来源 ID、原节点名、可选稳定别名和已有目标组，也可只选作拨号前置节点。导入节点的拨号引用只能指向同来源已选节点或内置出口。编译器将引用改写为最终名称并返回来源 ID 与原名映射。引用缺失或有歧义、来源重复、名称冲突或拨号成环时拒绝生成候选。组合过程不执行来源脚本。
+
 ### 5.3 内核适配与按需遥测 (`verve-kernel-mihomo` & `TelemetryHub`)
 
 - **默认本地管道控制面**：优先使用 Mihomo `external-controller-pipe`（Windows Named Pipe）或 `external-controller-unix`（Unix Domain Socket）进行 REST 与 WebSocket 通信，解耦重载超时（`DEFAULT_RELOAD_TIMEOUT`）并内置瞬态重试退避，避免本地端口冲突与未授权访问；仅在用户显式启用外部控制时监听 TCP 并强制高熵 Secret。
