@@ -375,21 +375,23 @@ proxies:
 
 profiles:
   sources:
+    provider: "Inline provider"
+    add_provider: "Add provider"
     title: "Node sources"
     source: "Source"
-    search: "Search nodes"
+    search: "Search nodes or providers"
     groups: "Destination groups"
     alias: "Alias"
     add: "Add node"
     preview: "Preview"
     edit: "Back to edit"
     reset: "Restore base profile"
-    empty: "No matching nodes"
+    empty: "No matches"
     dialer: "Dialer only"
     remove: "Remove %{name}"
-    more: "More nodes"
+    more: "More"
     node: "Select node"
-    selected: "Selected nodes"
+    selected: "Selected"
     reload: "Reload"
     duplicate: "Name already in use"
   history:

@@ -2,16 +2,19 @@
 use crate::{ConfigError, SyncableConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-/// One raw profile and its ordered node selection.
+/// A raw profile with ordered node and provider selections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSource {
     /// Stable profile identifier.
     pub profile_id: String,
     /// Nodes in append order.
     pub nodes: Vec<NodeSelection>,
+    /// Inline providers appended to destination groups via use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<NodeSelection>,
 }
 
-/// Explicit binding to a source node. Empty groups allow a dialer-only dependency.
+/// A node or inline provider binding. Only dialer nodes can omit destination groups.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSelection {
     /// Name in the original profile.
@@ -52,7 +55,7 @@ impl SyncableConfig {
                 if !ids.contains(id)
                     || !seen.insert(id)
                     || self.profile_node_sources.contains_key(id)
-                    || source.nodes.is_empty()
+                    || (source.nodes.is_empty() && source.providers.is_empty())
                 {
                     return Err(invalid("missing, repeated, empty or nested source"));
                 }

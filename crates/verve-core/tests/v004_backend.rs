@@ -617,22 +617,28 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
 
     use verve_compiler::composition::{NodeSelection, NodeSource};
     let bus = handle.bus();
+    let with_pool = |host: &str| {
+        format!(
+            "{}\nproxy-providers: {{pool: {{type: inline, payload: [{{name: Local, type: direct}}]}}}}\n",
+            minimal_profile_yaml(host)
+        )
+    };
     let base =
         "proxy-groups: [{name: Work, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,Work']";
     bus.import_local_profile("base", "Base", base, None)
         .await
         .unwrap();
-    bus.import_local_profile(
-        "other",
-        "Other",
-        minimal_profile_yaml("other.example"),
-        None,
-    )
-    .await
-    .unwrap();
+    bus.import_local_profile("other", "Other", with_pool("other.example"), None)
+        .await
+        .unwrap();
     bus.activate_profile("base").await.unwrap();
     let binding = NodeSource {
         profile_id: "other".into(),
+        providers: vec![NodeSelection {
+            name: "pool".into(),
+            alias: Some("shared-pool".into()),
+            groups: vec!["Work".into()],
+        }],
         nodes: vec![NodeSelection {
             name: "hk-01".into(),
             alias: Some("Imported".into()),
@@ -646,6 +652,7 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
         .await
         .unwrap();
     assert_eq!(review.origins()["Imported"].profile_id, "other");
+    assert_eq!(review.provider_origins()["shared-pool"].profile_id, "other");
     let active = || std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(!active().contains("Imported"));
     let file = handle
@@ -659,7 +666,7 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
         .file_name
         .clone();
     let source = dir.path().join("profiles").join(file);
-    std::fs::write(&source, minimal_profile_yaml("changed.example")).unwrap();
+    std::fs::write(&source, with_pool("changed.example")).unwrap();
     assert!(matches!(
         bus.apply_composition(review).await,
         Err(CoreError::PreviewExpired)
@@ -670,6 +677,7 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
         .unwrap();
     bus.apply_composition(review).await.unwrap();
     assert!(active().contains("Imported"));
+    assert!(active().contains("shared-pool"));
     assert!(!active().contains("changed.example"));
     assert!(bus.delete_profile("other").await.is_err());
     let mut nested = binding;
@@ -683,7 +691,10 @@ async fn composition_preview_checks_cache_and_protects_source_dependencies() {
         .unwrap()
         .load_syncable()
         .unwrap();
-    assert!(reload.profile_node_sources.contains_key("base"));
+    assert_eq!(
+        reload.profile_node_sources["base"][0].providers[0].name,
+        "pool"
+    );
     bus.apply_composition(bus.preview_composition("base", vec![]).await.unwrap())
         .await
         .unwrap();

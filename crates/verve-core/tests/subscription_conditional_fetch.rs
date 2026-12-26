@@ -1232,6 +1232,7 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
     };
     let binding = NodeSource {
         profile_id: id.clone(),
+        providers: vec![],
         nodes: vec![node],
     };
     bus.apply_composition(

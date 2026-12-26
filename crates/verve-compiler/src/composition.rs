@@ -14,6 +14,10 @@ pub struct NodeInventory {
     pub nodes: Vec<String>,
     /// Existing policy groups in source order.
     pub groups: Vec<String>,
+    /// Inline providers available for selection.
+    pub providers: Vec<String>,
+    /// Groups that automatically consume every provider.
+    pub all_provider_groups: Vec<String>,
 }
 
 /// Read only the identifiers needed by the selection UI.
@@ -28,8 +32,24 @@ pub fn inventory(id: &str, raw: &str) -> Result<NodeInventory, CompositionError>
             .collect()
     };
     Ok(NodeInventory {
+        all_provider_groups: doc
+            .get("proxy-groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|g| includes_providers(g))
+            .filter_map(entry_name)
+            .collect(),
         nodes: read("proxies"),
         groups: read("proxy-groups"),
+        providers: doc
+            .get("proxy-providers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("inline"))
+            .map(|(k, _)| k.clone())
+            .collect(),
     })
 }
 
@@ -39,6 +59,8 @@ pub struct Composition {
     pub yaml: String,
     /// Imported name to source binding.
     pub origins: BTreeMap<String, NodeOrigin>,
+    /// Final provider names and their original bindings.
+    pub provider_origins: BTreeMap<String, NodeOrigin>,
 }
 
 /// Original binding before aliasing.
@@ -79,6 +101,14 @@ pub enum CompositionError {
     /// A dialer chain is cyclic.
     #[error("dialer cycle at {0}")]
     Cycle(String),
+    /// Provider is unavailable or cannot be transferred independently.
+    #[error("invalid inline provider {name} in {profile}")]
+    InvalidProvider {
+        /// Source ID.
+        profile: String,
+        /// Source key.
+        name: String,
+    },
     /// Cannot encode the resulting document.
     #[error("cannot encode composition")]
     Encoding,
@@ -135,6 +165,14 @@ fn validate_chains(edges: &HashMap<String, String>) -> Result<(), CompositionErr
     Ok(())
 }
 
+fn includes_providers(group: &Value) -> bool {
+    ["include-all", "include-all-providers"].iter().any(|key| {
+        group.get(key).is_some_and(|v| {
+            v.as_bool() == Some(true) || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        })
+    })
+}
+
 struct Destination {
     index: usize,
     members: HashSet<String>,
@@ -162,6 +200,102 @@ fn append_member(
     Ok(())
 }
 
+fn append_providers(
+    base: &mut Map<String, Value>,
+    groups: &HashMap<String, Destination>,
+    source: &NodeSource,
+    doc: &mut Map<String, Value>,
+    origins: &mut BTreeMap<String, NodeOrigin>,
+) -> Result<(), CompositionError> {
+    let mut selected = HashSet::new();
+    for binding in &source.providers {
+        let invalid = || ErrorKind::InvalidProvider {
+            profile: source.profile_id.clone(),
+            name: binding.name.clone(),
+        };
+        let name = binding.alias.as_ref().unwrap_or(&binding.name);
+        if binding.name.trim().is_empty()
+            || name.trim() != name
+            || name.is_empty()
+            || name == "default"
+            || binding.groups.is_empty()
+            || !selected.insert(&binding.name)
+        {
+            return Err(invalid());
+        }
+        if groups.contains_key(name) {
+            return Err(ErrorKind::Conflict(name.clone()));
+        }
+        for (group, target) in groups {
+            if includes_providers(&base["proxy-groups"][target.index])
+                && !binding.groups.contains(group)
+            {
+                return Err(ErrorKind::InvalidGroup(group.clone()));
+            }
+        }
+        let definition = doc
+            .get_mut("proxy-providers")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.remove(&binding.name))
+            .ok_or_else(invalid)?;
+        let provider = definition.as_object().ok_or_else(invalid)?;
+        if provider.len() != 2 || provider.get("type").and_then(Value::as_str) != Some("inline") {
+            return Err(invalid());
+        }
+        let payload = provider
+            .get("payload")
+            .and_then(Value::as_array)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(invalid)?;
+        let mut members = HashSet::new();
+        for node in payload {
+            reserve(&mut members, &entry_name(node).ok_or_else(invalid)?)?;
+            if node
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                || node
+                    .get("dialer-proxy")
+                    .is_some_and(|v| !v.as_str().is_some_and(builtin))
+            {
+                return Err(invalid());
+            }
+        }
+        let dest = base
+            .entry("proxy-providers")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(invalid)?;
+        if dest.contains_key(name) {
+            return Err(ErrorKind::Conflict(name.clone()));
+        }
+        dest.insert(name.clone(), definition);
+        for group in &binding.groups {
+            let error = || ErrorKind::InvalidGroup(group.clone());
+            let index = groups.get(group).ok_or_else(error)?.index;
+            let list = base["proxy-groups"][index]
+                .as_object_mut()
+                .ok_or_else(error)?
+                .entry("use")
+                .or_insert_with(|| Value::Array(vec![]))
+                .as_array_mut()
+                .ok_or_else(error)?;
+            if list.iter().any(|v| v.as_str().is_none_or(|s| s == name)) {
+                return Err(error());
+            }
+            list.push(Value::String(name.clone()));
+        }
+        origins.insert(
+            name.clone(),
+            NodeOrigin {
+                profile_id: source.profile_id.clone(),
+                name: binding.name.clone(),
+            },
+        );
+    }
+    Ok(())
+}
+
 fn source_nodes(
     mut doc: Map<String, Value>,
     selected: &HashMap<&str, &str>,
@@ -182,7 +316,7 @@ fn source_nodes(
     Ok(available)
 }
 
-/// Append only explicitly selected nodes to a base profile, preserving base settings.
+/// Append selected nodes and inline providers while preserving base settings.
 ///
 /// The resolver supplies raw snapshots, never scripts or compiled compositions.
 /// No input is mutated and no candidate is returned on a binding failure.
@@ -219,16 +353,17 @@ pub fn compose_nodes<'a>(
     }
     let mut ids = HashSet::from([base_id]);
     let mut origins = BTreeMap::new();
+    let mut provider_origins = BTreeMap::new();
     for source in sources {
         let id = source.profile_id.as_str();
         if !ids.insert(id) {
             return Err(ErrorKind::DuplicateProfile(id.into()));
         }
-        if id.trim().is_empty() || source.nodes.is_empty() {
+        if id.trim().is_empty() || (source.nodes.is_empty() && source.providers.is_empty()) {
             return Err(ErrorKind::InvalidProfile(id.into()));
         }
         let raw = resolve(id).ok_or_else(|| ErrorKind::MissingProfile(id.into()))?;
-        let doc = parse(id, raw)?;
+        let mut doc = parse(id, raw)?;
         let mut selected = HashMap::new();
         for node in &source.nodes {
             let name = node.alias.as_deref().unwrap_or(&node.name);
@@ -240,6 +375,7 @@ pub fn compose_nodes<'a>(
                 return Err(ErrorKind::Conflict(node.name.clone()));
             }
         }
+        append_providers(&mut base, &groups, source, &mut doc, &mut provider_origins)?;
         let mut available = source_nodes(doc, &selected)?;
         let mut edges = HashMap::new();
         let missing = |name: &str| ErrorKind::MissingNode {
@@ -284,5 +420,6 @@ pub fn compose_nodes<'a>(
     Ok(Composition {
         yaml: serde_yaml_ng::to_string(&base).map_err(|_| ErrorKind::Encoding)?,
         origins,
+        provider_origins,
     })
 }

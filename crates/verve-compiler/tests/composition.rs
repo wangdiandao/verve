@@ -24,6 +24,7 @@ script: {code: ignored}
 fn source(id: &str) -> NodeSource {
     NodeSource {
         profile_id: id.into(),
+        providers: vec![],
         nodes: vec![
             NodeSelection {
                 name: "leaf".into(),
@@ -124,4 +125,93 @@ fn parse_errors_do_not_embed_subscription_secrets() {
     .err()
     .unwrap();
     assert_eq!(err, CompositionError::InvalidProfile("a".into()));
+}
+
+const INLINE: &str = "proxy-providers: {pool: {type: inline, payload: [{name: Local, type: direct}]}, file: {type: file, path: secret.yaml}}";
+
+fn provider_source() -> NodeSource {
+    NodeSource {
+        profile_id: "other".into(),
+        nodes: vec![],
+        providers: vec![NodeSelection {
+            name: "pool".into(),
+            alias: Some("office".into()),
+            groups: vec!["Work".into()],
+        }],
+    }
+}
+
+#[test]
+fn inline_provider_preserves_base_members_and_provenance() {
+    assert_eq!(inventory("other", INLINE).unwrap().providers, ["pool"]);
+    let out = compose_nodes("base", BASE, &[provider_source()], |_| Some(INLINE)).unwrap();
+    let mut expected: Value = serde_yaml_ng::from_str(BASE).unwrap();
+    expected["proxy-providers"] =
+        json!({"office":{"type":"inline","payload":[{"name":"Local","type":"direct"}]}});
+    expected["proxy-groups"][0]["use"] = json!(["office"]);
+    assert_eq!(
+        serde_yaml_ng::from_str::<Value>(&out.yaml).unwrap(),
+        expected
+    );
+    assert_eq!(out.provider_origins["office"].name, "pool");
+    assert!(out.origins.is_empty());
+}
+
+#[test]
+fn rejects_nonportable_missing_or_ambiguous_providers() {
+    for definition in [
+        "{}",
+        "{type: file, path: private.yaml}",
+        "{type: http, url: secret}",
+        "{type: inline, payload: []}",
+        "{type: inline, payload: [{name: A, type: direct}], path: private.yaml}",
+        "{type: inline, payload: [{name: A, type: direct, dialer-proxy: other}]}",
+        "{type: inline, payload: [{name: A, type: direct}, {name: A, type: direct}]}",
+    ] {
+        let raw = format!("proxy-providers: {{pool: {definition}}}");
+        assert!(compose_nodes("base", BASE, &[provider_source()], |_| Some(&raw)).is_err());
+    }
+    let mut src = provider_source();
+    for groups in [
+        vec![],
+        vec!["Missing".into()],
+        vec!["Work".into(), "Work".into()],
+    ] {
+        src.providers[0].groups = groups;
+        assert!(compose_nodes("base", BASE, std::slice::from_ref(&src), |_| Some(INLINE)).is_err());
+    }
+    let mut src = provider_source();
+    src.providers.push(src.providers[0].clone());
+    assert!(compose_nodes("base", BASE, &[src], |_| Some(INLINE)).is_err());
+    let base = format!("{BASE}\nproxy-providers: {{office: {{type: inline, payload: []}}}}");
+    assert!(compose_nodes("base", &base, &[provider_source()], |_| Some(INLINE)).is_err());
+}
+
+#[test]
+fn legacy_node_sources_keep_their_serialized_shape() {
+    let raw =
+        json!({"profile_id":"other","nodes":[{"name":"node","groups":["Work"],"alias":null}]});
+    let src: NodeSource = serde_json::from_value(raw.clone()).unwrap();
+    assert!(src.providers.is_empty());
+    assert_eq!(serde_json::to_value(src).unwrap(), raw);
+}
+
+#[test]
+fn provider_scope_must_cover_automatic_groups() {
+    let base = BASE.replace(
+        "proxy-groups:",
+        "proxy-groups:\n  - {name: All, type: select, include-all-providers: true}",
+    );
+    assert_eq!(
+        inventory("base", &base).unwrap().all_provider_groups,
+        ["All"]
+    );
+    let mut src = provider_source();
+    assert!(
+        matches!(compose_nodes("base",&base,std::slice::from_ref(&src),|_|Some(INLINE)),Err(CompositionError::InvalidGroup(group)) if group=="All")
+    );
+    src.providers[0].groups.push("All".into());
+    assert!(compose_nodes("base", &base, std::slice::from_ref(&src), |_| Some(INLINE)).is_ok());
+    src.providers[0].alias = Some("Work".into());
+    assert!(compose_nodes("base", &base, &[src], |_| Some(INLINE)).is_err());
 }
