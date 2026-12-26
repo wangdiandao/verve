@@ -1,5 +1,9 @@
 //! Parser for FlClash (v0.8.x JSON and v0.9.x+ SQLite live directory / `backup.zip`).
 
+mod composition;
+
+pub(super) use composition::{Composition, describe_compositions};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::types::ValueRef;
@@ -30,6 +34,7 @@ const FLCLASH_HOTKEY_ACTIONS: [(&str, HotkeyTarget); 3] = [
 pub(super) fn read_plan(
     client: ImportClient,
     ctx: &mut ReadContext<'_>,
+    compositions: &mut Vec<Composition>,
 ) -> Result<ClientImportPlan, CoreError> {
     if client != ImportClient::FlClash {
         return Err(CoreError::InvalidInput(format!(
@@ -45,8 +50,13 @@ pub(super) fn read_plan(
     let current_profile_id = config_obj.and_then(|cfg| json_id_string(cfg.get("currentProfileId")));
 
     if ctx.reader.exists("database.sqlite") {
-        let loaded_sqlite =
-            load_v1_sqlite_profiles(ctx, config_obj, current_profile_id.as_deref(), &mut plan);
+        let loaded_sqlite = load_v1_sqlite_profiles(
+            ctx,
+            config_obj,
+            current_profile_id.as_deref(),
+            &mut plan,
+            compositions,
+        );
         if !loaded_sqlite
             && let Some(cfg) = config_obj
             && cfg.get("profiles").is_some()
@@ -433,14 +443,12 @@ struct SqliteProfileRow {
     auto_update_duration_millis: Option<u64>,
     subscription_info: Option<String>,
     auto_update: bool,
-    order: i64,
 }
 
 struct SqliteRuleRow {
     id: i64,
     profile_id: Option<i64>,
     formatted: String,
-    order: i64,
 }
 
 fn load_v1_sqlite_profiles(
@@ -448,6 +456,7 @@ fn load_v1_sqlite_profiles(
     config_obj: Option<&JsonMap<String, JsonValue>>,
     current_profile_id: Option<&str>,
     plan: &mut ClientImportPlan,
+    compositions: &mut Vec<Composition>,
 ) -> bool {
     let Some(extracted) = ctx.extract_file("database.sqlite") else {
         return false;
@@ -467,8 +476,6 @@ fn load_v1_sqlite_profiles(
     let disabled_rules = read_sqlite_disabled_rules(&conn);
     let rule_rows = read_sqlite_rules(&conn);
     let profile_rows = read_sqlite_profiles(&conn);
-    drop(conn);
-    drop(extracted);
 
     // Load script bodies from `scripts/<id>.js`.
     let mut scripts_by_id: HashMap<i64, String> = HashMap::new();
@@ -516,7 +523,7 @@ fn load_v1_sqlite_profiles(
 
     let mut existing = ctx.existing_profiles();
 
-    for row in profile_rows {
+    for row in &profile_rows {
         let id_str = row.id.to_string();
         let name = row
             .label
@@ -527,11 +534,6 @@ fn load_v1_sqlite_profiles(
             .unwrap_or_else(|| format!("Profile {id_str}"));
 
         if row.kind.eq_ignore_ascii_case("custom") {
-            ctx.notes.push(ClientImportNote::PartialMapping {
-                detail: format!(
-                    "FlClash custom profile `{name}` uses internal SQLite composition and was skipped"
-                ),
-            });
             continue;
         }
 
@@ -655,6 +657,7 @@ fn load_v1_sqlite_profiles(
         });
     }
 
+    *compositions = composition::read(&conn, &profile_rows);
     true
 }
 
@@ -720,7 +723,7 @@ fn read_sqlite_rules(conn: &rusqlite::Connection) -> Vec<SqliteRuleRow> {
         }
     };
     let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM rules",
+        "SELECT id, {}, {}, {}, {}, {}, {} FROM rules ORDER BY {} NULLS LAST, id",
         col_or_null("profile_id"),
         col_or_null("rule_action"),
         col_or_null("content"),
@@ -737,12 +740,14 @@ fn read_sqlite_rules(conn: &rusqlite::Connection) -> Vec<SqliteRuleRow> {
         let profile_id: Option<i64> = row.get(1)?;
         let action: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
         let content: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+        // Drift stores RuleAction enum names (DOMAIN_SUFFIX), while Mihomo
+        // expects their values (DOMAIN-SUFFIX). Older exports use values.
+        let action = action.replace('_', "-");
         let target: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
         let provider: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
         let no_resolve = row_bool(row, 6).unwrap_or(false);
-        let order: i64 = row.get::<_, Option<i64>>(7)?.unwrap_or(id);
         Ok((
-            id, profile_id, action, content, target, provider, no_resolve, order,
+            id, profile_id, action, content, target, provider, no_resolve,
         ))
     }) else {
         return Vec::new();
@@ -750,7 +755,7 @@ fn read_sqlite_rules(conn: &rusqlite::Connection) -> Vec<SqliteRuleRow> {
 
     let mut out = Vec::new();
     for item in rows.flatten() {
-        let (id, profile_id, action, content, target, provider, no_resolve, order) = item;
+        let (id, profile_id, action, content, target, provider, no_resolve) = item;
         if let Some(formatted) =
             format_flclash_rule(&action, &content, &target, &provider, no_resolve)
         {
@@ -758,11 +763,9 @@ fn read_sqlite_rules(conn: &rusqlite::Connection) -> Vec<SqliteRuleRow> {
                 id,
                 profile_id,
                 formatted,
-                order,
             });
         }
     }
-    out.sort_by_key(|r| (r.order, r.id));
     out
 }
 
@@ -779,7 +782,7 @@ fn read_sqlite_profiles(conn: &rusqlite::Connection) -> Vec<SqliteProfileRow> {
         }
     };
     let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM profiles",
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM profiles ORDER BY {} NULLS LAST, id",
         col_or_null("type"),
         col_or_null("label"),
         col_or_null("url"),
@@ -809,7 +812,6 @@ fn read_sqlite_profiles(conn: &rusqlite::Connection) -> Vec<SqliteProfileRow> {
             .and_then(|v| u64::try_from(v).ok());
         let subscription_info: Option<String> = row.get(8)?;
         let auto_update = row_bool(row, 9).unwrap_or(true);
-        let order: i64 = row.get::<_, Option<i64>>(10)?.unwrap_or(id);
         Ok(SqliteProfileRow {
             id,
             kind,
@@ -821,15 +823,12 @@ fn read_sqlite_profiles(conn: &rusqlite::Connection) -> Vec<SqliteProfileRow> {
             auto_update_duration_millis,
             subscription_info,
             auto_update,
-            order,
         })
     }) else {
         return Vec::new();
     };
 
-    let mut out: Vec<SqliteProfileRow> = rows.flatten().collect();
-    out.sort_by_key(|p| (p.order, p.id));
-    out
+    rows.flatten().collect()
 }
 
 fn row_bool(row: &rusqlite::Row<'_>, idx: usize) -> Option<bool> {

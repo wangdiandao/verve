@@ -641,18 +641,23 @@ pub fn read_client_import_plan(
         existing_profile_yaml,
         notes: Vec::new(),
     };
+    let mut compositions = Vec::new();
     let mut plan = match client {
         ImportClient::ClashVergeRev | ImportClient::ClashNyanpasu | ImportClient::ClashVerge => {
             verge::read_plan(client, &mut ctx)?
         }
         ImportClient::ClashParty | ImportClient::Sparkle => party::read_plan(client, &mut ctx)?,
         ImportClient::ClashForWindows => cfw::read_plan(client, &mut ctx)?,
-        ImportClient::FlClash => flclash::read_plan(client, &mut ctx)?,
+        ImportClient::FlClash => flclash::read_plan(client, &mut ctx, &mut compositions)?,
         ImportClient::ClashMi => clash_mi::read_plan(client, &mut ctx)?,
         ImportClient::GuiForClash => gui_for_clash::read_plan(client, &mut ctx)?,
     };
     plan.notes.extend(std::mem::take(&mut ctx.notes));
     finalize_client_import_plan(&mut plan);
+    // Cached YAML validation and deduplication can change which sources survive.
+    if !compositions.is_empty() {
+        flclash::describe_compositions(compositions, &plan.profiles, &mut plan.notes);
+    }
     Ok(plan)
 }
 
