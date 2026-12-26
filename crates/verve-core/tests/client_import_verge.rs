@@ -289,6 +289,51 @@ fn snapshot_of_cvr_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[tokio::test]
+async fn profile_selection_omits_remote_refreshes_and_bound_overrides() {
+    let cvr = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    write_cvr_fixture(cvr.path(), free_port());
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus();
+    let plan = bus
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
+        .await
+        .unwrap();
+    assert!(plan.profiles[0].merge_yaml.is_some() && plan.profiles[0].script.is_some());
+    assert!(plan.profiles[1].yaml.is_none());
+    let subset = plan.select_profiles(&BTreeSet::from([2]));
+    assert_eq!(subset.profiles.len(), 1);
+    assert!(!subset.notes.iter().any(|n| matches!(
+        n,
+        ClientImportNote::RemoteProfileNeedsRefresh { .. }
+            | ClientImportNote::SequencesConverted { .. }
+    )));
+    let report = bus
+        .apply_client_import(subset, BTreeSet::from([ClientImportPart::Profiles]))
+        .await
+        .unwrap();
+    assert!(report.failed.is_empty());
+    assert_eq!(report.imported_profiles, ["Local C"]);
+    assert!(report.refreshing_profile_ids.is_empty());
+    let cfg = &handle.snapshot().settings.syncable;
+    assert_eq!(cfg.profiles.len(), 1);
+    assert_eq!(cfg.profiles[0].name, "Local C");
+    assert_eq!(
+        std::fs::read_dir(data.path().join("profiles"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(data.path().join("overrides"))
+            .unwrap()
+            .count(),
+        0
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
     let cvr = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

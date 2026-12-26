@@ -13,7 +13,7 @@ mod gui_for_clash;
 mod party;
 mod verge;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -601,6 +601,66 @@ impl ClientImportPlan {
             preferences: None,
             notes: Vec::new(),
         }
+    }
+
+    /// Project source notes onto a selection indexed by the original scan order.
+    /// Only note metadata is copied. The plan retains the original YAML and scripts.
+    pub fn selected_profile_notes(&self, selected: &BTreeSet<usize>) -> Vec<ClientImportNote> {
+        let mut notes = self.notes.clone();
+        if selected.len() == self.profiles.len()
+            && selected.last().is_none_or(|i| *i < self.profiles.len())
+        {
+            return notes;
+        }
+        let profiles = selected
+            .iter()
+            .filter_map(|i| self.profiles.get(*i))
+            .collect::<Vec<_>>();
+        let names: HashSet<_> = profiles.iter().map(|p| p.name.as_str()).collect();
+        let mut sources = HashSet::new();
+        if self.client == ImportClient::FlClash {
+            sources.extend(
+                profiles
+                    .iter()
+                    .filter_map(|p| p.source_id.parse::<i64>().ok()),
+            );
+        }
+        notes.retain_mut(|note| match note {
+            ClientImportNote::FlClashCompositionSkipped { references, .. } => {
+                for reference in references {
+                    if let FlClashReference::Entry { source, .. } = reference
+                        && let FlClashSource::Standalone(id) | FlClashSource::NeedsRefresh(id) =
+                            *source
+                        && !sources.contains(&id)
+                    {
+                        *source = FlClashSource::Excluded(id);
+                    }
+                }
+                true
+            }
+            ClientImportNote::SequencesConverted { name }
+                if name == "Global" && self.global_merge.is_some() =>
+            {
+                true
+            }
+            ClientImportNote::RemoteProfileNeedsRefresh { name }
+            | ClientImportNote::SequencesConverted { name }
+            | ClientImportNote::AcceptInvalidCertsEnabled { name } => names.contains(name.as_str()),
+            _ => true,
+        });
+        notes
+    }
+
+    /// Consume the scan in source order, dropping unselected YAML and per-profile overrides.
+    pub fn select_profiles(mut self, selected: &BTreeSet<usize>) -> Self {
+        self.notes = self.selected_profile_notes(selected);
+        let mut index = 0;
+        self.profiles.retain(|_| {
+            let keep = selected.contains(&index);
+            index += 1;
+            keep
+        });
+        self
     }
 
     /// Parts this plan has something to import for, in apply order.
