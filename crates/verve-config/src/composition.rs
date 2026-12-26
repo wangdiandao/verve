@@ -12,6 +12,9 @@ pub struct NodeSource {
     /// Inline providers appended to destination groups via use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<NodeSelection>,
+    /// Expose the raw proxy list under a stable provider name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_nodes: Option<NodeSelection>,
 }
 
 /// A node or inline provider binding. Only dialer nodes can omit destination groups.
@@ -23,6 +26,13 @@ pub struct NodeSelection {
     pub alias: Option<String>,
     /// Existing base groups to extend.
     pub groups: Vec<String>,
+}
+
+impl NodeSource {
+    /// Whether this source contributes no bindings.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.providers.is_empty() && self.all_nodes.is_none()
+    }
 }
 
 impl SyncableConfig {
@@ -55,7 +65,7 @@ impl SyncableConfig {
                 if !ids.contains(id)
                     || !seen.insert(id)
                     || self.profile_node_sources.contains_key(id)
-                    || (source.nodes.is_empty() && source.providers.is_empty())
+                    || source.is_empty()
                 {
                     return Err(invalid("missing, repeated, empty or nested source"));
                 }

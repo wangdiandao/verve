@@ -21,23 +21,46 @@ const PAGE: usize = 32;
 enum Kind {
     Node,
     Provider,
+    All,
 }
 impl Kind {
     fn entries(self, s: &NodeSource) -> &[NodeSelection] {
         match self {
             Self::Node => &s.nodes,
             Self::Provider => &s.providers,
+            Self::All => s.all_nodes.as_slice(),
         }
     }
-    fn entries_mut(self, s: &mut NodeSource) -> &mut Vec<NodeSelection> {
-        match self {
+    fn upsert(self, s: &mut NodeSource, node: NodeSelection) {
+        let entries = match self {
             Self::Node => &mut s.nodes,
             Self::Provider => &mut s.providers,
+            Self::All => {
+                s.all_nodes = Some(node);
+                return;
+            }
+        };
+        if let Some(current) = entries.iter_mut().find(|n| n.name == node.name) {
+            *current = node;
+        } else {
+            entries.push(node);
+        }
+    }
+    fn remove(self, s: &mut NodeSource, index: usize) {
+        match self {
+            Self::Node => {
+                s.nodes.remove(index);
+            }
+            Self::Provider => {
+                s.providers.remove(index);
+            }
+            Self::All => s.all_nodes = None,
         }
     }
     fn label(self, name: &str) -> String {
         match self {
             Self::Node => name.into(),
+            Self::All => format!("{} · {name}", t!("profiles.sources.all_nodes")),
             Self::Provider => format!("{} · {name}", t!("profiles.sources.provider")),
         }
     }
@@ -176,7 +199,7 @@ impl SourceSheet {
             alias: None,
             groups: vec![],
         });
-        if kind == Kind::Provider
+        if kind != Kind::Node
             && let Some(base) = &self.base_inventory
         {
             for group in &base.all_provider_groups {
@@ -196,7 +219,7 @@ impl SourceSheet {
         let Some((kind, mut node)) = self.selected.clone() else {
             return;
         };
-        if kind == Kind::Provider && node.groups.is_empty() {
+        if kind != Kind::Node && node.groups.is_empty() {
             return;
         }
         let alias = self.alias.read(cx).value().to_string();
@@ -204,14 +227,19 @@ impl SourceSheet {
         let name = node.alias.as_ref().unwrap_or(&node.name);
         if self.base_inventory.as_ref().is_some_and(|b| match kind {
             Kind::Node => b.nodes.contains(name) || b.groups.contains(name),
-            Kind::Provider => {
+            Kind::Provider | Kind::All => {
                 b.providers.contains(name) || b.groups.contains(name) || name == "default"
             }
         }) || self.draft.iter().any(|s| {
-            kind.entries(s).iter().any(|n| {
-                (s.profile_id != self.source || n.name != node.name)
-                    && n.alias.as_ref().unwrap_or(&n.name) == name
-            })
+            [Kind::Node, Kind::Provider, Kind::All]
+                .into_iter()
+                .filter(|k| (*k == Kind::Node) == (kind == Kind::Node))
+                .any(|k| {
+                    k.entries(s).iter().any(|n| {
+                        (s.profile_id != self.source || k != kind || n.name != node.name)
+                            && n.alias.as_ref().unwrap_or(&n.name) == name
+                    })
+                })
         }) {
             self.commands
                 .notify_error(t!("profiles.sources.duplicate").into_owned());
@@ -224,17 +252,13 @@ impl SourceSheet {
             .unwrap_or_else(|| {
                 self.draft.push(NodeSource {
                     profile_id: self.source.clone(),
+                    all_nodes: None,
                     nodes: vec![],
                     providers: vec![],
                 });
                 self.draft.len() - 1
             });
-        let entries = kind.entries_mut(&mut self.draft[pos]);
-        if let Some(current) = entries.iter_mut().find(|n| n.name == node.name) {
-            *current = node;
-        } else {
-            entries.push(node);
-        }
+        kind.upsert(&mut self.draft[pos], node);
         self.selected = None;
         cx.notify();
     }
@@ -317,7 +341,7 @@ impl SourceSheet {
                             .tonal(true)
                             .selected(node.groups.contains(&name))
                             .disabled(
-                                *kind == Kind::Provider && base.all_provider_groups.contains(&name),
+                                *kind != Kind::Node && base.all_provider_groups.contains(&name),
                             )
                             .on_change(move |_, _, cx| {
                                 let _ = weak.update(cx, |this, cx| {
@@ -367,13 +391,13 @@ impl SourceSheet {
                             "source-add",
                             if updating {
                                 t!("common.save").into_owned()
-                            } else if *kind == Kind::Provider {
+                            } else if *kind != Kind::Node {
                                 t!("profiles.sources.add_provider").into_owned()
                             } else {
                                 t!("profiles.sources.add").into_owned()
                             },
                         )
-                        .disabled(*kind == Kind::Provider && node.groups.is_empty())
+                        .disabled(*kind != Kind::Node && node.groups.is_empty())
                         .leading_icon(symbol_icon(Symbol::CHECK))
                         .on_activate(move |_, cx| {
                             let _ = weak.update(cx, |this, cx| this.add(cx));
@@ -392,12 +416,27 @@ impl SourceSheet {
             let query = self.search.read(cx).value().trim().to_lowercase();
             let mut choices = div().flex().flex_wrap().gap(px(6.));
             let mut count = 0;
-            for (idx, (kind, name)) in nodes
-                .nodes
+            let whole_name = self
+                .draft
                 .iter()
-                .map(|n| (Kind::Node, n))
+                .find(|s| s.profile_id == self.source)
+                .and_then(|s| s.all_nodes.as_ref())
+                .map(|n| &n.name)
+                .or_else(|| {
+                    self.options
+                        .iter()
+                        .find(|(id, _)| id == &self.source)
+                        .map(|(_, label)| label)
+                })
+                .unwrap_or(&self.source);
+            for (idx, (kind, name)) in (!nodes.nodes.is_empty())
+                .then_some((Kind::All, whole_name))
+                .into_iter()
+                .chain(nodes.nodes.iter().map(|n| (Kind::Node, n)))
                 .chain(nodes.providers.iter().map(|n| (Kind::Provider, n)))
-                .filter(|(_, n)| query.is_empty() || n.to_lowercase().contains(&query))
+                .filter(|(kind, n)| {
+                    query.is_empty() || kind.label(n).to_lowercase().contains(&query)
+                })
                 .take(self.limit + 1)
                 .enumerate()
             {
@@ -473,7 +512,7 @@ impl Render for SourceSheet {
                     .find(|(id, _)| id == &s.profile_id)
                     .map(|(_, name)| name)
                     .unwrap_or(&s.profile_id);
-                for (row_index, (kind, j, node)) in [Kind::Node, Kind::Provider]
+                for (row_index, (kind, j, node)) in [Kind::Node, Kind::Provider, Kind::All]
                     .into_iter()
                     .flat_map(|kind| {
                         kind.entries(s)
@@ -489,7 +528,9 @@ impl Render for SourceSheet {
                     } else {
                         node.groups.join(" · ")
                     };
-                    let label = if name == &node.name {
+                    let label = if source == name && kind == Kind::All {
+                        name.clone()
+                    } else if name == &node.name || kind == Kind::All {
                         format!("{source} · {name}")
                     } else {
                         format!("{source} · {} → {name}", node.name)
@@ -528,10 +569,8 @@ impl Render for SourceSheet {
                                     {
                                         return;
                                     }
-                                    kind.entries_mut(&mut this.draft[i]).remove(j);
-                                    if this.draft[i].nodes.is_empty()
-                                        && this.draft[i].providers.is_empty()
-                                    {
+                                    kind.remove(&mut this.draft[i], j);
+                                    if this.draft[i].is_empty() {
                                         this.draft.remove(i);
                                     }
                                     cx.notify();
