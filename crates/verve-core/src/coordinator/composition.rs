@@ -175,18 +175,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let report = self
             .run_compile_report_blocking(yaml, inputs.2.clone())
             .await?;
-        if let Some(diag) = report.diagnostics.first() {
-            return Err(CoreError::Compile(diag.clone()));
-        }
-        if let Some(yaml) = report.yaml.as_deref()
-            && let Err(errors) = self.run_preflight_dry_run(yaml).await
-        {
-            return Err(errors
-                .into_iter()
-                .next()
-                .map(CoreError::Compile)
-                .unwrap_or(CoreError::PreviewExpired));
-        }
+        self.check_profile_candidate(&report).await?;
         Ok(CompositionPreview {
             inputs,
             sources,
@@ -219,20 +208,50 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if self.sources(&cfg, id)? != c.sources {
             return Err(CoreError::PreviewExpired);
         }
-        let active = self.syncable.active_profile_id.as_ref() == Some(id);
-        if active
-            && let Err(err) = self
-                .apply_refreshed_profile(id, Some(c.report), &c.inputs.1)
-                .await
-        {
-            self.compile_reload_and_refresh_active(id, None).await?;
-            return Err(err);
+        let prepared = (self.syncable.active_profile_id.as_ref() == Some(id))
+            .then_some((c.inputs.1, c.report));
+        self.commit_profile_settings(cfg, prepared).await
+    }
+
+    pub(super) async fn check_profile_candidate(
+        &mut self,
+        report: &CompileReport,
+    ) -> Result<(), CoreError> {
+        if let Some(diag) = report.diagnostics.first() {
+            return Err(CoreError::Compile(diag.clone()));
         }
-        if let Err(error) = self.config_manager.save_syncable(&cfg) {
-            if active {
+        if let Some(yaml) = report.yaml.as_deref()
+            && let Err(errors) = self.run_preflight_dry_run(yaml).await
+        {
+            return Err(errors
+                .into_iter()
+                .next()
+                .map(CoreError::Compile)
+                .unwrap_or(CoreError::PreviewExpired));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn commit_profile_settings(
+        &mut self,
+        cfg: SyncableConfig,
+        prepared: Option<(String, CompileReport)>,
+    ) -> Result<(), CoreError> {
+        if let Some((raw, report)) = prepared {
+            let id = cfg
+                .active_profile_id
+                .as_deref()
+                .ok_or(CoreError::PreviewExpired)?;
+            if let Err(err) = self.apply_refreshed_profile(id, Some(report), &raw).await {
                 self.compile_reload_and_refresh_active(id, None).await?;
+                return Err(err);
             }
-            return Err(error.into());
+            if let Err(error) = self.config_manager.save_syncable(&cfg) {
+                self.compile_reload_and_refresh_active(id, None).await?;
+                return Err(error.into());
+            }
+        } else {
+            self.config_manager.save_syncable(&cfg)?;
         }
         self.syncable = cfg;
         self.snapshots

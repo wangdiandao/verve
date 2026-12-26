@@ -193,6 +193,7 @@ fn syncable_and_local_configs_round_trip() {
             },
         ],
         profile_node_sources: BTreeMap::new(),
+        rule_library: Default::default(),
         profile_web_page_urls: BTreeMap::from([(
             "prof-remote".into(),
             "https://example.com/dashboard".into(),

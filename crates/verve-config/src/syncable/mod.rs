@@ -182,6 +182,12 @@ pub struct SyncableConfig {
     /// Declarative quick rules prepended ahead of profile rules.
     #[serde(flatten, with = "quick_rules")]
     pub quick_rules: Vec<QuickRule>,
+    /// Reusable routing rules and profile bindings.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::rule_library::RuleLibrary::is_empty"
+    )]
+    pub rule_library: crate::rule_library::RuleLibrary,
     /// UI color theme preference (`"system"`, `"light"`, or `"dark"`).
     pub theme_mode: String,
     /// Optional Material 3 dynamic-color seed color encoded as ARGB (`0xFFRRGGBB`).
@@ -247,6 +253,7 @@ impl Default for SyncableConfig {
             global_merge_enabled: false,
             global_script_enabled: false,
             quick_rules: Vec::new(),
+            rule_library: Default::default(),
             theme_mode: "system".into(),
             theme_seed_color: None,
             locale: "zh-CN".into(),
@@ -415,6 +422,7 @@ impl SyncableConfig {
     /// Normalizes canonical string fields and validates invariants.
     pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
         self.validate_node_sources()?;
+        self.rule_library.normalize(&self.profiles)?;
         self.schema_version = CURRENT_SYNCABLE_SCHEMA_VERSION;
         self.proxy_mode = normalize_proxy_mode(&self.proxy_mode)?;
         if self.mixed_port == 0 {
