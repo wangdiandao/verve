@@ -1034,6 +1034,24 @@ impl CommandDispatcher {
         .await
     }
 
+    pub(crate) async fn preview_rule_library(
+        &self,
+        library: verve_core::config::rule_library::RuleLibrary,
+    ) -> Result<verve_core::FragmentPreview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.preview_rule_library(library).await })
+            .await
+    }
+
+    pub(crate) async fn apply_rule_library(
+        &self,
+        preview: verve_core::FragmentPreview,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.apply_rule_library(preview).await })
+            .await
+    }
+
     /// Edit one rule in its selected scope.
     pub async fn request_edit_quick_rule(
         &self,

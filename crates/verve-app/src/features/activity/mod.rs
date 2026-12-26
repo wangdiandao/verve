@@ -3,6 +3,7 @@
 //! virtualized data surfaces, contextual bottom [`verve_ui_kit::FloatingActionDock`], and floating side sheets.
 
 pub mod connections;
+mod fragments;
 pub mod logs;
 pub mod quick_rules_manage_sheet;
 pub mod rules;

@@ -233,6 +233,10 @@ The sanitized diagnostic summary pairs requested and observed states for System 
 
 Open Node sources from the profile card to review bindings. Choose a source, search its nodes, select destination groups and optionally set an alias. Dialer-only nodes need no group. Preview the final names and groups, return to edit or confirm to apply. Confirming the removal of the last binding restores the base profile.
 
+### Rule fragments
+
+Open fragments from the Rules dock in Activity. Select a profile to pause, reorder or unlink its references. The editor assigns a named fragment to multiple profiles. Deleting a fragment removes all its references. Preview lists profiles whose effective rules change. Returning to edit retains the draft until confirmation.
+
 ### Subscription update preview
 
 Choose **Preview update** from a remote profile’s overflow menu. The sheet lists affected selections first, followed by changes to compiled proxies, groups, rules and DNS. Apply requires a completed preview. Dismissing discards the candidate. Direct, batch and scheduled refreshes keep their existing behavior.

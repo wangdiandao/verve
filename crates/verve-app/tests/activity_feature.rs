@@ -1257,6 +1257,10 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     // 2. Quick Rules Management Sheet: view, add (manual + MATCH), and delete
     let manage_sheet = cx
         .update_window(window, |_, window, cx| {
+            activity_view.update(cx, |v, cx| v.open_fragments(window, cx));
+            assert!(shell_entity.read(cx).sheet_host().read(cx).is_open(cx));
+            let _ = window.draw(cx);
+
             // Verify ActivityView opens QuickRulesManageSheet into ShellHandle's SideSheetHost
             let view_sheet =
                 activity_view.update(cx, |v, cx| v.open_quick_rules_manage_sheet(window, cx));
