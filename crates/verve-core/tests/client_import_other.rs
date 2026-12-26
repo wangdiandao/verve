@@ -499,6 +499,36 @@ fn flclash_custom_sources_follow_group_order_and_stay_separate() {
         plan.notes
     );
     assert!(!format!("{:?}", plan.notes).contains("secret"));
+    let selected = BTreeSet::from([plan
+        .profiles
+        .iter()
+        .position(|p| p.source_id == "1")
+        .unwrap()]);
+    let mut plan = plan;
+    let global = ClientImportNote::SequencesConverted {
+        name: "Global".into(),
+    };
+    plan.global_merge = Some("rules: []".into());
+    plan.notes.push(global.clone());
+    let projected = plan.selected_profile_notes(&selected);
+    assert!(projected.contains(&global));
+    let expected = ClientImportNote::FlClashCompositionSkipped {
+        profile: Some(17),
+        references: vec![
+            entry(11, 1, S::Excluded(2)),
+            entry(11, 2, S::Standalone(1)),
+            entry(10, 1, S::Ambiguous),
+            entry(10, 2, S::Excluded(5)),
+            entry(10, 3, S::Missing),
+            R::UnreadableGroup(12),
+        ],
+    };
+    assert!(projected.contains(&expected));
+    assert_eq!(
+        plan.selected_profile_notes(&(0..plan.profiles.len()).collect()),
+        plan.notes
+    );
+    assert_eq!(plan.select_profiles(&selected).notes, projected);
 }
 
 #[test]

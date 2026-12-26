@@ -79,7 +79,7 @@ Verve can import profiles, overrides, DNS, network settings, and preferences fro
 
 1. Open **Settings → Data & Maintenance → Import from Other Clients** and pick your client from the **Choose Client** dropdown on the right. Clients found at their default path show a **Detected** badge.
 2. Check the pre-filled path, use **Choose Folder...** for a custom or portable directory, or use **Choose Zip...** for a `.zip` backup archive (**FlClash** `backup.zip` and **Clash Mi** `*.backup.zip`).
-3. Review the detected parts (**Profiles**, **Global Overrides**, **DNS**, **Network**, **Preferences**) and any compatibility notes, uncheck anything you do not want, and apply.
+3. Review the detected parts (**Profiles**, **Global Overrides**, **DNS**, **Network**, **Preferences**) and any compatibility notes, then deselect unwanted parts. For multiple profiles, toggle individual names or use the category switch to select or clear all. Click **Back Up & Import** to write the selected profiles and their overrides. Scan again after editing the path.
 
 Before changing anything, Verve automatically backs up your current `settings.toml`, `profiles/`, and `overrides/` into `backups/import-<client>-<unix>/` inside Verve's data folder. Each selected part is applied independently, so a failure in one part never blocks the others.
 

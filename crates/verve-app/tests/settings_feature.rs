@@ -1458,12 +1458,17 @@ fn write_cvr_fixture(dir: &Path) {
     std::fs::create_dir_all(&profiles).unwrap();
     std::fs::write(
         dir.join("profiles.yaml"),
-        "current: Llocal000001\nitems:\n  - { uid: Llocal000001, type: local, name: CVR Local, file: Llocal000001.yaml }\n  - { uid: Merge, type: merge, name: Global Merge, file: Merge.yaml }\n",
+        "current: Llocal000001\nitems:\n  - { uid: Llocal000001, type: local, name: CVR Local, file: Llocal000001.yaml }\n  - { uid: Llocal000002, type: local, name: Extra, file: Llocal000002.yaml }\n  - { uid: Merge, type: merge, name: Global Merge, file: Merge.yaml }\n",
     )
     .unwrap();
     std::fs::write(
         profiles.join("Llocal000001.yaml"),
         "proxies: []\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("Llocal000002.yaml"),
+        "proxies: []\nrules:\n  - MATCH,REJECT\n",
     )
     .unwrap();
     std::fs::write(
@@ -1639,7 +1644,8 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
         let sheet = sheet.read(cx);
         let plan = sheet.plan().unwrap();
         assert_eq!(plan.client, ImportClient::ClashVergeRev);
-        assert_eq!(plan.profiles.len(), 1);
+        assert_eq!(plan.profiles.len(), 2);
+        assert_eq!(sheet.selected_profiles().len(), 2);
         assert!(sheet.selected_parts().contains(&ClientImportPart::Profiles));
         assert!(
             plan.notes
@@ -1650,12 +1656,39 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
         );
     });
 
+    cx.update_window(window, |_, window, cx| {
+        sheet.update(cx, |sheet, cx| {
+            sheet.set_dir("changed", window, cx);
+            assert!(sheet.plan().is_none());
+            assert!(sheet.selected_parts().is_empty() && sheet.selected_profiles().is_empty());
+            sheet.set_dir(&cvr.path().to_string_lossy(), window, cx);
+            sheet.scan(window, cx);
+            sheet.set_dir("changed-again", window, cx);
+            assert!(sheet.plan().is_none());
+            sheet.set_dir(&cvr.path().to_string_lossy(), window, cx);
+            sheet.scan(window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(5), "CVR rescanned", |cx| {
+        cx.read(|cx| sheet.read(cx).plan().is_some())
+    });
+
     // Import only the profiles.
     cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |sheet, cx| {
             for part in ClientImportPart::ALL {
                 sheet.set_part_selected(part, part == ClientImportPart::Profiles, cx);
             }
+            sheet.set_part_selected(ClientImportPart::Profiles, false, cx);
+            assert!(sheet.selected_profiles().is_empty());
+            sheet.set_profile_selected(1, true, cx);
+            assert!(sheet.selected_parts().contains(&ClientImportPart::Profiles));
+            sheet.set_profile_selected(1, false, cx);
+            assert!(sheet.selected_parts().is_empty());
+            sheet.set_part_selected(ClientImportPart::Profiles, true, cx);
+            assert_eq!(sheet.selected_profiles().len(), 2);
+            sheet.set_profile_selected(1, false, cx);
             sheet.apply(window, cx);
         });
     })

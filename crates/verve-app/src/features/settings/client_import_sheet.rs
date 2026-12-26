@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use gpui::{
     Anchor, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerRole, Density};
 use gpui_material::{
-    Button, ControlSize, ListItem, ListSection, Menu, MenuItem, MenuItemStyle, Scrollbar,
-    SemanticTone, SwitchTile, Text, TextFieldState, ThemeScope, material_theme,
+    Button, Chip, ControlSize, ListItem, ListSection, Menu, MenuItem, MenuItemStyle, Scrollbar,
+    SemanticTone, SwitchTile, Text, TextFieldEvent, TextFieldState, ThemeScope, material_theme,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
@@ -29,7 +29,7 @@ use verve_ui_kit::{
 use super::validators::open_path_or_url_in_os;
 use super::{
     SettingsView, editorial_list_item_colors, editorial_list_section, editorial_text_field,
-    setting_action_item, settings_section, tonal_banner,
+    setting_action_item, setting_content_item, settings_section, tonal_banner,
 };
 use crate::bridge::CommandDispatcher;
 use crate::shell::SideSheetSpec;
@@ -41,6 +41,10 @@ pub struct ClientImportSheet {
     commands: CommandDispatcher,
     dir_input: Entity<TextFieldState>,
     plan: Option<ClientImportPlan>,
+    selected_profiles: BTreeSet<usize>,
+    selection_notes: Vec<ClientImportNote>,
+    scanned_path: Option<PathBuf>,
+    _dir_changed: Subscription,
     selected: BTreeSet<ClientImportPart>,
     scanning: bool,
     /// Incremented per scan so a slower, older scan never overwrites a newer result.
@@ -71,8 +75,17 @@ impl ClientImportSheet {
                 .default_value(initial)
                 .placeholder(placeholder)
         });
+        let dir_changed = cx.subscribe(&dir_input, |this, _, event: &TextFieldEvent, cx| {
+            if matches!(event, TextFieldEvent::Change) {
+                this.invalidate_changed_path(cx);
+            }
+        });
         Self {
             client,
+            selected_profiles: BTreeSet::new(),
+            selection_notes: vec![],
+            scanned_path: None,
+            _dir_changed: dir_changed,
             commands,
             dir_input,
             plan: None,
@@ -113,10 +126,14 @@ impl ClientImportSheet {
 
     /// Replaces the source path field (used by tests and the folder / archive pickers).
     pub fn set_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying {
+            return;
+        }
         let value = dir.to_owned();
         self.dir_input.update(cx, |state, cx| {
             state.set_value(value, window, cx);
         });
+        self.invalidate_changed_path(cx);
     }
 
     /// Selects or deselects one part.
@@ -126,12 +143,75 @@ impl ClientImportSheet {
         selected: bool,
         cx: &mut Context<Self>,
     ) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        if !plan.has_part(part) {
+            return;
+        }
+        if part == ClientImportPart::Profiles {
+            self.selected_profiles.clear();
+            if selected {
+                self.selected_profiles.extend(0..plan.profiles.len());
+            }
+            self.update_profile_selection(cx);
+            return;
+        }
         if selected {
             self.selected.insert(part);
         } else {
             self.selected.remove(&part);
         }
         cx.notify();
+    }
+
+    /// Selected indices in the current scan, in source order.
+    pub fn selected_profiles(&self) -> &BTreeSet<usize> {
+        &self.selected_profiles
+    }
+
+    /// Set one profile without changing the other import categories.
+    pub fn set_profile_selected(&mut self, index: usize, selected: bool, cx: &mut Context<Self>) {
+        if self.plan.as_ref().is_none_or(|p| index >= p.profiles.len()) {
+            return;
+        }
+        if selected {
+            self.selected_profiles.insert(index);
+        } else {
+            self.selected_profiles.remove(&index);
+        }
+        self.update_profile_selection(cx);
+    }
+
+    fn update_profile_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        if self.selected_profiles.is_empty() {
+            self.selected.remove(&ClientImportPart::Profiles);
+        } else {
+            self.selected.insert(ClientImportPart::Profiles);
+        }
+        self.selection_notes = plan.selected_profile_notes(&self.selected_profiles);
+        cx.notify();
+    }
+
+    fn clear_scan(&mut self) {
+        self.scan_generation += 1;
+        self.plan = None;
+        self.selected.clear();
+        self.selected_profiles.clear();
+        self.selection_notes.clear();
+        self.report = None;
+        self.error = None;
+        self.scanning = false;
+    }
+
+    fn invalidate_changed_path(&mut self, cx: &mut Context<Self>) {
+        if !self.applying && self.dir(cx) != self.scanned_path {
+            self.clear_scan();
+            cx.notify();
+        }
     }
 
     fn dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
@@ -141,14 +221,16 @@ impl ClientImportSheet {
 
     /// Reads the directory or archive in the field into a read-only plan.
     pub fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying {
+            return;
+        }
+        self.clear_scan();
         self.scanning = true;
-        self.error = None;
-        self.report = None;
-        self.scan_generation += 1;
+        self.scanned_path = self.dir(cx);
         let generation = self.scan_generation;
         cx.notify();
         let client = self.client;
-        let dir = self.dir(cx);
+        let dir = self.scanned_path.clone();
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
         window
@@ -156,13 +238,15 @@ impl ClientImportSheet {
                 let res = commands.request_plan_client_import(client, dir).await;
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        if generation != this.scan_generation {
+                        if generation != this.scan_generation || this.dir(cx) != this.scanned_path {
                             return;
                         }
                         this.scanning = false;
                         match res {
                             Ok(plan) => {
                                 this.selected = plan.available_parts().into_iter().collect();
+                                this.selected_profiles.extend(0..plan.profiles.len());
+                                this.selection_notes = plan.notes.clone();
                                 this.plan = Some(plan);
                             }
                             Err(err) => {
@@ -180,16 +264,20 @@ impl ClientImportSheet {
 
     /// Backs up Verve's data and applies the selected parts of the scanned plan.
     pub fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plan) = self.plan.clone() else {
-            return;
-        };
-        if self.selected.is_empty() || self.applying {
+        self.invalidate_changed_path(cx);
+        if self.selected.is_empty() || self.applying || self.scanning {
             return;
         }
+        let Some(plan) = self.plan.take() else {
+            return;
+        };
+        let plan = plan.select_profiles(&self.selected_profiles);
+        let parts = std::mem::take(&mut self.selected);
+        self.selected_profiles.clear();
+        self.selection_notes.clear();
         self.applying = true;
         self.error = None;
         cx.notify();
-        let parts = self.selected.clone();
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
         window
@@ -298,8 +386,22 @@ impl ClientImportSheet {
         let mut section = ListSection::segmented("client-import-parts-list");
         for part in plan.available_parts() {
             let weak = cx.weak_entity();
-            let label = part_label(part);
-            let summary = part_summary(plan, part);
+            let multiple = part == ClientImportPart::Profiles && plan.profiles.len() > 1;
+            let label = if multiple {
+                format!(
+                    "{}  {}/{}",
+                    part_label(part),
+                    self.selected_profiles.len(),
+                    plan.profiles.len()
+                )
+            } else {
+                part_label(part)
+            };
+            let summary = if multiple {
+                String::new()
+            } else {
+                part_summary(plan, part)
+            };
             let checked = self.selected.contains(&part);
             let mut tile = SwitchTile::new(
                 format!("client-import-part-{}", part_id(part)),
@@ -315,6 +417,31 @@ impl ClientImportSheet {
                 tile = tile.supporting(summary);
             }
             section = section.item(tile);
+            if multiple {
+                let mut choices = div().w_full().flex().flex_wrap().gap(px(6.));
+                for (index, profile) in plan.profiles.iter().enumerate() {
+                    let view = cx.weak_entity();
+                    choices = choices.child(
+                        Chip::filter(
+                            format!("client-import-profile-{index}"),
+                            profile.name.clone(),
+                        )
+                        .tonal(true)
+                        .selected(self.selected_profiles.contains(&index))
+                        .on_change(move |selected, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.set_profile_selected(index, selected, cx)
+                            });
+                        }),
+                    );
+                }
+                section = section.item(setting_content_item(
+                    "client-import-profiles",
+                    part_label(part),
+                    choices,
+                    &tokens,
+                ));
+            }
         }
         section
     }
@@ -430,7 +557,8 @@ impl Render for ClientImportSheet {
             .into_owned(),
             &self.dir_input,
             &tokens,
-        );
+        )
+        .disabled(self.applying);
 
         let browse_view = cx.weak_entity();
         let browse_btn = Button::tonal(
@@ -499,7 +627,7 @@ impl Render for ClientImportSheet {
             );
         }
 
-        if let Some(plan) = self.plan.clone() {
+        if let Some(plan) = &self.plan {
             if plan.available_parts().is_empty() {
                 body = body.child(
                     EmptyCanvas::new(
@@ -523,16 +651,20 @@ impl Render for ClientImportSheet {
                         .tone(TonalPillTone::Primary)
                         .into_any_element(),
                     ),
-                    self.render_parts(&plan, cx),
+                    self.render_parts(plan, cx),
                 ));
             }
-            if !plan.notes.is_empty() {
-                body = body.child(render_notes("client-import-plan-notes", &plan.notes, cx));
+            if !self.selection_notes.is_empty() {
+                body = body.child(render_notes(
+                    "client-import-plan-notes",
+                    &self.selection_notes,
+                    cx,
+                ));
             }
         }
 
-        if let Some(report) = self.report.clone() {
-            body = body.child(self.render_report(&report, cx));
+        if let Some(report) = &self.report {
+            body = body.child(self.render_report(report, cx));
         }
 
         let apply_view = cx.weak_entity();
