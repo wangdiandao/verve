@@ -63,6 +63,7 @@ Priority tiers:
 | Single-node & group delay testing with color-coded badges | **P0** | Supports unified delay, a group's own test URL (`url`) with the settings default as fallback, and results that appear node by node as tests finish. |
 | Inline group tools: filter, sort (Default / Delay / Name), locate active node | **P1** | Clean single toolbar; default case-insensitive fuzzy search (drop `Aa`/`ab`/`.*` pills). |
 | Node protocol & UDP badges | **P1** | Show core protocol + UDP badge; drop XUDP/TFO/MPTCP/SMUX visual noise. |
+| Group details | **P1** | The group header opens a live sheet with strategy, kernel selection, pin, resolved leaf and its last recorded latency and time. The current probe target shows only the HTTP(S) origin, separately from past results. The sheet shows the connection policy for manual switches and starts no probes. |
 | Proxy Providers inspection, health check & refresh | **P1** | Hosted in a slide-over drawer rather than stacked modals. |
 | Clear fixed node on auto-select groups | **P2** | Compact action in group header menu. |
 | Visual proxy chaining mode (`Chain Mode` + confirm/warning modals) | **Drop** | Niche high-complexity UI; advanced users declare `dialer-proxy` in Merge/Script. |

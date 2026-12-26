@@ -10,6 +10,12 @@ use reqwest::StatusCode;
 use crate::direct_bypass::DirectBypass;
 use crate::subscription::ProxyCredentials;
 
+/// Display only the HTTP(S) origin of a configured delay probe.
+pub fn delay_probe_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
 /// Configuration for building a route-aware `reqwest::Client`.
 #[derive(Debug, Clone)]
 pub(crate) struct OutboundHttpOptions<'a> {
@@ -406,6 +412,30 @@ mod tests {
                 .proxy_url("http://127.0.0.1:7897"),
         );
         assert!(proxied.is_ok());
+    }
+
+    #[test]
+    fn delay_probe_origin_excludes_credentials_path_query_and_fragment() {
+        assert_eq!(
+            super::delay_probe_origin(
+                " https://user:pass@EXAMPLE.org:8443/private?key=hidden#fragment "
+            )
+            .as_deref(),
+            Some("https://example.org:8443")
+        );
+        assert_eq!(
+            super::delay_probe_origin("http://[::1]:9090/check").as_deref(),
+            Some("http://[::1]:9090")
+        );
+        for raw in [
+            "",
+            "//example.org",
+            "https://",
+            "file:///secret",
+            "ftp://private.test",
+        ] {
+            assert_eq!(super::delay_probe_origin(raw), None);
+        }
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub use geo::{
     is_file_locked_io_error, missing_geo_files, parse_sha256sum, pending_geo_path,
     required_geo_files, seed_missing_geo_files, select_geo_update_files, write_geo_file_or_pending,
 };
+pub use http::delay_probe_origin;
 pub use service_ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,
     DEFAULT_IPC_WRITE_TIMEOUT, OsServiceControlBackend, ProtocolServiceIpcClient,

@@ -990,6 +990,38 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         },
     );
 
+    // The group inspector reads live topology and never triggers a test on open.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_group_details("Auto", window, cx));
+        assert!(sheet_host.read(cx).is_open(cx));
+        let _ = window.draw(cx);
+    })
+    .expect("draw automatic group details");
+    snapshots.publish_proxies(|p| {
+        let group = p.groups.iter_mut().find(|g| g.name == "Auto").unwrap();
+        group.fixed = Some("hk-01".into());
+        group.now = Some("hk-01".into());
+        group.test_url = Some("https://user:pass@probe.example.org/private?token=hidden".into());
+        p.nodes.get_mut("hk-01").unwrap().delay_tested_at_unix_secs = Some(1_700_000_000);
+    });
+    wait_until(cx, Duration::from_secs(2), "pinned group updated", |cx| {
+        cx.read(|cx| {
+            store
+                .read(cx)
+                .proxies()
+                .groups
+                .iter()
+                .any(|g| g.name == "Auto" && g.fixed.as_deref() == Some("hk-01"))
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        view.update(cx, |v, cx| v.open_group_details("removed", window, cx));
+        let _ = window.draw(cx);
+    })
+    .expect("draw pinned and missing groups");
+    assert!(kernel.tested_nodes.lock().unwrap().is_empty());
+
     let sheet = cx
         .update_window(window, |_, window, cx| {
             let next_sheet = view.update(cx, |v, cx| v.open_providers_sheet(window, cx));
