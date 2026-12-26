@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use super::{ClientImportNote, ClientProfilePlan, SqliteProfileRow, sqlite_table_columns};
+use crate::{FlClashReference as Detail, FlClashSource as Source};
 
 const MAX_DETAILS: usize = 64;
 const MAX_USE_BYTES: i64 = 1024 * 1024;
@@ -27,7 +28,7 @@ pub(in crate::client_import) struct Composition {
 }
 
 enum Reference {
-    Message(String),
+    Detail(Detail),
     Profile {
         group: i64,
         position: usize,
@@ -59,14 +60,14 @@ pub(super) fn read(conn: &rusqlite::Connection, rows: &[SqliteProfileRow]) -> Ve
             continue;
         };
         if unreadable {
-            references.insert(0, Reference::Message("unreadable source metadata".into()));
+            references.insert(0, Reference::Detail(Detail::UnreadableMetadata));
         }
         if references.is_empty() {
-            references.push(Reference::Message("no profile references".into()));
+            references.push(Reference::Detail(Detail::Empty));
         }
         if references.len() > MAX_DETAILS {
             references.truncate(MAX_DETAILS);
-            references.push(Reference::Message("further references omitted".into()));
+            references.push(Reference::Detail(Detail::Truncated));
         }
         result.push(Composition {
             id: row.id,
@@ -90,27 +91,28 @@ pub(in crate::client_import) fn describe_compositions(
             .references
             .into_iter()
             .map(|reference| match reference {
-                Reference::Message(message) => message,
+                Reference::Detail(detail) => detail,
                 Reference::Profile {
                     group,
                     position,
                     source,
                 } => {
-                    let state = match importable.get(source.to_string().as_str()) {
-                        Some(true) => "planned separately",
-                        Some(false) => "needs refresh",
-                        None => "not in import plan",
+                    let source = match importable.get(source.to_string().as_str()) {
+                        Some(true) => Source::Standalone(source),
+                        Some(false) => Source::NeedsRefresh(source),
+                        None => Source::Excluded(source),
                     };
-                    format!("group {group} [{position}] → profile {source} ({state})")
+                    Detail::Entry {
+                        group,
+                        position,
+                        source,
+                    }
                 }
             })
-            .collect::<Vec<_>>();
-        notes.push(ClientImportNote::PartialMapping {
-            detail: format!(
-                "FlClash custom profile {} skipped. {}",
-                composition.id,
-                details.join(" · ")
-            ),
+            .collect();
+        notes.push(ClientImportNote::FlClashCompositionSkipped {
+            profile: Some(composition.id),
+            references: details,
         });
     }
 }
@@ -146,9 +148,7 @@ fn read_groups(
             .ok()
             .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
         let Some(names) = names else {
-            details.push(Reference::Message(format!(
-                "group {id}: unreadable references"
-            )));
+            details.push(Reference::Detail(Detail::UnreadableGroup(id)));
             continue;
         };
         for (position, name) in names.iter().enumerate() {
@@ -162,10 +162,15 @@ fn read_groups(
                     position,
                     source: *source,
                 },
-                Some(None) => {
-                    Reference::Message(format!("group {id} [{position}] → ambiguous source"))
-                }
-                None => Reference::Message(format!("group {id} [{position}] → missing source")),
+                other => Reference::Detail(Detail::Entry {
+                    group: id,
+                    position,
+                    source: if other.is_some() {
+                        Source::Ambiguous
+                    } else {
+                        Source::Missing
+                    },
+                }),
             });
         }
     }

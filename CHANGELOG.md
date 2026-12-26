@@ -23,6 +23,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Manage reusable fragments and review affected profiles from the Rules toolbar.
 
 - Filtered and paused connection lists now disconnect only the confirmed rows. Connection details show reported rule-set provenance and can search for new connections to the same destination.
+- Group FlClash composition sources by profile and show localized status labels in the import preview and report.
 - Remote subscriptions now require device approval for additional listeners and tunnels. Review them in profile details. On upgrade, the active profile retains inbounds matching the last local runtime configuration. Other remote inbounds remain disabled until approved. Older versions load the unmodified source without checking this grant.
 
 ### Fixed

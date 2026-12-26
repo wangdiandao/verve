@@ -1893,6 +1893,69 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
         assert!(combined.contains("Work Profile"));
         assert!(combined.contains('4'));
 
+        use verve_core::{FlClashReference as R, FlClashSource as S};
+        let mut references = vec![
+            R::Entry {
+                group: 11,
+                position: 1,
+                source: S::Standalone(2),
+            },
+            R::Entry {
+                group: 11,
+                position: 2,
+                source: S::NeedsRefresh(4),
+            },
+        ];
+        for source in [S::Excluded(6), S::Ambiguous, S::Missing] {
+            references.push(R::Entry {
+                group: 12,
+                position: references.len() - 1,
+                source,
+            });
+        }
+        references.extend([
+            R::UnreadableGroup(13),
+            R::UnreadableMetadata,
+            R::Empty,
+            R::Truncated,
+        ]);
+        let summary = client_import_note_text(&ClientImportNote::FlClashCompositionSkipped {
+            profile: Some(17),
+            references,
+        });
+        assert!(!summary.contains("settings.maintenance.client_import."));
+        assert_eq!(summary.lines().count(), 10);
+        let expected = if locale == "zh-CN" {
+            [
+                "组合 17 · 已跳过",
+                "组 11 · 第 1 项 → 来源 2 · 可单独导入",
+                "待刷新",
+                "未列入计划",
+                "来源重名",
+                "来源缺失",
+                "无法解析",
+                "组合信息",
+                "无来源引用",
+                "其余引用已省略",
+            ]
+        } else {
+            [
+                "composition 17 · Skipped",
+                "Group 11 · Item 1 → Source 2 · Standalone",
+                "Needs refresh",
+                "Not in plan",
+                "Ambiguous",
+                "Missing",
+                "Unreadable",
+                "Metadata",
+                "No references",
+                "More references omitted",
+            ]
+        };
+        for (line, expected) in summary.lines().zip(expected) {
+            assert!(line.contains(expected), "{line}");
+        }
+
         let partial = client_import_note_text(&ClientImportNote::PartialMapping {
             detail: "GUI.for.Clash composite ruleset".into(),
         });

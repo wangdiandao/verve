@@ -341,9 +341,53 @@ impl ClientImportPart {
     ];
 }
 
+/// Resolution of a FlClash source label after profile filtering and deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlClashSource {
+    /// Source profile with an available YAML document.
+    Standalone(i64),
+    /// Source profile without cached YAML.
+    NeedsRefresh(i64),
+    /// Resolved profile absent from the final plan.
+    Excluded(i64),
+    /// Several profiles share this label.
+    Ambiguous,
+    /// No profile has this label.
+    Missing,
+}
+
+/// Ordered, credential-free details for one skipped FlClash composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlClashReference {
+    /// One entry in the group's provider list.
+    Entry {
+        /// Original group ID.
+        group: i64,
+        /// One-based reference position within the group.
+        position: usize,
+        /// Resolution against the final plan.
+        source: FlClashSource,
+    },
+    /// The group's reference list could not be decoded.
+    UnreadableGroup(i64),
+    /// The composition metadata could not be read.
+    UnreadableMetadata,
+    /// The composition has no profile references.
+    Empty,
+    /// More references exist than the report can show.
+    Truncated,
+}
+
 /// Something the user should know about an import plan or its result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientImportNote {
+    /// FlClash custom profiles are skipped. Only standalone sources may be imported.
+    FlClashCompositionSkipped {
+        /// Original numeric profile ID when available.
+        profile: Option<i64>,
+        /// SQLite group references in source order.
+        references: Vec<FlClashReference>,
+    },
     /// A source file could not be read; the part that depends on it is skipped.
     UnreadableFile {
         /// File name relative to the source directory or archive.

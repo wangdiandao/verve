@@ -107,7 +107,7 @@ Verve 支持从 9 款 Clash / Mihomo 客户端只读导入配置、覆写、DNS�
 - **GUI.for.Clash**：`subscribes/*.yaml` 仅保存节点列表（不含 `proxy-groups` 与 `rules`），因此 HTTP 订阅会作为远程配置导入并在导入后自动从订阅链接刷新；图形化拼装的策略组/规则集（`proxyGroupsConfig` / `rulesConfig` / `rulesets.yaml`）以及 `priority: gui` 的 Mixin 无法无损迁移。
 - **其他客户端特有项**：`tun.stack: mips` 会保留 Verve 当前的协议栈（支持 `system` / `gvisor` / `mixed`）；FlClash 的 `custom` 组合配置与 Nyanpasu v2 的 `composition` 配置没有独立完整 YAML；WebDAV 凭据、PAC 脚本、托盘偏好、分流模板及客户端插件会被忽略并在扫描提示中列出。
 
-**FlClash 组合来源**　扫描 SQLite 数据目录和备份时，Verve 按原有顺序读取配置、组与规则，并将 `DOMAIN_SUFFIX` 等规则名还原为 `DOMAIN-SUFFIX` 等内核格式。对于 `custom` 配置，扫描提示按配置 ID、组 ID 和引用位置列出可随普通配置导入的节点来源，以及需要刷新、缺失、重名或无法解析的引用。匹配使用 FlClash 的配置标签，空标签回退到订阅主机名或配置 ID。组合本身、组设置及其规则不会自动写入其他配置。
+**FlClash 组合来源**　扫描 SQLite 数据目录和备份时，Verve 按原有顺序读取配置、组与规则，并将 `DOMAIN_SUFFIX` 等规则名还原为 `DOMAIN-SUFFIX` 等内核格式。扫描和导入结果按配置 ID 分组列出跳过的 `custom` 组合。每行显示组 ID、引用位置、匹配到的来源 ID 和计划状态。每个组合最多显示 64 项明细，区分可单独导入、待刷新、未列入计划、缺失、重名和无法解析的来源。匹配使用 FlClash 的配置标签，空标签回退到订阅主机名或配置 ID。组合本身、组设置及其规则不会自动写入其他配置。
 
 <a id="files-and-logs"></a>
 
