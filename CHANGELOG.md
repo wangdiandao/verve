@@ -23,6 +23,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Fixed
 
+- Read FlClash SQLite profiles and rules with text sort keys, restore hyphenated rule names and identify the source dependencies of custom profiles during import.
 - Disconnecting a connection now preserves the hyphens in its Mihomo ID so the kernel closes the requested connection.
 - Defer installation during service maintenance. If Mihomo fails to stop, Verve cancels installation and attempts to restore the running kernel and system proxy.
 

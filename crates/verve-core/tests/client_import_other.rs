@@ -401,6 +401,116 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
     handle.shutdown().await.unwrap();
 }
 
+#[test]
+fn flclash_custom_sources_follow_group_order_and_stay_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("database.sqlite");
+    let yaml = dir.path().join("profiles/1.yaml");
+    std::fs::create_dir(dir.path().join("profiles")).unwrap();
+    std::fs::write(&yaml, SAMPLE_PROFILE_YAML).unwrap();
+    std::fs::write(dir.path().join("profiles/2.yaml"), "invalid: [").unwrap();
+    std::fs::write(dir.path().join("profiles/5.yaml"), "invalid: [").unwrap();
+    Connection::open(&db).unwrap().execute_batch(
+        r#"CREATE TABLE profiles (id INTEGER PRIMARY KEY, type TEXT, label TEXT, url TEXT, "order" TEXT);
+           INSERT INTO profiles VALUES
+              (1, 'url', 'Cached', 'https://one.example/?token=secret', 'b'),
+              (2, 'url', '', 'https://two.example/sub', 'a'),
+              (3, 'file', 'Same', NULL, NULL),
+              (4, 'file', 'Same', NULL, NULL),
+              (5, 'file', NULL, NULL, NULL),
+              (17, 'custom', 'Combined', NULL, NULL),
+              (18, 'custom', 'Empty', NULL, NULL);
+           CREATE TABLE proxy_groups (id INTEGER PRIMARY KEY, profile_id INTEGER, "use" TEXT, "order" TEXT);
+           INSERT INTO proxy_groups VALUES
+              (10, 17, '["Same","5","https://private.example/token=secret"]', 'b'),
+              (11, 17, '["two.example","Cached"]', 'a'),
+              (12, 17, 'invalid-secret', NULL),
+              (13, 18, '[]', NULL);
+           CREATE TABLE rules (id INTEGER PRIMARY KEY, profile_id INTEGER, rule_action TEXT, content TEXT, rule_target TEXT, "order" TEXT);
+           INSERT INTO rules VALUES
+              (1, 1, 'DOMAIN', 'last.example', 'DIRECT', NULL),
+              (2, 1, 'DOMAIN', 'second.example', 'DIRECT', 'b'),
+              (3, 1, 'DOMAIN_SUFFIX', 'first.example', 'DIRECT', 'a'),
+              (4, 17, 'DOMAIN', 'custom.example', 'DIRECT', 'a');"#,
+    ).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let plan = verve_core::read_client_import_plan(
+        ImportClient::FlClash,
+        dir.path(),
+        &Default::default(),
+        &|_| true,
+        &|_| None,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(db).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(yaml).unwrap(), SAMPLE_PROFILE_YAML);
+    assert_eq!(
+        plan.profiles
+            .iter()
+            .map(|p| p.source_id.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "1"]
+    );
+    assert!(plan.profiles[0].yaml.is_none());
+    let rules = plan.profiles[1].merge_yaml.as_deref().unwrap();
+    assert!(rules.contains("DOMAIN-SUFFIX,first.example,DIRECT"));
+    assert!(rules.find("first.example").unwrap() < rules.find("second.example").unwrap());
+    assert!(rules.find("second.example").unwrap() < rules.find("last.example").unwrap());
+    assert!(!rules.contains("custom.example"));
+    assert!(plan.global_merge.is_none());
+    let notes = plan
+        .notes
+        .iter()
+        .filter_map(|note| match note {
+            ClientImportNote::PartialMapping { detail } => Some(detail.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        notes,
+        [
+            "FlClash custom profile 17 skipped. group 11 [1] → profile 2 (needs refresh) · group 11 [2] → profile 1 (planned separately) · group 10 [1] → ambiguous source · group 10 [2] → profile 5 (not in import plan) · group 10 [3] → missing source · group 12: unreadable references",
+            "FlClash custom profile 18 skipped. no profile references",
+        ]
+    );
+    assert!(!format!("{:?}", plan.notes).contains("secret"));
+}
+
+#[test]
+fn flclash_custom_source_report_bounds_untrusted_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("profiles")).unwrap();
+    let db = Connection::open(dir.path().join("database.sqlite")).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE profiles (id INTEGER PRIMARY KEY, type TEXT);
+           INSERT INTO profiles VALUES (1, 'custom');
+           CREATE TABLE proxy_groups (id INTEGER PRIMARY KEY, profile_id INTEGER, "use" TEXT);
+           INSERT INTO proxy_groups VALUES (1, 1, CAST(zeroblob(1048577) AS TEXT));"#,
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO proxy_groups VALUES (2, 1, ?1)",
+        [serde_json::to_string(&vec!["unknown"; 100]).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let plan = verve_core::read_client_import_plan(
+        ImportClient::FlClash,
+        dir.path(),
+        &Default::default(),
+        &|_| true,
+        &|_| None,
+    )
+    .unwrap();
+    assert!(plan.profiles.is_empty());
+    assert!(plan.notes.iter().any(
+        |note| matches!(note, ClientImportNote::PartialMapping { detail }
+        if detail.contains("group 1: unreadable references")
+        && detail.matches("missing source").count() == 63
+        && detail.ends_with("further references omitted"))
+    ));
+}
+
 #[tokio::test]
 async fn flclash_v1_sqlite_backup_zip_reads_tables_scripts_and_dns_override_keys() {
     let db_tmp = NamedTempFile::new().unwrap();
@@ -546,6 +656,10 @@ async fn flclash_v1_sqlite_backup_zip_reads_tables_scripts_and_dns_override_keys
     assert_eq!(plan.profiles.len(), 1);
     let p = &plan.profiles[0];
     assert_eq!(p.name, "V1 Remote");
+    assert!(plan.notes.iter().any(
+        |note| matches!(note, ClientImportNote::PartialMapping { detail }
+        if detail.contains("custom profile 2 skipped. unreadable source metadata"))
+    ));
     assert!(p.current);
     assert_eq!(
         p.source,
