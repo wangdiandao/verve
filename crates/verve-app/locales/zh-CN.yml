@@ -375,21 +375,23 @@ proxies:
 
 profiles:
   sources:
+    provider: "内联提供方"
+    add_provider: "添加提供方"
     title: "节点来源"
     source: "选择来源"
-    search: "搜索节点"
+    search: "搜索节点或提供方"
     groups: "目标组"
     alias: "别名"
     add: "添加节点"
     preview: "预览"
     edit: "返回编辑"
     reset: "恢复基础配置"
-    empty: "无匹配节点"
+    empty: "无匹配项"
     dialer: "仅拨号"
     remove: "移除 %{name}"
-    more: "更多节点"
+    more: "更多"
     node: "选择节点"
-    selected: "已选节点"
+    selected: "已选择"
     reload: "重新加载"
     duplicate: "该名称已被使用"
   history:

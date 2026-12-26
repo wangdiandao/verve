@@ -66,6 +66,7 @@ pub struct CompositionPreview {
     compiler: Arc<CompilerPipeline>,
     report: CompileReport,
     origins: BTreeMap<String, NodeOrigin>,
+    provider_origins: BTreeMap<String, NodeOrigin>,
 }
 
 impl std::fmt::Debug for CompositionPreview {
@@ -77,6 +78,11 @@ impl std::fmt::Debug for CompositionPreview {
 }
 
 impl CompositionPreview {
+    /// Imported inline providers by final name.
+    pub fn provider_origins(&self) -> &BTreeMap<String, NodeOrigin> {
+        &self.provider_origins
+    }
+
     /// Imported node names and their source bindings.
     pub fn origins(&self) -> &BTreeMap<String, NodeOrigin> {
         &self.origins
@@ -166,11 +172,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         bind(&mut cfg, &id, list);
         cfg.validate_node_sources()?;
         let sources = self.sources(&cfg, &id)?;
-        let (yaml, origins) = if sources.bindings.is_empty() {
-            (inputs.1.clone(), BTreeMap::new())
+        let (yaml, origins, provider_origins) = if sources.bindings.is_empty() {
+            (inputs.1.clone(), BTreeMap::new(), BTreeMap::new())
         } else {
             let composed = sources.compose(&id, &inputs.1)?;
-            (composed.yaml, composed.origins)
+            (composed.yaml, composed.origins, composed.provider_origins)
         };
         let report = self
             .run_compile_report_blocking(yaml, inputs.2.clone())
@@ -183,6 +189,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             compiler: self.compiler.clone(),
             report,
             origins,
+            provider_origins,
         })
     }
 
