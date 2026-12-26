@@ -11,6 +11,8 @@ mod common;
 mod flclash;
 mod gui_for_clash;
 mod party;
+mod review;
+pub use review::{RoutingCount, RoutingReview, RoutingVariants};
 mod verge;
 
 use std::collections::{BTreeSet, HashSet};
@@ -609,6 +611,9 @@ pub struct ClientImportPlan {
     /// Optional, fully resolved custom profiles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compositions: Vec<FlClashComposition>,
+    /// Ephemeral comparisons in profile order, populated by the coordinator.
+    #[serde(skip)]
+    pub reviews: Vec<RoutingVariants>,
     /// Global Merge YAML.
     pub global_merge: Option<String>,
     /// Global Script.
@@ -631,6 +636,7 @@ impl ClientImportPlan {
             source_dir,
             profiles: Vec::new(),
             compositions: Vec::new(),
+            reviews: Vec::new(),
             global_merge: None,
             global_script: None,
             dns: None,
@@ -725,6 +731,12 @@ impl ClientImportPlan {
         self.reconcile_compositions(selected);
         self.notes = self.selected_profile_notes(selected);
         let mut index = 0;
+        self.reviews.retain(|_| {
+            let keep = selected.contains(&index);
+            index += 1;
+            keep
+        });
+        index = 0;
         self.profiles.retain(|_| {
             let keep = selected.contains(&index);
             index += 1;
