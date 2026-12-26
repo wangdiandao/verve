@@ -786,6 +786,18 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         },
     );
 
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.open_node_sources("missing-profile", window, cx));
+            assert!(v.open_node_sources("home-local", window, cx));
+        });
+        let _ = window.draw(cx);
+        assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
+        let handle = shell.read(cx).shell_handle().clone();
+        handle.close_sheet(window, cx);
+    })
+    .unwrap();
+
     // 5. Open ProfileDetailSheet for both remote-with-usage and local profiles across locales.
     for (locale, target_id) in [
         ("zh-CN", primary_remote_id.as_str()),

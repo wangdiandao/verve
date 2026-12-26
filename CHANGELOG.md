@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Select nodes from other cached profiles, edit aliases and preview destination groups from the profile card.
 - Bind selected nodes from cached profiles to a base configuration, with preview and dependency checks before applying changes.
 
 - Preview local and WebDAV backup changes before restoring. Verve checks archived profiles and rejects stale confirmations before replacing files.

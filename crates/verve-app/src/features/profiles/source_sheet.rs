@@ -1,0 +1,523 @@
+//! Local profile node bindings. The kernel candidate remains in core until confirmation.
+use super::{CommandDispatcher, ProfilesView, ShellHandle, SideSheetSpec, symbol_icon};
+use gpui::{
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+};
+use gpui_material::{
+    Button, Chip, ControlSize, IconButton, Text, TextField, TextFieldEvent, TextFieldState,
+};
+use gpui_material_symbols::Symbol;
+use rust_i18n::t;
+use verve_core::{
+    CompositionPreview,
+    compiler::composition::NodeInventory,
+    config::composition::{NodeSelection, NodeSource},
+};
+use verve_ui_kit::{SegmentedGroup, SegmentedRow, SheetBody, SheetFooter};
+
+const PAGE: usize = 32;
+struct SourceSheet {
+    base: String,
+    options: Vec<(String, String)>,
+    source: String,
+    inventory: Option<NodeInventory>,
+    base_inventory: Option<NodeInventory>,
+    draft: Vec<NodeSource>,
+    initial: Vec<NodeSource>,
+    selected: Option<NodeSelection>,
+    preview: Option<CompositionPreview>,
+    commands: CommandDispatcher,
+    shell: ShellHandle,
+    search: Entity<TextFieldState>,
+    alias: Entity<TextFieldState>,
+    _search: Subscription,
+    limit: usize,
+    busy: bool,
+}
+
+impl ProfilesView {
+    /// Open local source bindings when a second independent profile exists.
+    pub fn open_node_sources(
+        &mut self,
+        base: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cfg = &self.store.read(cx).settings().syncable;
+        if !cfg.profiles.iter().any(|p| p.id == base) || cfg.dependents_of(base).next().is_some() {
+            return false;
+        }
+        let initial = cfg
+            .profile_node_sources
+            .get(base)
+            .cloned()
+            .unwrap_or_default();
+        let options: Vec<_> = cfg
+            .profiles
+            .iter()
+            .filter(|p| p.id != base && !cfg.profile_node_sources.contains_key(&p.id))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let Some((source, _)) = options.first().cloned() else {
+            return false;
+        };
+        let sheet = cx.new(|cx: &mut Context<SourceSheet>| {
+            let search = cx.new(|cx| TextFieldState::new(window, cx));
+            let alias = cx.new(|cx| TextFieldState::new(window, cx));
+            let sub = cx.subscribe(&search, |this, _, event: &TextFieldEvent, cx| {
+                if matches!(event, TextFieldEvent::Change) {
+                    this.limit = PAGE;
+                    cx.notify();
+                }
+            });
+            SourceSheet {
+                base: base.into(),
+                options,
+                source,
+                inventory: None,
+                base_inventory: None,
+                draft: initial.clone(),
+                initial,
+                selected: None,
+                preview: None,
+                commands: self.commands.clone(),
+                shell: self.shell.clone(),
+                search,
+                alias,
+                _search: sub,
+                limit: PAGE,
+                busy: false,
+            }
+        });
+        sheet.update(cx, |s, cx| s.load(window, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(t!("profiles.sources.title").into_owned(), sheet.into())
+                .width(px(500.)),
+            window,
+            cx,
+        );
+        true
+    }
+}
+
+impl SourceSheet {
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.selected = None;
+        self.inventory = None;
+        self.search
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.limit = PAGE;
+        cx.notify();
+        let commands = self.commands.clone();
+        let base = self.base.clone();
+        let source = self.source.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = async {
+                    let groups = commands.node_inventory(base).await?;
+                    let nodes = commands.node_inventory(source).await?;
+                    Ok::<_, verve_core::CoreError>((groups, nodes))
+                }
+                .await;
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.busy = false;
+                        match result {
+                            Ok((base, nodes)) => {
+                                this.base_inventory = Some(base);
+                                this.inventory = Some(nodes);
+                            }
+                            Err(e) => commands.notify_core_error(&e),
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+    }
+
+    fn select(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .draft
+            .iter()
+            .find(|s| s.profile_id == self.source)
+            .and_then(|s| s.nodes.iter().find(|n| n.name == name))
+            .cloned();
+        let chosen = existing.unwrap_or(NodeSelection {
+            name,
+            alias: None,
+            groups: vec![],
+        });
+        self.alias.update(cx, |state, cx| {
+            state.set_value(chosen.alias.clone().unwrap_or_default(), window, cx)
+        });
+        self.selected = Some(chosen);
+        cx.notify();
+    }
+
+    fn add(&mut self, cx: &mut Context<Self>) {
+        let Some(mut node) = self.selected.clone() else {
+            return;
+        };
+        let alias = self.alias.read(cx).value().to_string();
+        node.alias = (!alias.trim().is_empty()).then(|| alias.trim().to_owned());
+        let name = node.alias.as_ref().unwrap_or(&node.name);
+        if self
+            .base_inventory
+            .as_ref()
+            .is_some_and(|b| b.nodes.contains(name) || b.groups.contains(name))
+            || self.draft.iter().any(|s| {
+                s.nodes.iter().any(|n| {
+                    (s.profile_id != self.source || n.name != node.name)
+                        && n.alias.as_ref().unwrap_or(&n.name) == name
+                })
+            })
+        {
+            self.commands
+                .notify_error(t!("profiles.sources.duplicate").into_owned());
+            return;
+        }
+        if let Some(source) = self.draft.iter_mut().find(|s| s.profile_id == self.source) {
+            if let Some(current) = source.nodes.iter_mut().find(|n| n.name == node.name) {
+                *current = node;
+            } else {
+                source.nodes.push(node);
+            }
+        } else {
+            self.draft.push(NodeSource {
+                profile_id: self.source.clone(),
+                nodes: vec![node],
+            });
+        }
+        self.selected = None;
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.selected.is_some() || self.draft == self.initial {
+            return;
+        }
+        let preview = self.preview.take();
+        let draft = self.draft.clone();
+        let base = self.base.clone();
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        self.busy = true;
+        cx.notify();
+        window
+            .spawn(cx, async move |cx| {
+                let result = match preview {
+                    Some(p) => commands.apply_composition(p).await.map(|_| None),
+                    None => commands.preview_composition(base, draft).await.map(Some),
+                };
+                let _ = cx.update(|window, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.busy = false;
+                        match result {
+                            Ok(Some(preview)) => this.preview = Some(preview),
+                            Ok(None) => this.shell.close_sheet(window, cx),
+                            Err(e) => commands.notify_core_error(&e),
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+    }
+}
+
+impl SourceSheet {
+    fn editor(&self, mut body: SheetBody, cx: &mut Context<Self>) -> SheetBody {
+        let mut options = div().flex().flex_wrap().gap(px(6.));
+        for (idx, (id, name)) in self.options.iter().enumerate() {
+            let weak = cx.weak_entity();
+            let id = id.clone();
+            options = options.child(
+                Chip::filter(format!("source-{idx}"), name.clone())
+                    .tonal(true)
+                    .selected(id == self.source)
+                    .disabled(self.busy)
+                    .on_change(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.source = id.clone();
+                            this.load(window, cx);
+                        });
+                    }),
+            );
+        }
+        body = body
+            .child(Text::title_small(
+                t!("profiles.sources.source").into_owned(),
+            ))
+            .child(options);
+        if let Some(node) = &self.selected {
+            body = body.child(Text::title_medium(node.name.clone())).child(
+                TextField::filled(
+                    "source-alias",
+                    t!("profiles.sources.alias").into_owned(),
+                    &self.alias,
+                )
+                .clearable(true),
+            );
+            let mut groups = div().flex().flex_wrap().gap(px(6.));
+            if let Some(base) = &self.base_inventory {
+                for (idx, name) in base.groups.iter().enumerate() {
+                    let weak = cx.weak_entity();
+                    let name = name.clone();
+                    groups = groups.child(
+                        Chip::filter(format!("source-group-{idx}"), name.clone())
+                            .tonal(true)
+                            .selected(node.groups.contains(&name))
+                            .on_change(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(n) = &mut this.selected {
+                                        if n.groups.contains(&name) {
+                                            n.groups.retain(|g| g != &name);
+                                        } else {
+                                            n.groups.push(name.clone());
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+            }
+            let weak = cx.weak_entity();
+            let cancel = cx.weak_entity();
+            body = body
+                .child(Text::title_small(
+                    t!("profiles.sources.groups").into_owned(),
+                ))
+                .child(groups);
+            if node.groups.is_empty() {
+                body = body.child(Text::body_medium(
+                    t!("profiles.sources.dialer").into_owned(),
+                ));
+            }
+            let updating = self.draft.iter().any(|s| {
+                s.profile_id == self.source && s.nodes.iter().any(|n| n.name == node.name)
+            });
+            body = body.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::tonal("source-cancel", t!("common.cancel").into_owned())
+                            .on_activate(move |_, cx| {
+                                let _ = cancel.update(cx, |this, cx| {
+                                    this.selected = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::tonal(
+                            "source-add",
+                            if updating {
+                                t!("common.save").into_owned()
+                            } else {
+                                t!("profiles.sources.add").into_owned()
+                            },
+                        )
+                        .leading_icon(symbol_icon(Symbol::CHECK))
+                        .on_activate(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| this.add(cx));
+                        }),
+                    ),
+            );
+        } else if let Some(nodes) = &self.inventory {
+            body = body.child(
+                TextField::filled(
+                    "source-search",
+                    t!("profiles.sources.search").into_owned(),
+                    &self.search,
+                )
+                .clearable(true),
+            );
+            let query = self.search.read(cx).value().trim().to_lowercase();
+            let mut choices = div().flex().flex_wrap().gap(px(6.));
+            let mut count = 0;
+            for (idx, name) in nodes
+                .nodes
+                .iter()
+                .filter(|n| query.is_empty() || n.to_lowercase().contains(&query))
+                .take(self.limit + 1)
+                .enumerate()
+            {
+                count += 1;
+                let weak = cx.weak_entity();
+                if idx == self.limit {
+                    choices = choices.child(
+                        Button::tonal("source-more", t!("profiles.sources.more").into_owned())
+                            .on_activate(move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.limit += PAGE;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    break;
+                }
+                let name = name.clone();
+                let chosen = self
+                    .draft
+                    .iter()
+                    .any(|s| s.profile_id == self.source && s.nodes.iter().any(|n| n.name == name));
+                choices = choices.child(
+                    Chip::filter(format!("source-node-{idx}"), name.clone())
+                        .tonal(true)
+                        .selected(chosen)
+                        .disabled(self.busy)
+                        .on_change(move |_, window, cx| {
+                            let _ =
+                                weak.update(cx, |this, cx| this.select(name.clone(), window, cx));
+                        }),
+                );
+            }
+            if count == 0 {
+                choices =
+                    choices.child(Text::body_medium(t!("profiles.sources.empty").into_owned()));
+            }
+            body = body.child(choices);
+        } else {
+            let weak = cx.weak_entity();
+            body = body.child(
+                Button::tonal("source-reload", t!("profiles.sources.reload").into_owned())
+                    .loading(self.busy)
+                    .on_activate(move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.load(window, cx));
+                    }),
+            );
+        }
+        body
+    }
+}
+
+impl Render for SourceSheet {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reviewing = self.preview.is_some();
+        let mut body = SheetBody::new();
+        if !reviewing {
+            body = self.editor(body, cx);
+        }
+        if reviewing && self.draft.is_empty() {
+            body = body.child(Text::title_medium(
+                t!("profiles.sources.reset").into_owned(),
+            ));
+        }
+        if !self.draft.is_empty() {
+            body = body.child(Text::title_small(
+                t!("profiles.sources.selected").into_owned(),
+            ));
+            let mut group = SegmentedGroup::new();
+            for (i, s) in self.draft.iter().enumerate() {
+                let source = self
+                    .options
+                    .iter()
+                    .find(|(id, _)| id == &s.profile_id)
+                    .map(|(_, name)| name)
+                    .unwrap_or(&s.profile_id);
+                for (j, node) in s.nodes.iter().enumerate() {
+                    let name = node.alias.as_ref().unwrap_or(&node.name);
+                    let targets = if node.groups.is_empty() {
+                        t!("profiles.sources.dialer").into_owned()
+                    } else {
+                        node.groups.join(" · ")
+                    };
+                    let label = if name == &node.name {
+                        format!("{source} · {name}")
+                    } else {
+                        format!("{source} · {} → {name}", node.name)
+                    };
+                    let mut row = div().w_full().flex().items_center().gap(px(8.)).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(Text::body_medium(label).emphasized(true).wrap())
+                            .child(Text::body_medium(targets).wrap()),
+                    );
+                    if !reviewing && self.selected.is_none() {
+                        let weak = cx.weak_entity();
+                        row = row.child(
+                            IconButton::new(
+                                format!("source-remove-{i}-{j}"),
+                                t!("profiles.sources.remove", name = name.as_str()).into_owned(),
+                                symbol_icon(Symbol::DELETE),
+                            )
+                            .size(ControlSize::Small)
+                            .disabled(self.busy)
+                            .on_activate(move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.busy
+                                        || this.draft.get(i).and_then(|s| s.nodes.get(j)).is_none()
+                                    {
+                                        return;
+                                    }
+                                    this.draft[i].nodes.remove(j);
+                                    if this.draft[i].nodes.is_empty() {
+                                        this.draft.remove(i);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        );
+                    }
+                    group = group.row(
+                        SegmentedRow::new()
+                            .padding_x(px(14.))
+                            .padding_y(px(10.))
+                            .child(row),
+                    );
+                }
+            }
+            body = body.child(group);
+        }
+        let weak = cx.weak_entity();
+        let mut footer = SheetFooter::new();
+        if reviewing {
+            let edit = cx.weak_entity();
+            footer = footer.child(
+                Button::tonal("source-edit", t!("profiles.sources.edit").into_owned()).on_activate(
+                    move |_, cx| {
+                        let _ = edit.update(cx, |this, cx| {
+                            this.preview = None;
+                            cx.notify();
+                        });
+                    },
+                ),
+            );
+        }
+        let action = if reviewing {
+            t!("common.apply")
+        } else {
+            t!("profiles.sources.preview")
+        };
+        footer = footer.child(
+            Button::tonal("source-submit", action.into_owned())
+                .disabled(self.busy || self.selected.is_some() || self.initial == self.draft)
+                .loading(self.busy)
+                .on_activate(move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.submit(window, cx));
+                }),
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sources-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(footer)
+    }
+}

@@ -10,6 +10,7 @@ mod history_sheet;
 pub mod import_sheet;
 pub mod meta_sheet;
 mod preview_sheet;
+mod source_sheet;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

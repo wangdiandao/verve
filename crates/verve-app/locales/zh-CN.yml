@@ -374,6 +374,24 @@ proxies:
     show_more_nodes: "加载更多（剩余 %{remaining} 个）"
 
 profiles:
+  sources:
+    title: "节点来源"
+    source: "选择来源"
+    search: "搜索节点"
+    groups: "目标组"
+    alias: "别名"
+    add: "添加节点"
+    preview: "预览"
+    edit: "返回编辑"
+    reset: "恢复基础配置"
+    empty: "无匹配节点"
+    dialer: "仅拨号"
+    remove: "移除 %{name}"
+    more: "更多节点"
+    node: "选择节点"
+    selected: "已选节点"
+    reload: "重新加载"
+    duplicate: "该名称已被使用"
   history:
     action: "版本历史"
     title: "版本历史 · %{name}"
