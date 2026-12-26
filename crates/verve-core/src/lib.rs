@@ -21,8 +21,8 @@ mod updater;
 pub use client_import::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientKernelPlan,
     ClientNetworkPlan, ClientPreferencesPlan, ClientProfilePlan, FlClashComposition,
-    FlClashReference, FlClashSource, ImportClient, MISSING_REMOTE_PLACEHOLDER_YAML,
-    detect_installed_clients, read_client_import_plan,
+    FlClashReference, FlClashSource, ImportClient, MISSING_REMOTE_PLACEHOLDER_YAML, RoutingCount,
+    RoutingReview, RoutingVariants, detect_installed_clients, read_client_import_plan,
 };
 pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
