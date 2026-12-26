@@ -278,6 +278,10 @@ flowchart LR
 
 Before the override pipeline, `verve-compiler` can build a candidate from one base document and an ordered selection of nodes from other raw profiles. Only selected node definitions cross the source boundary. The base owns group membership, rules, DNS, listeners and providers. Each selection names the source ID, original node, optional stable alias and existing destination groups. A node can also be selected solely as a dialer. Imported dialers resolve within their own selection or to built-in outbounds. The compiler rewrites their references to final names and returns a mapping to source IDs and original names. It rejects missing or ambiguous references, duplicate sources, name collisions and dialer cycles before returning any candidate. Source scripts are never executed by composition.
 
+#### Profile source bindings
+
+The optional `profile_node_sources` settings map binds a base profile ID to an ordered list of node selections. A binding uses cached raw YAML, not another composition. Referenced profiles cannot be deleted and compositions cannot be nested. Preview captures the base, selected sources and compilation settings. Confirmation rechecks them before applying the prepared result. Removing all bindings returns to the raw base. Source refresh and history restore preflight dependent profiles and reload the active dependent before committing. Archive review uses archived source files. The base retains its own device inbound policy. Older clients discard bindings on save.
+
 ### 5.3 Kernel transport & on-demand telemetry (`verve-kernel-mihomo` & `TelemetryHub`)
 
 - **Local pipe control plane by default**: Communicates with Mihomo via `external-controller-pipe` (Windows Named Pipe) or `external-controller-unix` (Unix Domain Socket) with decoupled reload timeouts (`DEFAULT_RELOAD_TIMEOUT`) and transient retry/backoff, eliminating local TCP port collisions and unauthenticated exposure. TCP listening is strictly opt-in with a high-entropy secret.

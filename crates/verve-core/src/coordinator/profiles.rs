@@ -416,6 +416,12 @@ pub(super) fn system_proxy_url(
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_profile_command(&mut self, command: ProfileCommand) {
         match command {
+            ProfileCommand::PreviewComposition { id, sources, reply } => {
+                let _ = reply.send(self.preview_composition(id, sources).await);
+            }
+            ProfileCommand::ApplyComposition { preview, reply } => {
+                let _ = reply.send(self.apply_composition(*preview).await);
+            }
             ProfileCommand::PreviewRefresh { profile_id, reply } => {
                 self.preview_subscription(profile_id, reply)
             }
@@ -1571,6 +1577,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .position(|entry| entry.id == profile_id)
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
+        if self.syncable.dependents_of(profile_id).next().is_some() {
+            return Err(CoreError::InvalidInput(
+                "Profile is used by a composition".into(),
+            ));
+        }
         let was_active = self.syncable.active_profile_id.as_deref() == Some(profile_id);
         if was_active && self.supervisor.is_running() {
             self.handle_stop_kernel().await?;
@@ -1580,6 +1591,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.syncable
             .quick_rules
             .retain(|entry| entry.profile_id.as_deref() != Some(profile_id));
+        self.syncable.profile_node_sources.remove(profile_id);
         self.syncable.set_profile_web_page_url(profile_id, None);
         if was_active {
             self.syncable.active_profile_id = None;

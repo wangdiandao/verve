@@ -63,6 +63,7 @@ impl std::fmt::Debug for SubscriptionPreview {
 }
 
 struct Candidate {
+    sources: crate::coordinator::composition::Sources,
     inputs: (ProfileEntry, String, CompileContext),
     compiler: Arc<CompilerPipeline>,
     revision: u64,
@@ -192,7 +193,7 @@ impl Candidate {
                 }
                 Ok(report)
             };
-            let prepared = render(raw)?;
+            let prepared = render(&self.sources.render(&self.inputs.0.id, raw)?)?;
             let before = match running {
                 Some(yaml) => yaml,
                 None => render(&self.inputs.1)?.yaml.unwrap_or_default(),
@@ -236,6 +237,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         id: String,
         mut reply: oneshot::Sender<Result<SubscriptionPreview, CoreError>>,
     ) {
+        let sources = match self.sources(&self.syncable, &id) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
         let (inputs, (url, options)) = match self
             .build_compile_inputs(&id)
             .and_then(|inputs| Ok((inputs, self.prepare_remote_fetch_options(&id)?)))
@@ -274,6 +282,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     None => None,
                 };
                 let candidate = Candidate {
+                    sources,
                     inputs,
                     compiler,
                     revision,
@@ -311,6 +320,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             || c.active != self.syncable.active_profile_id
             || c.revision != self.snapshots.snapshot().profiles.revision
             || c.selections != self.preview_selections(id)
+            || c.sources != self.sources(&self.syncable, id)?
             || c.inputs != self.build_compile_inputs(id)?
             || c.options != self.prepare_remote_fetch_options(id)?.1
         {
