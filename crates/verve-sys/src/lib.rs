@@ -17,6 +17,7 @@ pub mod hotkey;
 pub mod identity;
 pub mod instance;
 pub mod netinfo;
+pub mod network_identity;
 mod platform;
 pub mod power_net;
 pub mod shell_open;
@@ -54,6 +55,10 @@ pub use instance::{
 pub use netinfo::{
     NetworkInterfaceSummary, PhysicalOutboundAddrs, TcpPortUsage, collect_network_interfaces,
     discover_physical_outbound_addrs, flush_dns_cache, inspect_tcp_port_usage,
+};
+pub use network_identity::{
+    LocalNetworkId, NetworkIdentity, NetworkIdentityBackend, NetworkInterfaceKind,
+    OsNetworkIdentityBackend,
 };
 pub use power_net::PowerNetMonitor;
 pub use shell_open::{
