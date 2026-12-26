@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::{
     CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_STATE_DB_SCHEMA_VERSION, CURRENT_SYNCABLE_SCHEMA_VERSION,
-    ConfigManager, KV_META_GEO_LAST_CHECKED, KV_META_GEO_LAST_RESULT,
+    ConfigManager, KV_META_GEO_LAST_CHECKED, KV_META_GEO_LAST_RESULT, StateStore,
 };
 use verve_core::kernel::{
     ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
@@ -362,6 +362,25 @@ async fn geodata_custom_geox_url_respected_and_never_overwritten_with_default() 
     handle.shutdown().await.unwrap();
 }
 
+async fn wait_for_scheduled_result(store: &StateStore, expected: i64) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some((raw, timestamp)) = store.get_kv_meta(KV_META_GEO_LAST_RESULT).unwrap()
+            && timestamp == expected
+        {
+            let result: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(result["automatic"], true);
+            assert_eq!(result["ok"], true, "{result}");
+            return result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for scheduled GeoData result at {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 #[tokio::test]
 async fn geodata_allow_online_gate_scheduled_check_and_pending_apply() {
     let valid_geosite = b"\x0A\x10scheduled-geosite".to_vec();
@@ -426,7 +445,12 @@ async fn geodata_allow_online_gate_scheduled_check_and_pending_apply() {
     .unwrap();
     assert_eq!(count_pending_geo_files(&runtime_dir), 1);
 
-    let clock = Arc::new(AtomicI64::new(1_760_600_000));
+    const FIRST: i64 = 1_760_600_000;
+    const NEXT: i64 = FIRST + 7 * 86_400;
+    let store = cfg_on.open_state_store().unwrap();
+    let clock = Arc::new(AtomicI64::new(FIRST));
+    let early_ticks = Arc::new(AtomicUsize::new(0));
+    let ticks = Arc::clone(&early_ticks);
     let clock_c = Arc::clone(&clock);
     let mut handle_on = AppCoordinator::spawn(
         cfg_on,
@@ -442,38 +466,40 @@ async fn geodata_allow_online_gate_scheduled_check_and_pending_apply() {
             bootstrap_settle_timeout_override: Some(Duration::from_millis(20)),
             initial_geo_update_delay_override: Some(Duration::from_millis(20)),
             auto_update_tick_interval_override: Some(Duration::from_millis(20)),
-            geo_clock: Some(Arc::new(move || clock_c.load(Ordering::SeqCst))),
+            geo_clock: Some(Arc::new(move || {
+                let now = clock_c.load(Ordering::SeqCst);
+                if now == NEXT - 1 {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+                now
+            })),
             ..Default::default()
         },
     )
     .expect("spawn coordinator");
 
-    // Wait for scheduled check to hit the mock server once.
+    // Completion sets the interval anchor after the checksum and file requests.
+    let first = wait_for_scheduled_result(&store, FIRST).await;
+    assert_eq!(first["updated"], 1);
+    assert_eq!(server.file_hits.load(Ordering::SeqCst), 1);
+
+    // Let the coordinator evaluate the interval before advancing to the exact boundary.
+    clock.store(NEXT - 1, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while server.sum_hits.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for scheduled GeoData check"
-        );
+    while early_ticks.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "waiting for pre-deadline ticks");
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         server.sum_hits.load(Ordering::SeqCst),
         1,
         "scheduled check must not repeat before 7 days elapse"
     );
 
-    // Advance virtual clock by 7 days -> triggers second scheduled check (incrementally skipped!).
-    clock.store(1_760_600_000 + 7 * 86_400, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while server.sum_hits.load(Ordering::SeqCst) < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for 7-day GeoData check"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    clock.store(NEXT, Ordering::SeqCst);
+    let second = wait_for_scheduled_result(&store, NEXT).await;
+    assert_eq!(second["skipped_up_to_date"], 1);
+    assert_eq!(server.sum_hits.load(Ordering::SeqCst), 2);
     assert_eq!(server.file_hits.load(Ordering::SeqCst), 1);
 
     // Verify SetGeoAutoUpdateIntervalDays persists and validates.
