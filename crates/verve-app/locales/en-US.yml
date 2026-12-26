@@ -374,6 +374,24 @@ proxies:
     show_more_nodes: "Show more (%{remaining} remaining)"
 
 profiles:
+  sources:
+    title: "Node sources"
+    source: "Source"
+    search: "Search nodes"
+    groups: "Destination groups"
+    alias: "Alias"
+    add: "Add node"
+    preview: "Preview"
+    edit: "Back to edit"
+    reset: "Restore base profile"
+    empty: "No matching nodes"
+    dialer: "Dialer only"
+    remove: "Remove %{name}"
+    more: "More nodes"
+    node: "Select node"
+    selected: "Selected nodes"
+    reload: "Reload"
+    duplicate: "Name already in use"
   history:
     action: "Version history"
     title: "Version history · %{name}"

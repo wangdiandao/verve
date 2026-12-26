@@ -373,6 +373,26 @@ impl ProfilesView {
             );
         }
 
+        let settings = &self.store.read(cx).settings().syncable;
+        if settings.profile_node_sources.contains_key(&entry.id)
+            || (settings.dependents_of(&entry.id).next().is_none()
+                && settings.profiles.iter().any(|p| {
+                    p.id != entry.id && !settings.profile_node_sources.contains_key(&p.id)
+                }))
+        {
+            let view = cx.weak_entity();
+            let base = entry.id.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-sources-{idx}"),
+                    rust_i18n::t!("profiles.sources.title").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::ACCOUNT_TREE))
+                .on_activate(move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.open_node_sources(&base, window, cx));
+                }),
+            );
+        }
         if let Some(url) = homepage_url {
             let homepage_cmds = self.commands.clone();
             overflow_items.push(

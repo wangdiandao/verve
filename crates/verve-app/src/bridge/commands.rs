@@ -933,6 +933,34 @@ impl CommandDispatcher {
             .await
     }
 
+    pub(crate) async fn node_inventory(
+        &self,
+        id: String,
+    ) -> Result<verve_core::compiler::composition::NodeInventory, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.node_inventory(id).await })
+            .await
+    }
+
+    pub(crate) async fn preview_composition(
+        &self,
+        id: String,
+        sources: Vec<verve_core::config::composition::NodeSource>,
+    ) -> Result<verve_core::CompositionPreview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.preview_composition(id, sources).await })
+            .await
+    }
+
+    pub(crate) async fn apply_composition(
+        &self,
+        preview: verve_core::CompositionPreview,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.apply_composition(preview).await })
+            .await
+    }
+
     pub(crate) async fn subscription_history(
         &self,
         id: String,

@@ -229,6 +229,10 @@ flowchart LR
 
 The sanitized diagnostic summary pairs requested and observed states for System Proxy and TUN. Status badges distinguish pending verification, repair, a stopped kernel and a mismatch. Opening diagnostics reads the latest observation without applying network settings.
 
+### Node sources
+
+Open Node sources from the profile card to review bindings. Choose a source, search its nodes, select destination groups and optionally set an alias. Dialer-only nodes need no group. Preview the final names and groups, return to edit or confirm to apply. Confirming the removal of the last binding restores the base profile.
+
 ### Subscription update preview
 
 Choose **Preview update** from a remote profile’s overflow menu. The sheet lists affected selections first, followed by changes to compiled proxies, groups, rules and DNS. Apply requires a completed preview. Dismissing discards the candidate. Direct, batch and scheduled refreshes keep their existing behavior.
