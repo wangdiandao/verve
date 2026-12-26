@@ -1202,6 +1202,7 @@ settings:
         incompatible_script: "脚本“%{name}”不兼容，已跳过：%{reason}"
         overrides_combined: "已将 %{count} 个覆写合并到“%{target}”的 Merge 配置"
         composition:
+          convert: "组合 %{id} · %{groups} 个组 · %{rules} 条规则"
           title: "FlClash 组合"
           skipped: "已跳过"
           group: "组 %{group}"

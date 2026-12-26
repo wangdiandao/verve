@@ -1202,6 +1202,7 @@ settings:
         incompatible_script: "Script \"%{name}\" is incompatible and was skipped: %{reason}"
         overrides_combined: "Combined %{count} overrides into Merge config for \"%{target}\""
         composition:
+          convert: "Composition %{id} · Groups %{groups} · Rules %{rules}"
           title: "FlClash composition"
           skipped: "Skipped"
           group: "Group %{group}"

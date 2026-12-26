@@ -1,6 +1,7 @@
 //! Parser for FlClash (v0.8.x JSON and v0.9.x+ SQLite live directory / `backup.zip`).
 
 mod composition;
+mod convert;
 
 pub(super) use composition::{Composition, describe_compositions};
 
@@ -657,6 +658,7 @@ fn load_v1_sqlite_profiles(
     }
 
     *compositions = composition::read(&conn, &profile_rows);
+    plan.compositions = convert::candidates(&conn, &profile_rows, &profile_rules, &disabled_rules);
     true
 }
 
