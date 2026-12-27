@@ -95,6 +95,7 @@ struct TelemetryHubInner<K> {
     /// Session-scoped per-process and per-domain traffic aggregator updated on every
     /// `TelemetryKind::Connections` frame and cleared immediately when the last lease drops.
     conn_agg: Mutex<ConnectionAggregator>,
+    usage: crate::usage::UsageFeed,
 }
 
 impl<K> Drop for TelemetryHubInner<K> {
@@ -216,6 +217,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 slots: Mutex::new(Default::default()),
                 prev_conns: Mutex::new(HashMap::new()),
                 conn_agg: Mutex::new(ConnectionAggregator::new()),
+                usage: Default::default(),
             }),
         }
     }
@@ -253,6 +255,17 @@ impl<K: ProxyKernel> TelemetryHub<K> {
             kind,
             releaser: Arc::clone(&self.inner) as Arc<dyn LeaseReleaser>,
         }
+    }
+
+    /// Start the sole usage recorder on this hub, sharing the existing connections stream.
+    /// Returns `None` after shutdown or when another recorder is already subscribed.
+    pub fn subscribe_usage(&self) -> Option<crate::UsageSubscription> {
+        if self.inner.root_token.is_cancelled() {
+            return None;
+        }
+        self.inner
+            .usage
+            .subscribe(|| self.acquire(TelemetryKind::Connections))
     }
 
     /// Returns the active lease reference count for `kind`.
@@ -309,6 +322,14 @@ impl<K: ProxyKernel> TelemetryHub<K> {
         }
         if let Some(prev_cancel) = slot.cancel.take() {
             prev_cancel.cancel();
+            if kind == TelemetryKind::Connections {
+                self.inner.usage.publish(
+                    &self.inner.root_token,
+                    self.inner.snapshots.snapshot().runtime.kernel_generation,
+                    now_unix_ms(),
+                    None,
+                );
+            }
         }
         if let Some(prev_task) = slot.task.take()
             && !prev_task.is_finished()
@@ -481,6 +502,11 @@ async fn run_stream_loop<K: ProxyKernel>(
             }
         }
 
+        if should_reconnect && kind == TelemetryKind::Connections {
+            inner
+                .usage
+                .publish(&cancel, kernel_generation, now_unix_ms(), None);
+        }
         if !should_reconnect || cancel.is_cancelled() {
             break;
         }
@@ -600,6 +626,12 @@ fn apply_telemetry_event<K: ProxyKernel>(
         } => {
             let now = Instant::now();
             let now_ms = now_unix_ms();
+            inner.usage.publish(
+                cancel,
+                kernel_generation,
+                now_ms,
+                Some((upload_total, download_total)),
+            );
             let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
             let mut deltas: Vec<(u64, u64, bool)> = Vec::with_capacity(connections.len());
             {
@@ -794,6 +826,99 @@ mod tests {
             });
             Ok(Box::pin(stream))
         }
+    }
+
+    #[tokio::test]
+    async fn usage_shares_the_active_stream_and_detaches_synchronously() {
+        let snapshots = Arc::new(SnapshotStore::default());
+        let (tx, rx) = mpsc::channel(8);
+        let kernel = Arc::new(ScriptedTelemetryKernel::new(vec![rx]));
+        let hub = TelemetryHub::new(kernel, Arc::clone(&snapshots));
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 0);
+        let view = hub.acquire(TelemetryKind::Connections);
+        let emit = |n| {
+            let snapshots = snapshots.clone();
+            let tx = tx.clone();
+            async move {
+                tx.send(Ok(TelemetryEvent::Connections {
+                    upload_total: n,
+                    download_total: 2 * n,
+                    connections: Vec::new(),
+                }))
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while snapshots.snapshot().telemetry.total_upload_bytes != n {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        emit(20).await;
+        let mut usage = hub.subscribe_usage().unwrap();
+        assert!(hub.subscribe_usage().is_none());
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 2);
+        emit(25).await;
+        emit(30).await;
+        let first = usage.flush();
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].upload_bytes, first[0].download_bytes), (5, 10));
+        assert!(usage.flush().is_empty());
+        emit(33).await;
+        drop(view);
+        let tail = std::thread::spawn(move || usage.finish()).join().unwrap();
+        assert_eq!(tail[0].upload_bytes, 3);
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 0);
+        drop(hub.subscribe_usage().unwrap());
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 0);
+        hub.shutdown().await;
+        assert!(hub.subscribe_usage().is_none());
+    }
+
+    #[tokio::test]
+    async fn usage_reset_replaces_queue_and_discards_pending_bytes_and_gaps() {
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            Arc::new(SnapshotStore::default()),
+        );
+        let mut usage = hub.subscribe_usage().unwrap();
+        let emit = |n| {
+            hub.inner
+                .usage
+                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)))
+        };
+        emit(120);
+        emit(125);
+        emit(0);
+        assert!(usage.take_ready().is_empty());
+        emit(202);
+        emit(205);
+        usage.reset();
+        emit(300);
+        assert!(usage.flush().is_empty());
+        emit(302);
+        let batch = usage.finish();
+        assert_eq!(batch.len(), 1);
+        assert_eq!((batch[0].upload_bytes, batch[0].gaps), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn usage_overflow_reports_dropped_frames_and_drains_the_whole_tail() {
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            Arc::new(SnapshotStore::default()),
+        );
+        let usage = hub.subscribe_usage().unwrap();
+        for n in 0..300 {
+            hub.inner
+                .usage
+                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)));
+        }
+        let result = usage.finish();
+        assert_eq!(result.len(), 1);
+        assert_eq!((result[0].upload_bytes, result[0].gaps), (255, 44));
     }
 
     fn make_conn(id: &str, upload: u64, download: u64) -> ConnectionInfo {
