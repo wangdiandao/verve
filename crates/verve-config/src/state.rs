@@ -795,7 +795,7 @@ fn saturate_u64_to_sql_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn sql_i64_to_u64(column: usize, value: i64) -> rusqlite::Result<u64> {
+pub(crate) fn sql_i64_to_u64(column: usize, value: i64) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(
             column,
