@@ -635,6 +635,19 @@ profiles:
     saved_toast: "Saved metadata for \"%{name}\""
 
 activity:
+  usage:
+    pause: "Pause recording"
+    title: "Usage history"
+    record: "Record in background"
+    hour: "Hourly"
+    day: "Daily"
+    up: "Upload"
+    down: "Download"
+    empty: "No usage recorded"
+    gap: "Gaps"
+    clear: "Clear history"
+    confirm: "Clear all usage history?"
+    description: "All hourly and daily totals on this device will be deleted."
   title: "Activity"
   tabs_label: "Activity views"
   refresh_rules: "Refresh"

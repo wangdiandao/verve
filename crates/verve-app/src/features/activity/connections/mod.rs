@@ -1299,5 +1299,18 @@ pub(crate) fn render_connections_tab(
         }
     }
 
+    let weak = cx.weak_entity();
+    dock = dock.child(render_dock_icon_button(
+        "activity-usage",
+        "activity-usage-tip",
+        rust_i18n::t!("activity.usage.title").into_owned(),
+        Symbol::HISTORY,
+        false,
+        false,
+        false,
+        move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.open_usage_history(window, cx));
+        },
+    ));
     (body, dock.into_any_element())
 }

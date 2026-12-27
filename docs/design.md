@@ -245,6 +245,10 @@ The sanitized diagnostic summary pairs requested and observed states for System 
 
 Open Node sources from the profile card to review bindings. Choose a source, search its nodes and inline providers, select destination groups and optionally set an alias. All nodes follows additions and removals in the source profile. Like inline providers, it requires a group. Groups that include every provider stay selected. Dialer-only nodes need no group. Preview the final names and groups, return to edit or confirm to apply. Confirming the removal of the last binding restores the base profile.
 
+### Usage history
+
+Open usage history from the Activity connections dock. The local background recorder starts disabled. Pausing retains history. Hourly and daily views label the start of each UTC bucket in local time and show upload, download and gaps. Refresh reads new totals. Clearing requires confirmation and preserves the recording preference.
+
 ### Rule fragments
 
 Open fragments from the Rules dock in Activity. Select a profile to pause, reorder or unlink its references. The editor assigns a named fragment to multiple profiles. Deleting a fragment removes all its references. Preview lists profiles whose effective rules change. Returning to edit retains the draft until confirmation.

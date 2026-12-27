@@ -550,6 +550,10 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     }
 
     cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_usage_history(window, cx));
+        assert!(sheet_host.read(cx).is_open(cx));
+        let _ = window.draw(cx);
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
         let _empty_providers = view.update(cx, |v, cx| v.open_rule_providers_sheet(window, cx));
         assert!(sheet_host.read(cx).is_open(cx));
         let _ = window.draw(cx);

@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- View local traffic history and control recording from the Activity connections dock.
+
 - Record local hourly and daily traffic totals on request, with pause and clear controls.
 
 - Bind profiles to Windows networks on this device, preserving manual selections on the current network.

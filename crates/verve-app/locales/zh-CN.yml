@@ -635,6 +635,19 @@ profiles:
     saved_toast: "已保存「%{name}」的配置元信息"
 
 activity:
+  usage:
+    pause: "暂停记录"
+    title: "历史用量"
+    record: "后台记录用量"
+    hour: "分时"
+    day: "每日"
+    up: "上传"
+    down: "下载"
+    empty: "暂无用量记录"
+    gap: "记录缺口"
+    clear: "清空历史"
+    confirm: "清空全部用量记录？"
+    description: "将删除本机所有分时和每日记录。"
   title: "活动"
   tabs_label: "活动视图"
   refresh_rules: "刷新"

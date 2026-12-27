@@ -7,6 +7,7 @@ mod fragments;
 pub mod logs;
 pub mod quick_rules_manage_sheet;
 pub mod rules;
+mod usage;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
