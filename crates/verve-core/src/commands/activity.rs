@@ -34,6 +34,27 @@ pub struct DisconnectReport {
 /// Activity inspection and log/connection management commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ActivityCommand {
+    /// Enable or pause device-local byte accounting.
+    SetUsageRecording {
+        /// Desired recording state.
+        enabled: bool,
+        /// Completion after the local preference is committed.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Read local UTC buckets, including the current partial sample.
+    UsageHistory {
+        /// Width of the requested buckets.
+        period: verve_config::UsagePeriod,
+        /// Half-open range of bucket start times.
+        range: std::ops::Range<i64>,
+        /// Result for this query.
+        reply: Option<oneshot::Sender<Result<crate::UsageHistory, CoreError>>>,
+    },
+    /// Erase local totals and begin a new sampling interval.
+    ClearUsageHistory {
+        /// Completion after the writer has reset.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Fetches active routing rules and external rule providers into `ActivitySlice`.
     RefreshRules {
         /// Optional reply channel receiving [`RuleSnapshot`].
@@ -88,6 +109,39 @@ pub enum ActivityCommand {
 }
 
 impl CommandBus {
+    /// Enable or pause recording on this device.
+    pub async fn set_usage_recording(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::SetUsageRecording {
+                enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+    /// Read all UTC bucket starts inside the half-open Unix time range.
+    pub async fn usage_history(
+        &self,
+        period: verve_config::UsagePeriod,
+        range: std::ops::Range<i64>,
+    ) -> Result<crate::UsageHistory, CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::UsageHistory {
+                period,
+                range,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+    /// Clear only this device's persisted usage and reset the sampler.
+    pub async fn clear_usage_history(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::ClearUsageHistory { reply: Some(reply) })
+        })
+        .await
+    }
+
     /// Fetches active routing rules and rule providers into `ActivitySlice`.
     pub async fn refresh_rules(&self) -> Result<RuleSnapshot, CoreError> {
         self.call(|reply| {

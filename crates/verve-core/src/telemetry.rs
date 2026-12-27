@@ -829,6 +829,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_history_records_only_observed_increments_and_releases_on_pause() {
+        use verve_config::{ConfigManager, UsagePeriod};
+        use verve_kernel::{DirectProcessSupervisor, KernelSupervisor};
+        let dir = tempfile::tempdir().unwrap();
+        let start = |rx| {
+            crate::AppCoordinator::spawn(
+                ConfigManager::open(dir.path()).unwrap(),
+                verve_compiler::CompilerPipeline::default(),
+                KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+                Arc::new(ScriptedTelemetryKernel::new(vec![rx])),
+                crate::CoordinatorConfig::default(),
+            )
+            .unwrap()
+        };
+        let (tx, rx) = mpsc::channel(12);
+        let mut handle = start(rx);
+        let snapshots = handle.snapshots().clone();
+        let bus = handle.bus();
+        let history = || bus.usage_history(UsagePeriod::Hour, 0..i64::MAX);
+        assert!(!history().await.unwrap().recording);
+        assert_eq!(handle.telemetry().ref_count(TelemetryKind::Connections), 0);
+        assert!(!dir.path().join("usage.db").exists());
+        bus.set_usage_recording(true).await.unwrap();
+        bus.set_usage_recording(true).await.unwrap();
+        assert_eq!(handle.telemetry().ref_count(TelemetryKind::Connections), 1);
+        let emit = |n| {
+            let snapshots = snapshots.clone();
+            let tx = tx.clone();
+            async move {
+                tx.send(Ok(TelemetryEvent::Connections {
+                    upload_total: n,
+                    download_total: 2 * n,
+                    connections: Vec::new(),
+                }))
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while snapshots.snapshot().telemetry.total_upload_bytes != n {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        emit(100).await;
+        emit(109).await;
+        for _ in 0..2 {
+            let h = history().await.unwrap();
+            assert!(h.recording);
+            assert_eq!(h.buckets.iter().map(|b| b.upload_bytes).sum::<u64>(), 9);
+        }
+        emit(150).await;
+        bus.clear_usage_history().await.unwrap();
+        assert!(history().await.unwrap().buckets.is_empty());
+        emit(160).await;
+        emit(163).await;
+        handle.shutdown().await.unwrap();
+        let (_tx, rx) = mpsc::channel(8);
+        let mut restored = start(rx);
+        let bus = restored.bus();
+        let h = bus
+            .usage_history(UsagePeriod::Day, 0..i64::MAX)
+            .await
+            .unwrap();
+        assert!(h.recording);
+        assert_eq!(h.buckets.iter().map(|b| b.download_bytes).sum::<u64>(), 6);
+        bus.set_usage_recording(false).await.unwrap();
+        assert_eq!(
+            restored.telemetry().ref_count(TelemetryKind::Connections),
+            0
+        );
+        bus.clear_usage_history().await.unwrap();
+        assert!(
+            bus.usage_history(UsagePeriod::Day, 0..i64::MAX)
+                .await
+                .unwrap()
+                .buckets
+                .is_empty()
+        );
+        restored.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn usage_shares_the_active_stream_and_detaches_synchronously() {
         let snapshots = Arc::new(SnapshotStore::default());
         let (tx, rx) = mpsc::channel(8);

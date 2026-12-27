@@ -310,6 +310,10 @@ A kernel generation advances on start, stop or process identity changes. Connect
 
 The store keeps 168 UTC hours and 90 UTC days including the current buckets. Receipts expire with their daily totals. Opening and writing advance the retention cutoffs monotonically. Queries select bucket starts in a half-open Unix time range. The caller supplies the clock, converts timestamps for display and reports recording gaps. The database file is capped at 100 MiB. A failed write rolls back the entire batch.
 
+#### Usage recording
+
+Recording defaults to off. A dedicated writer owns a connections lease and commits local byte totals and gaps every minute and on query, pause or shutdown. The first sample establishes a baseline. Failed writes retain up to 120 batches with stable sequence numbers for retry. Overflow contributes a gap. Pausing releases the lease and keeps history. Clearing rotates the store token and resets the sampling baseline. Queries without an existing database return empty when recording is off.
+
 ### 5.4 Privileged supervisor & authenticated IPC (`verve-service` & `verve-protocol`)
 
 `verve-service` is strictly a minimal, zero-business-logic process supervisor:

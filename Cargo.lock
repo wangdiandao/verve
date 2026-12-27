@@ -8596,6 +8596,7 @@ dependencies = [
  "arc-swap",
  "futures-util",
  "percent-encoding",
+ "rand 0.10.5",
  "regex 1.13.2",
  "reqwest",
  "rusqlite",
