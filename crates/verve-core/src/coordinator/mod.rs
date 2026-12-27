@@ -780,6 +780,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         watchdog_tick.tick().await;
 
         loop {
+            self.observe_backup_edits();
             tokio::select! {
                 maybe_cmd = rx.recv() => {
                     let Some(command) = maybe_cmd else {
