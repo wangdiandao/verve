@@ -18,6 +18,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{BackupMeta, SyncError};
 
+mod automatic;
+pub use automatic::{LocalAutoBackup, create_local_auto_backup};
 mod preview;
 pub use preview::{PreparedRestore, RestoreChanges, recover_interrupted_restore};
 
@@ -293,7 +295,23 @@ pub fn create_encrypted_archive_with_fingerprint(
 
     let files = collect_syncable_files(manager)?;
     let fingerprint = fingerprint_syncable_files(&files);
+    let (archive, meta) = pack_archive(
+        &files,
+        passphrase,
+        kdf_params,
+        auto_snapshot,
+        created_at_override,
+    )?;
+    Ok((archive, meta, fingerprint))
+}
 
+fn pack_archive(
+    files: &BTreeMap<String, Vec<u8>>,
+    passphrase: &str,
+    kdf_params: ArchiveKdfParams,
+    auto_snapshot: bool,
+    created_at_override: Option<u64>,
+) -> Result<(Vec<u8>, BackupMeta), SyncError> {
     let created_at_unix_secs = created_at_override.unwrap_or_else(now_unix_secs);
     let manifest = ArchiveManifest {
         format_version: u32::from(ARCHIVE_FORMAT_VERSION),
@@ -314,7 +332,7 @@ pub fn create_encrypted_archive_with_fingerprint(
             .map_err(|err| SyncError::InvalidArchive(format!("zip write error: {err}")))?;
         writer.write_all(&manifest_bytes)?;
 
-        for (rel_path, content) in &files {
+        for (rel_path, content) in files {
             writer
                 .start_file(rel_path, options)
                 .map_err(|err| SyncError::InvalidArchive(format!("zip write error: {err}")))?;
@@ -373,7 +391,7 @@ pub fn create_encrypted_archive_with_fingerprint(
         checksum_sha256,
     };
 
-    Ok((archive, meta, fingerprint))
+    Ok((archive, meta))
 }
 
 struct ValidatedEncryptedArchive {
