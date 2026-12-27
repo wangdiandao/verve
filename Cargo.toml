@@ -58,7 +58,7 @@ http = "1.5"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
-ksni = "0.3"
+ksni = "0.4"
 libc = "0.2"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 percent-encoding = "2.3"
