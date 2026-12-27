@@ -18,6 +18,8 @@ all-features = true
 unmaintained = "workspace"
 yanked = "deny"
 ignore = [
+    # Only the Linux GPUI graph requires 5.19.0. Bans below and CI enforce the exact exception.
+    { id = "RUSTSEC-2026-0724", reason = "unshipped Linux GPUI only, restricted by zbus bans and target checks" },
     # Build-time only: `sysproxy`'s build script renders templates through `interfaces` ->
     # `handlebars 0.29` -> `regex 0.2` / `thread_local 0.3`. Neither crate is linked into the
     # shipped binaries and the build only compiles trusted, hard-coded patterns.
@@ -59,6 +61,9 @@ wildcards = "deny"
 # Internal path dependencies are pinned with `=x.y.z` and never published.
 allow-wildcard-paths = true
 deny = [
+    { crate = "zbus:<5.19.0", reason = "RUSTSEC-2026-0724" },
+    { crate = "zbus:>5.19.0, <6.9.0", reason = "RUSTSEC-2026-0724" },
+    { crate = "zbus:=5.19.0", wrappers = ["accesskit_unix", "ashpd", "atspi-common", "atspi-proxies"], reason = "unshipped Linux GPUI only" },
     # TLS goes through rustls everywhere; never link the system OpenSSL / SChannel wrappers.
     { crate = "openssl-sys", reason = "use rustls" },
     { crate = "native-tls", reason = "use rustls" },

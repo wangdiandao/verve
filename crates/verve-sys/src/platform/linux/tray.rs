@@ -104,7 +104,7 @@ impl ksni::Tray for KsniState {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
         if self.click_debouncer.allow_now() {
             self.send_basic(TrayAction::ToggleWindow);
         }
@@ -121,7 +121,7 @@ impl ksni::Tray for KsniState {
                 } else {
                     self.state.labels.show_window.clone()
                 },
-                activate: Box::new(move |this: &mut Self| {
+                activate: Box::new(move |this: &mut Self, _token| {
                     this.send_basic(if is_visible {
                         TrayAction::HideWindow
                     } else {
@@ -134,7 +134,7 @@ impl ksni::Tray for KsniState {
             ksni::MenuItem::Separator,
             RadioGroup {
                 selected: self.mode_index(),
-                select: Box::new(|this: &mut Self, idx| {
+                select: Box::new(|this: &mut Self, idx, _token| {
                     let mode = match idx {
                         1 => "global",
                         2 => "direct",
@@ -162,7 +162,7 @@ impl ksni::Tray for KsniState {
             CheckmarkItem {
                 label: self.state.labels.system_proxy.clone(),
                 checked: self.state.system_proxy_enabled,
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     this.send_basic(TrayAction::ToggleSystemProxy);
                 }),
                 ..Default::default()
@@ -171,7 +171,7 @@ impl ksni::Tray for KsniState {
             CheckmarkItem {
                 label: self.state.labels.tun_mode.clone(),
                 checked: self.state.tun_enabled,
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     this.send_basic(TrayAction::ToggleTun);
                 }),
                 ..Default::default()
@@ -215,7 +215,7 @@ impl ksni::Tray for KsniState {
                     CheckmarkItem {
                         label: profile.name.clone(),
                         checked: profile.active,
-                        activate: Box::new(move |this: &mut Self| {
+                        activate: Box::new(move |this: &mut Self, _token| {
                             this.send_rich(TrayRichAction::SelectProfile(id.clone()));
                         }),
                         ..Default::default()
@@ -234,7 +234,7 @@ impl ksni::Tray for KsniState {
                 );
             }
             items.push(
-                SubMenu {
+                Submenu {
                     label: self.dynamic.profiles_label.clone(),
                     submenu,
                     ..Default::default()
@@ -280,7 +280,7 @@ impl ksni::Tray for KsniState {
                         CheckmarkItem {
                             label,
                             checked: node.active,
-                            activate: Box::new(move |this: &mut Self| {
+                            activate: Box::new(move |this: &mut Self, _token| {
                                 this.send_rich(TrayRichAction::SelectOutboundNode {
                                     group: g.clone(),
                                     node: n.clone(),
@@ -317,7 +317,7 @@ impl ksni::Tray for KsniState {
                     _ => title_prefix.to_owned(),
                 };
                 items.push(
-                    SubMenu {
+                    Submenu {
                         label,
                         submenu: build_group_items(group),
                         ..Default::default()
@@ -342,7 +342,7 @@ impl ksni::Tray for KsniState {
                             Some(sel) if !sel.is_empty() => format!("{} · {sel}", group.name),
                             _ => group.name.clone(),
                         };
-                        SubMenu {
+                        Submenu {
                             label: group_label,
                             submenu: build_group_items(group),
                             ..Default::default()
@@ -361,7 +361,7 @@ impl ksni::Tray for KsniState {
                     );
                 }
                 items.push(
-                    SubMenu {
+                    Submenu {
                         label: parent_label,
                         submenu: parent_items,
                         ..Default::default()
@@ -375,7 +375,7 @@ impl ksni::Tray for KsniState {
             items.push(
                 StandardItem {
                     label: self.dynamic.copy_terminal_proxy_label.clone(),
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _token| {
                         this.send_rich(TrayRichAction::CopyTerminalProxyCommand);
                     }),
                     ..Default::default()
@@ -388,7 +388,7 @@ impl ksni::Tray for KsniState {
             items.push(
                 StandardItem {
                     label: self.dynamic.restart_kernel_label.clone(),
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _token| {
                         this.send_rich(TrayRichAction::RestartKernel);
                     }),
                     ..Default::default()
@@ -407,7 +407,7 @@ impl ksni::Tray for KsniState {
                     StandardItem {
                         label: item.label.clone(),
                         enabled: item.enabled,
-                        activate: Box::new(move |this: &mut Self| {
+                        activate: Box::new(move |this: &mut Self, _token| {
                             this.send_rich(action.clone());
                         }),
                         ..Default::default()
@@ -416,7 +416,7 @@ impl ksni::Tray for KsniState {
                 })
                 .collect();
             items.push(
-                SubMenu {
+                Submenu {
                     label: self.dynamic.more_label.clone(),
                     submenu,
                     ..Default::default()
@@ -430,7 +430,7 @@ impl ksni::Tray for KsniState {
             StandardItem {
                 label: self.state.labels.quit.clone(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _token| {
                     this.send_basic(TrayAction::Quit);
                 }),
                 ..Default::default()
