@@ -2178,3 +2178,128 @@ async fn running_previous_revision_tracks_rollback_and_clears_on_apply_or_restar
 
     handle.shutdown().await.unwrap();
 }
+
+#[derive(Default)]
+struct NetworkProbe(AtomicUsize, AtomicUsize);
+impl verve_sys::NetworkIdentityBackend for NetworkProbe {
+    fn current_network(&self) -> verve_sys::NetworkIdentity {
+        use verve_sys::{LocalNetworkId, NetworkIdentity, NetworkInterfaceKind};
+        self.1.fetch_add(1, Ordering::SeqCst);
+        match self.0.load(Ordering::SeqCst) {
+            0 => NetworkIdentity::Offline,
+            1 => NetworkIdentity::Ambiguous,
+            2 => NetworkIdentity::Unavailable,
+            n => NetworkIdentity::Connected {
+                id: LocalNetworkId::from_u128(n as u128).unwrap(),
+                kind: NetworkInterfaceKind::Wifi,
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn network_binding_checks_identity_restores_and_respects_manual_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = OsEventBus::default();
+    let probe = Arc::new(NetworkProbe::default());
+    let start = || {
+        AppCoordinator::spawn(
+            ConfigManager::open(dir.path()).unwrap(),
+            CompilerPipeline::default(),
+            KernelSupervisor::Service(DaemonIpcSupervisor::new(
+                Arc::new(InstantMockServiceIpc::new()),
+                "mihomo",
+                "pipe://network-binding",
+            )),
+            Arc::new(ReliabilityMockKernel::new()),
+            CoordinatorConfig {
+                network_identity_backend: Some(probe.clone()),
+                os_events: Some(events.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut handle = start();
+    let network = |n| probe.0.store(n, Ordering::SeqCst);
+    let bus = handle.bus();
+    for id in ["home", "work", "base"] {
+        bus.import_local_profile(id, id, "rules:\n  - MATCH,DIRECT\n", None)
+            .await
+            .unwrap();
+    }
+    bus.activate_profile("base").await.unwrap();
+    assert_eq!(probe.1.load(Ordering::SeqCst), 0);
+    network(3);
+    let review = bus.review_network().await.unwrap();
+    network(4);
+    assert!(matches!(
+        bus.bind_network(review.clone(), Some("home".into())).await,
+        Err(CoreError::PreviewExpired)
+    ));
+    network(3);
+    assert!(matches!(
+        bus.bind_network(review.clone(), Some("missing".into()))
+            .await,
+        Err(CoreError::ProfileNotFound(_))
+    ));
+    bus.bind_network(review.clone(), Some("home".into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        bus.bind_network(review, None).await,
+        Err(CoreError::PreviewExpired)
+    ));
+    let active = |id: &str| handle.snapshot().profiles.active_profile_id.as_deref() == Some(id);
+    assert!(wait_until(|| active("home")).await);
+    network(4);
+    bus.bind_network(bus.review_network().await.unwrap(), Some("work".into()))
+        .await
+        .unwrap();
+    assert!(wait_until(|| active("work")).await);
+    for n in [0, 1, 2] {
+        network(n);
+        let before = probe.1.load(Ordering::SeqCst);
+        events.emit(OsEvent::NetworkChanged);
+        assert!(wait_until(|| probe.1.load(Ordering::SeqCst) > before).await);
+        assert!(active("work"));
+    }
+    network(5);
+    events.emit(OsEvent::NetworkChanged);
+    assert!(wait_until(|| active("base")).await);
+    network(4);
+    let before = probe.1.load(Ordering::SeqCst);
+    events.emit(OsEvent::NetworkChanged);
+    assert!(wait_until(|| probe.1.load(Ordering::SeqCst) > before).await);
+    events.emit_suspend();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(active("base"));
+    network(3);
+    events.emit(OsEvent::WakeUp);
+    for _ in 0..8 {
+        events.emit(OsEvent::NetworkChanged);
+    }
+    assert!(wait_until(|| active("home")).await);
+    bus.activate_profile("base").await.unwrap();
+    let before = probe.1.load(Ordering::SeqCst);
+    events.emit(OsEvent::WakeUp);
+    assert!(wait_until(|| probe.1.load(Ordering::SeqCst) >= before + 2).await);
+    assert!(active("base"));
+    handle.shutdown().await.unwrap();
+    let mut handle = start();
+    assert!(
+        wait_until(|| handle.snapshot().profiles.active_profile_id.as_deref() == Some("home"))
+            .await
+    );
+    let bus = handle.bus();
+    let review = bus.review_network().await.unwrap();
+    assert_eq!(review.profile_id(), Some("home"));
+    assert_eq!(
+        bus.bind_network(review, None).await.unwrap().profile_id(),
+        None
+    );
+    bus.delete_profile("work").await.unwrap();
+    network(4);
+    assert_eq!(bus.review_network().await.unwrap().profile_id(), None);
+    handle.shutdown().await.unwrap();
+}

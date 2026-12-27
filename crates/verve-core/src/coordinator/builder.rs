@@ -182,6 +182,8 @@ pub struct CoordinatorConfig {
     pub exit_ip_lookup: Option<Arc<dyn ExitIpLookup>>,
     /// Optional shared OS event bus for global hotkey registration and event dispatch.
     pub os_events: Option<OsEventBus>,
+    /// Optional replacement for the device-local network identity reader.
+    pub network_identity_backend: Option<Arc<dyn verve_sys::NetworkIdentityBackend>>,
 }
 
 impl CoordinatorConfig {
@@ -385,6 +387,7 @@ impl Default for CoordinatorConfig {
             update_installer: None,
             exit_ip_lookup: None,
             os_events: None,
+            network_identity_backend: None,
         }
     }
 }
@@ -868,6 +871,7 @@ impl MihomoCoordinatorBuilder {
             update_installer: self.update_installer,
             exit_ip_lookup: self.exit_ip_lookup,
             os_events: self.os_events,
+            network_identity_backend: None,
         };
 
         AppCoordinator::spawn_with_loaded(
@@ -972,6 +976,7 @@ impl MihomoCoordinatorBuilder {
             update_installer: self.update_installer,
             exit_ip_lookup: self.exit_ip_lookup,
             os_events: self.os_events,
+            network_identity_backend: None,
         };
 
         AppCoordinator::spawn_with_loaded(

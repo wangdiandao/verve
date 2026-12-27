@@ -1996,6 +1996,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let prev_ext_ctrl = self.syncable.external_controller.clone();
         let paused = super::history::reconcile(&self.config_manager, &self.state_store, &restored)?;
         self.syncable = restored;
+        self.bindings.reconcile(&self.state_store, &self.syncable)?;
+        self.manual_network_selection().await;
 
         let active_profile_name =
             self.syncable

@@ -372,6 +372,12 @@ The coordinator builds the import comparison on the scan worker. It runs the exi
 
 After cache validation and deduplication, the SQLite planner resolves selection groups by profile ID. Conversion requires complete sources, reproducible order and known rule targets. Each optional composition binds whole node lists by source ID. On confirmation the importer remaps those IDs to newly imported profiles and verifies composition against the cached inputs. The base YAML, sources and bindings share the existing profile save and failure cleanup. Imported compositions start inactive.
 
+### Device-local network bindings
+
+The coordinator stores explicit Windows network ID to profile mappings in the local state database. A binding requires a fresh match with the reviewed network. No background queries run without bindings. Startup, resume and network changes trigger background checks. Two consecutive observations must agree before activation. New events, suspend and manual activation invalidate old observations. Offline, ambiguous and failed queries leave the current profile unchanged.
+
+Manual activation takes priority on the current network. Leaving an automatic selection restores the previous profile only if it still exists and the automatic selection remains active. Transitions between bound networks preserve the first return profile. Deleting a target clears its bindings. Automatic activation uses the normal preflight and reload path.
+
 ## 6. Core extension contracts
 
 ```rust
