@@ -502,6 +502,16 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         ),
     ]));
 
+    struct Wifi;
+    impl verve_core::sys::NetworkIdentityBackend for Wifi {
+        fn current_network(&self) -> verve_core::sys::NetworkIdentity {
+            use verve_core::sys::{LocalNetworkId, NetworkIdentity, NetworkInterfaceKind};
+            NetworkIdentity::Connected {
+                id: LocalNetworkId::from_u128(7).unwrap(),
+                kind: NetworkInterfaceKind::Wifi,
+            }
+        }
+    }
     let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
     let mut handle = rt.block_on(async {
         AppCoordinator::spawn(
@@ -510,6 +520,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
             KernelSupervisor::Direct(DirectProcessSupervisor::new()),
             Arc::new(TestKernel),
             CoordinatorConfig {
+                network_identity_backend: Some(Arc::new(Wifi)),
                 control_endpoint: ControlEndpoint::default_for_session("gpui-test-profiles-full"),
                 system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
                 subscription_fetcher: Some(fetcher.clone()),
@@ -797,6 +808,49 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         handle.close_sheet(window, cx);
     })
     .unwrap();
+
+    let primary_idx = 1 + handle
+        .snapshot()
+        .profiles
+        .profiles
+        .iter()
+        .position(|p| p.id == primary_remote_id)
+        .unwrap();
+    for (locale, idx, target) in [
+        ("zh-CN", primary_idx, Some(primary_remote_id.as_str())),
+        ("en-US", 0, None),
+    ] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| v.open_network_binding(window, cx));
+            let _ = window.draw(cx);
+            assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
+        })
+        .unwrap();
+        let option = ElementId::from(gpui::SharedString::from(format!("network-option-{idx}")));
+        wait_until(cx, Duration::from_secs(5), "binding options", |cx| {
+            cx.update_window(window, |_, window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(window, &[], &option).is_some()
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            click_observed_element(window, option, cx);
+            let _ = window.draw(cx);
+            click_observed_element(window, "network-save", cx);
+        })
+        .unwrap();
+        wait_until(cx, Duration::from_secs(5), "binding saved", |cx| {
+            cx.read(|cx| !shell.read(cx).sheet_host().read(cx).is_open(cx))
+        });
+        assert_eq!(
+            rt.block_on(handle.bus().review_network())
+                .unwrap()
+                .profile_id(),
+            target
+        );
+    }
 
     // 5. Open ProfileDetailSheet for both remote-with-usage and local profiles across locales.
     for (locale, target_id) in [

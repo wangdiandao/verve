@@ -429,6 +429,13 @@ profiles:
   compile_failed: "上次配置编译失败"
   overrides_skipped: "%{count} 个覆写执行失败并被跳过，配置在不含它们的情况下运行"
   new_local_btn: "新建 / 导入本地"
+  binding:
+    title: "网络绑定"
+    ethernet: "以太网"
+    current: "当前网络"
+    unavailable: "无法识别当前网络"
+    none: "不绑定"
+    reading: "正在读取网络"
   update_all_btn: "全部更新"
   global_overrides_btn: "全局覆写"
   importing_toast: "正在导入远程订阅…"
