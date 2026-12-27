@@ -128,6 +128,13 @@ impl Writer {
 }
 
 impl Recorder {
+    // Start the write before restoring the OS proxy, then join within the remaining deadline.
+    pub(super) fn begin_stop(self) -> oneshot::Receiver<Result<(), CoreError>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.0.send(Request::Stop(tx));
+        rx
+    }
+
     async fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Request) -> Result<T, CoreError> {
         let (tx, rx) = oneshot::channel();
         self.0

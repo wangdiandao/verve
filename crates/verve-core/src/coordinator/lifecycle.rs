@@ -1487,7 +1487,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.cancel_boot_service_retry(true);
         self.pending_network_boot_retry = false;
         self.mark_initial_bootstrap_settled("session_ending");
-        self.stop_usage().await;
+        let usage_flush = self.usage.take().map(super::usage::Recorder::begin_stop);
         self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
@@ -1531,6 +1531,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.tun_enabled = false;
             runtime.running_previous_revision = None;
         });
+        if let Some(flush) = usage_flush
+            && !matches!(
+                tokio::time::timeout_at(deadline, flush).await,
+                Ok(Ok(Ok(())))
+            )
+        {
+            tracing::warn!("session ended before final usage write completed");
+        }
         if let Some(ref bus) = self.os_events {
             bus.notify_session_end_complete();
         }
