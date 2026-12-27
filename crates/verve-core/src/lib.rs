@@ -17,6 +17,7 @@ mod subscription;
 mod telemetry;
 pub mod terminal_proxy;
 mod updater;
+mod usage;
 
 pub use client_import::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientKernelPlan,
@@ -100,6 +101,7 @@ pub use updater::{
     UpdateInstaller, UpdateProgress, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
     is_newer_semver, normalize_version_tag, parse_sha256_manifest, select_windows_nsis_asset,
 };
+pub use usage::{UsageDelta, UsageSubscription};
 pub use verve_kernel::{ClosedConnectionInfo, DnsAnswer, DnsQueryResult};
 pub use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 pub use {

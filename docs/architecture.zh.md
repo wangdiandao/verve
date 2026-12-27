@@ -293,6 +293,12 @@ flowchart LR
 - **单一遥测中枢 (`TelemetryHub`)**：全局仅维持一套内核流连接，具备 WebSocket 空闲读超时与 `reconnect_all()` 唤醒/切网重连能力，按 `TelemetryLease` 引用计数按需启停 `Traffic`、`Memory`、`Connections`、`Logs` 四类流；后台完成速率差分、固定容量 `VecDeque` 环形缓冲管理、基于同一 `Connections` 租约的按进程/按域名会话增量流量聚合（`verve-core/src/connection_stats.rs` 中的 `ConnectionAggregator`，硬上限 512 进程桶 / 1024 域名桶并按非活跃最久 LRU 淘汰，零额外 WebSocket 或租约，投影至 `ActivitySlice::connection_stats` / `connection_stats_rev`，支持 `ActivityCommand::ResetConnectionStats` 清零，并在最后一个 `Connections` 租约归零时同步清空，实现 0 租约、0 CPU、0 B 常驻）、过滤与排序，UI 线程零重计算。`Logs` 流按配置的 `log_level` 订阅（`/logs?level=<level>`，经 `ProxyKernel::set_log_level` 下发，设置变更时通过 `TelemetryHub::reconnect(Logs)` 重连），不再固定订阅 `debug`；无法解析的遥测帧会被跳过，不会中断整条流。
 - **流式延迟测试与节点元数据**：单节点、整组与全部分组测速均在协调器主循环之外执行，最多同时进行 12 个探测；批量测速的首批并发槽位按每槽 25 ms 轻量错峰启动，以减少本地上行与 NAT 瞬时拥塞，并在探测超时时短退避重试一次。策略组使用自身的 `testUrl`（Mihomo 策略组 `url` 选项，映射为 `ProxyGroup::test_url`；与 Mihomo 自带面板的约定一致，Mihomo 内置默认值 `https://www.gstatic.com/generate_204` 视为未设置），未设置时使用设置中的默认测速 URL（默认 `http://cp.cloudflare.com/generate_204`，默认超时 `10000 ms`，与 Clash Verge Rev 保持一致）。对于自动策略组（`URLTest` / `Fallback` / `Smart`），整组测速与全部分组测速均优先调用 Mihomo 原生 `GET /group/{group}/delay` 接口以立即触发内核重选最优节点，其余未覆盖的叶子节点再按首次包含它的策略组 URL 逐一探测一次。探测结果区分为四态结构（`ProxyDelayState::{Untested, Measured, Timeout, Error}`）并附带 `delay_tested_at_unix_secs`（同时保留 `latest_delay_ms` 兼容）；`state.db`（保持 `v1` 不改表结构）仅持久化有效 `Measured` 延迟与时间戳（失败写入的 `0` 哨兵重启后读作 `Untested`，经 `get_delay_cache_entries()` 校验时间戳避免旧缓存覆写更新的内核探测），`Timeout` / `Error` 仅保存在内存 `ProxiesSlice` 中。`ProxyNode` 的只读 `dialer-proxy` 中转信息优先解析自 Mihomo `GET /proxies`（`dialer-proxy` / `dialerProxy`），并由已编译的 `active.yaml`（`proxies[].dialer-proxy` 与 `proxy-providers.*.override.dialer-proxy`）零额外请求兜底回填。探测结果完成即回传协调器，按 250 ms 合并并发布到 `ProxiesSlice::nodes`；`ProxiesSlice::delay_testing` 列出正在探测的节点。清空代理切片（内核停止、崩溃、删除配置）会丢弃进行中的批次与会话期失败态，其失败结果不会覆盖已缓存的延迟。批次结束后重新拉取拓扑，使自动策略组显示其新选中的节点。
 
+#### 按需汇总流量
+
+`TelemetryHub::subscribe_usage()` 只允许一个记录者持有共享的 `Connections` 租约。启用后，容量为 256 帧的队列只接收时间、内核代次、累计上下行字节和断流事件。生产者无需等待记录者读取。释放订阅会撤销队列和租约。
+
+记录者每分钟调用 `take_ready()` 读取按 60 秒和 UTC 整点分开的批次，停用时用 `finish()` 取回尾批次。清空历史时通过 `reset()` 替换队列，丢弃尾批次、基线和待提交的缺口。首帧只建立基线，后续差值记入后一个样本所在的小时。断流、内核换代、计数回退、时间倒退和队列丢帧会重建相应基线并记录缺口。单向计数归零时，该方向从下一次正值重新建立基线，另一方向继续累计。连续样本超过 60 秒时，仍可确认的同代增量计入总量，同时标记采样缺口。批次只包含总量和缺口计数，独立于活动页的会话统计。
+
 #### 限定连接集合的断开操作
 
 运行时按内核启停和进程身份变化递增代次，连接帧及其暂停副本保留采集代次。确认框冻结匹配的连接 ID 与启动时间。Mihomo 客户端保留请求路径中 UUID 的连字符，避免内核将转义后的 ID 视为另一条连接并在未断开时返回 HTTP 204。核心在同一代次复核仍活动的连接，单批最多并发 4 个按 ID 断开请求，禁止回退为全部断开。代次失效时停止发出请求，协调器仅从同一代次的当前列表剔除成功且身份一致的连接。分流详情取自原连接，避免用当前规则表推断历史来源。
