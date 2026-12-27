@@ -2,6 +2,7 @@
 //! Local Backup (`LocalBackupSheet`) and WebDAV Cloud Sync (`WebDavConfigSheet` + `WebDavHistorySheet`),
 //! automatic log retention & directories, sanitized diagnostics, and inline update status & reset.
 
+mod schedule;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -458,14 +459,26 @@ impl MaintenanceSectionState {
 
 /// Scoped `440px` side sheet for local encrypted backup export and restore.
 pub struct LocalBackupSheet {
+    schedule: Option<Entity<schedule::Panel>>,
     settings_view: Entity<SettingsView>,
     _sub: Subscription,
 }
 
 impl LocalBackupSheet {
+    fn switch(&mut self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if automatic && self.schedule.is_none() {
+            let parent = cx.weak_entity();
+            let commands = self.settings_view.read(cx).commands.clone();
+            self.schedule = Some(cx.new(|cx| schedule::Panel::new(parent, commands, window, cx)));
+        } else if !automatic {
+            self.schedule = None;
+        }
+        cx.notify();
+    }
     pub(super) fn new(settings_view: Entity<SettingsView>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&settings_view, |_, _, cx| cx.notify());
         Self {
+            schedule: None,
             settings_view,
             _sub: sub,
         }
@@ -475,6 +488,44 @@ impl LocalBackupSheet {
 impl Render for LocalBackupSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let mut tabs = div().flex().gap(px(6.)).px(px(20.));
+        for (id, label, automatic) in [
+            (
+                "backup-files",
+                rust_i18n::t!("settings.maintenance.schedule.files"),
+                false,
+            ),
+            (
+                "backup-schedule",
+                rust_i18n::t!("settings.maintenance.schedule.schedule"),
+                true,
+            ),
+        ] {
+            let weak = cx.weak_entity();
+            let selected = self.schedule.is_some() == automatic;
+            tabs = tabs.child(
+                Button::new(id, label.into_owned())
+                    .size(ControlSize::Small)
+                    .variant(if selected {
+                        gpui_material::ButtonVariant::Filled
+                    } else {
+                        gpui_material::ButtonVariant::FilledTonal
+                    })
+                    .on_activate(move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.switch(automatic, window, cx));
+                    }),
+            );
+        }
+        let root = div()
+            .id("settings-local-backup-sheet")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(tabs);
+        if let Some(panel) = &self.schedule {
+            return root.child(panel.clone());
+        }
         let (pass_ent, path_ent, pass_err, path_err, busy, undo_snap, undo_busy) =
             self.settings_view.update(cx, |v, cx| {
                 let settings = v.store.read(cx).settings().clone();
@@ -520,6 +571,10 @@ impl Render for LocalBackupSheet {
             });
         });
 
+        let destination = path_ent.read(cx).value();
+        let managed = std::path::Path::new(destination.trim())
+            .parent()
+            .is_some_and(|dir| dir.ends_with("backups/automatic"));
         let export_view = self.settings_view.clone();
         let export_btn = Button::filled(
             "settings-local-backup-export",
@@ -527,6 +582,7 @@ impl Render for LocalBackupSheet {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        .disabled(managed)
         .loading(busy)
         .on_activate(move |window, cx| {
             export_view.update(cx, |this, cx| {
@@ -602,13 +658,7 @@ impl Render for LocalBackupSheet {
         }
         body = body.child(form_group);
 
-        div()
-            .id("settings-local-backup-sheet")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(body)
+        root.child(body)
             .child(SheetFooter::new().child(restore_btn).child(export_btn))
     }
 }
