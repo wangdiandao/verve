@@ -148,6 +148,21 @@ jobs:
           cargo deny --version
           cargo deny --locked check
 
+      - name: Keep legacy zbus out of Windows and headless builds
+        run: |
+          set -euo pipefail
+          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+            args=()
+            if [[ "$target" == x86_64-unknown-linux-gnu ]]; then
+              args=(--exclude verve-app --exclude verve-editor --exclude verve-ui-kit)
+            fi
+            cargo tree --locked --workspace --target "$target" --all-features "${args[@]}" --prefix none > "$RUNNER_TEMP/deps.txt"
+            if grep -F 'zbus v5.19.0' "$RUNNER_TEMP/deps.txt"; then
+              echo "::error::RUSTSEC-2026-0724 affects $target"
+              exit 1
+            fi
+          done
+
       # fuzz/ is a standalone workspace with its own Cargo.lock. It is never distributed, so only
       # advisories, bans and sources apply (libfuzzer-sys carries the NCSA license).
       - name: Check the fuzz workspace dependencies
