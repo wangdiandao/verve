@@ -94,6 +94,7 @@ tray-icon = "0.26"
 tree-sitter = "0.26"
 tree-sitter-javascript = "0.23.1"
 tree-sitter-yaml = "0.7.1"
+windows = { version = "0.62.2", default-features = false }
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 winresource = "0.1"

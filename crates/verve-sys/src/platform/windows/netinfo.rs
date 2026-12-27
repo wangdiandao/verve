@@ -1,5 +1,7 @@
 //! Windows local network interface collection via `GetAdaptersAddresses`.
 
+pub(crate) mod network_identity;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{
@@ -31,7 +33,7 @@ use crate::netinfo::{
 #[derive(Clone, Copy)]
 struct AlignedChunk([u8; 16]);
 
-fn query_adapters_addresses<T>(
+fn query_adapters_addresses<T: Default>(
     flags: u32,
     parse: impl FnOnce(*const IP_ADAPTER_ADDRESSES_LH) -> T,
 ) -> Option<T> {
@@ -66,7 +68,7 @@ fn query_adapters_addresses<T>(
                 return Some(parse(storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()));
             }
             ERROR_BUFFER_OVERFLOW => continue,
-            ERROR_NO_DATA => return None,
+            ERROR_NO_DATA => return Some(T::default()),
             other => {
                 tracing::warn!(
                     error_code = other,
@@ -128,6 +130,7 @@ impl PrimaryOutboundFingerprint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrimaryOutboundFingerprintCandidate {
     luid: u64,
+    if_type: u32,
     ipv4_metric: u32,
     ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
     ipv6_metric: u32,
@@ -165,13 +168,17 @@ pub(crate) fn is_virtual_auxiliary_adapter(name: &str, description: &str) -> boo
 }
 
 pub(crate) fn discover_primary_outbound_fingerprint() -> PrimaryOutboundFingerprint {
+    primary_outbound_candidates()
+        .map(select_primary_outbound_fingerprint)
+        .unwrap_or_default()
+}
+
+fn primary_outbound_candidates() -> Option<Vec<PrimaryOutboundFingerprintCandidate>> {
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
         | GAA_FLAG_INCLUDE_GATEWAYS;
     query_adapters_addresses(flags, parse_primary_outbound_fingerprint_candidates)
-        .map(select_primary_outbound_fingerprint)
-        .unwrap_or_default()
 }
 
 fn select_primary_outbound_fingerprint(
@@ -214,6 +221,13 @@ fn select_primary_outbound_fingerprint(
     }
 }
 
+fn is_primary_physical_adapter(if_type: u32, name: &str, description: &str) -> bool {
+    let tunnel = matches!(if_type, IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL);
+    if_type != IF_TYPE_SOFTWARE_LOOPBACK
+        && !is_tun_like_interface(tunnel, name, description)
+        && !is_virtual_auxiliary_adapter(name, description)
+}
+
 fn parse_primary_outbound_fingerprint_candidates(
     head: *const IP_ADAPTER_ADDRESSES_LH,
 ) -> Vec<PrimaryOutboundFingerprintCandidate> {
@@ -225,16 +239,10 @@ fn parse_primary_outbound_fingerprint_candidates(
         let adapter = unsafe { &*current };
 
         let is_up = adapter.OperStatus == IfOperStatusUp;
-        let is_loopback = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
         let name = sanitize_label(&wide_ptr_to_string(adapter.FriendlyName));
         let description = sanitize_label(&wide_ptr_to_string(adapter.Description));
-        let is_tunnel_type =
-            adapter.IfType == IF_TYPE_TUNNEL || adapter.IfType == IF_TYPE_PROP_VIRTUAL;
-        let is_tun_like =
-            !is_loopback && is_tun_like_interface(is_tunnel_type, &name, &description);
-        let is_virtual = is_virtual_auxiliary_adapter(&name, &description);
 
-        if is_up && !is_loopback && !is_tun_like && !is_virtual {
+        if is_up && is_primary_physical_adapter(adapter.IfType, &name, &description) {
             let mut v4_gw: Option<Ipv4Addr> = None;
             let mut v6_gw: Option<Ipv6Addr> = None;
             let mut gw = adapter.FirstGatewayAddress;
@@ -333,6 +341,7 @@ fn parse_primary_outbound_fingerprint_candidates(
                     let luid = unsafe { adapter.Luid.Value };
                     candidates.push(PrimaryOutboundFingerprintCandidate {
                         luid,
+                        if_type: adapter.IfType,
                         ipv4_metric: adapter.Ipv4Metric,
                         ipv4: v4_entry,
                         ipv6_metric: adapter.Ipv6Metric,
@@ -850,10 +859,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn primary_adapter_excludes_virtual_and_tun_even_with_ethernet_type() {
+        use windows_sys::Win32::NetworkManagement::IpHelper::IF_TYPE_ETHERNET_CSMACD as LAN;
+        assert!(is_primary_physical_adapter(LAN, "Ethernet", "LAN"));
+        assert!(!is_primary_physical_adapter(
+            IF_TYPE_TUNNEL,
+            "Ethernet",
+            "LAN"
+        ));
+        assert!(!is_primary_physical_adapter(LAN, "tun0", "Wintun"));
+        assert!(!is_primary_physical_adapter(LAN, "vEthernet", "Hyper-V"));
+    }
+
+    #[test]
     fn select_primary_outbound_fingerprint_picks_lowest_metric_and_filters_unusable_ipv4() {
         let selected = select_primary_outbound_fingerprint([
             PrimaryOutboundFingerprintCandidate {
                 luid: 10,
+                if_type: 0,
                 ipv4_metric: 50,
                 ipv4: Some((
                     Ipv4Addr::new(192, 168, 1, 20),
@@ -867,6 +890,7 @@ mod tests {
             },
             PrimaryOutboundFingerprintCandidate {
                 luid: 20,
+                if_type: 0,
                 ipv4_metric: 5,
                 // Fake-IP must be rejected even with lower metric.
                 ipv4: Some((Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(198, 18, 0, 2))),
@@ -875,6 +899,7 @@ mod tests {
             },
             PrimaryOutboundFingerprintCandidate {
                 luid: 30,
+                if_type: 0,
                 ipv4_metric: 15,
                 ipv4: Some((Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 1))),
                 ipv6_metric: 15,
