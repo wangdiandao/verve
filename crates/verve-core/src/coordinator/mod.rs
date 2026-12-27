@@ -14,7 +14,9 @@ mod inbounds;
 pub use inbounds::InboundReview;
 mod disconnect;
 mod lifecycle;
+mod local_backup;
 mod maintenance;
+pub use local_backup::{LocalBackupAction, LocalBackupFailure, LocalBackupStatus};
 mod network;
 mod network_binding;
 mod overrides;
@@ -197,6 +199,7 @@ pub(super) enum InternalEvent {
         result: Result<crate::geo::GeoUpdateBatchOutcome, CoreError>,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    LocalBackupDone(Box<local_backup::Completed>),
     WebDavBackup {
         automatic: bool,
         outcome: Result<maintenance::WebDavBackupOutcome, CoreError>,
@@ -314,6 +317,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) in_flight_profile_refreshes: BTreeMap<String, u64>,
     pub(super) next_profile_refresh_gen: u64,
     /// Single-flight guard for WebDAV backup uploads.
+    local_backup: local_backup::Schedule,
     pub(super) webdav_backup_in_flight: bool,
     /// Single-flight guard for WebDAV snapshot restores.
     pub(super) webdav_restore_in_flight: bool,
@@ -592,6 +596,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .unwrap_or_default();
 
         let mut coordinator = Self {
+            local_backup: local_backup::Schedule::load(&state_store),
             bindings: network_binding::Bindings::load(&state_store, &syncable),
             config_manager,
             state_store,
@@ -753,6 +758,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.resume_usage().await;
+        self.schedule_local_backup();
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         self.observe_network();
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
@@ -875,6 +881,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.schedule_due_geo_update();
                     self.check_due_log_cleanup();
                     self.schedule_due_webdav_sync();
+                    self.schedule_local_backup();
                     self.schedule_due_update_check();
                 }
             }
@@ -1188,6 +1195,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.finish_unified_geo_update(automatic, result, reply)
                     .await;
             }
+            InternalEvent::LocalBackupDone(done) => self.finish_local_backup(*done),
             InternalEvent::WebDavBackup {
                 automatic,
                 outcome,

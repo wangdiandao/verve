@@ -476,3 +476,111 @@ async fn webdav_auto_sync_retention_keeps_10_auto_and_preserves_all_manual_snaps
 
     handle.shutdown().await.unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_schedule_verifies_credentials_restarts_and_retries_without_webdav() {
+    use verve_core::{LocalBackupAction as Action, LocalBackupFailure};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(1000));
+    let spawn = || {
+        spawn_test_coordinator(
+            dir.path(),
+            Arc::new(ProgrammableBackupBackend::new(false)),
+            clock.clone(),
+        )
+    };
+    let mut handle = spawn();
+    let bus = handle.bus();
+    assert!(bus.local_backup(Action::Run).await.is_err());
+    assert!(
+        bus.local_backup(Action::Enable {
+            minutes: 0,
+            passphrase: None
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        bus.local_backup(Action::Enable {
+            minutes: 10,
+            passphrase: None
+        })
+        .await
+        .is_err()
+    );
+    let secret = "dpapi:private-test-value";
+    let enable = Action::Enable {
+        minutes: 10,
+        passphrase: Some(secret.into()),
+    };
+    assert!(!format!("{enable:?}").contains(secret));
+    let first = bus.local_backup(enable).await.unwrap();
+    assert_eq!(first.next_check, Some(1600));
+    assert!(first.path.as_ref().unwrap().is_file());
+    assert!(
+        bus.local_backup(Action::Enable {
+            minutes: 1,
+            passphrase: Some("wrong".into())
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        bus.local_backup(Action::Status).await.unwrap().minutes,
+        Some(10)
+    );
+    handle.shutdown().await.unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let (store, _) = manager.open_state_store_or_recover().unwrap();
+    let saved = || {
+        store
+            .get_kv_meta("device:local_backup_v1")
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    assert!(!saved().contains(secret));
+    assert!(saved().contains("dpapi:"));
+    let mut handle = spawn();
+    let bus = handle.bus();
+    let reused = bus.local_backup(Action::Run).await.unwrap();
+    assert_eq!(first.path, reused.path);
+    let index = manager.backups_dir().join("automatic/index-v1.json");
+    let original = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"damaged").unwrap();
+    clock.store(1600, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = bus.local_backup(Action::Status).await.unwrap();
+            if status.failure == Some(LocalBackupFailure::Archive) {
+                assert_eq!(status.next_check, Some(1660));
+                assert_eq!(first.path, status.path);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::write(index, original).unwrap();
+    clock.store(1660, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = bus.local_backup(Action::Status).await.unwrap();
+            if status.next_check == Some(2260) {
+                assert!(status.failure.is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let disabled = bus.local_backup(Action::Disable).await.unwrap();
+    assert_eq!(disabled.minutes, None);
+    assert!(!saved().contains("dpapi:"));
+    assert!(first.path.unwrap().exists());
+    assert!(bus.local_backup(Action::Run).await.is_err());
+    handle.shutdown().await.unwrap();
+}

@@ -37,9 +37,10 @@ pub use connection_stats::{
 };
 pub use coordinator::{
     AppCoordinator, BootServiceScmProbe, CompositionPreview, CoordinatorConfig, CoordinatorHandle,
-    DEFAULT_SHUTDOWN_TIMEOUT, FragmentPreview, InboundReview, MihomoCoordinatorBuilder,
-    NamedChanges, NetworkBindingReview, RestorePreview, RestoreSource, SubscriptionChanges,
-    SubscriptionPreview, UsageHistory, resolve_default_mihomo_kernel,
+    DEFAULT_SHUTDOWN_TIMEOUT, FragmentPreview, InboundReview, LocalBackupAction,
+    LocalBackupFailure, LocalBackupStatus, MihomoCoordinatorBuilder, NamedChanges,
+    NetworkBindingReview, RestorePreview, RestoreSource, SubscriptionChanges, SubscriptionPreview,
+    UsageHistory, resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{
     ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,

@@ -104,7 +104,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         passphrase: Option<String>,
         reply: oneshot::Sender<Result<RestorePreview, CoreError>>,
     ) {
-        if self.webdav_backup_in_flight || self.webdav_restore_in_flight {
+        if self.backup_busy() {
             let _ = reply.send(Err(CoreError::InvalidInput(
                 "a backup or restore is already in progress".into(),
             )));
@@ -193,8 +193,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         preview: RestorePreview,
     ) -> Result<(), CoreError> {
         let snapshot = self.snapshots.snapshot();
-        if self.webdav_restore_in_flight
-            || self.webdav_backup_in_flight
+        if self.backup_busy()
             || !self.in_flight_profile_refreshes.is_empty()
             || !Arc::ptr_eq(&preview.compiler, &self.compiler)
             || preview.created.elapsed() > Duration::from_secs(600)
