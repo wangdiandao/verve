@@ -359,6 +359,16 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
 
     let names: Vec<&str> = plan.profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Airport A", "Airport B", "Local C"]);
+    use verve_core::RoutingReview;
+    assert_eq!(plan.routing_review(1, true), Some(RoutingReview::Missing));
+    assert!(
+        matches!(plan.routing_review(0,false),Some(RoutingReview::Ready{scripts:true,rules,..}) if rules.after>rules.before)
+    );
+    assert!(matches!(
+        plan.routing_review(2, true),
+        Some(RoutingReview::Ready { scripts: false, .. })
+    ));
+    assert!(!format!("{:?}", plan.reviews).contains("seq.example"));
     let a = &plan.profiles[0];
     assert_eq!(a.source_id, "RremoteA0001");
     assert!(a.current);

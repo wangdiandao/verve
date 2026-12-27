@@ -31,6 +31,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ))
         })?;
         let current = self.syncable.clone();
+        let runtime = self.build_runtime_injection_config();
         let manager = self.config_manager.clone();
         // Our own running kernel holds the current mixed port; it stays usable after import.
         let own_port = current.mixed_port;
@@ -43,7 +44,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             };
             let existing_yaml =
                 |entry: &ProfileEntry| manager.read_profile_yaml(&entry.file_name).ok();
-            read_client_import_plan(client, &source, &current, &port_free, &existing_yaml)
+            let mut plan =
+                read_client_import_plan(client, &source, &current, &port_free, &existing_yaml)?;
+            let global = if current.global_merge_enabled {
+                super::overrides::read_optional_override(
+                    &manager,
+                    ConfigManager::GLOBAL_MERGE_FILE,
+                )?
+            } else {
+                None
+            };
+            plan.review_routing(
+                runtime,
+                current.effective_quick_rules(None),
+                global,
+                current.global_script_enabled,
+            );
+            Ok(plan)
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)?

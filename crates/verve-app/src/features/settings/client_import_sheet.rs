@@ -46,6 +46,7 @@ pub struct ClientImportSheet {
     scanned_path: Option<PathBuf>,
     _dir_changed: Subscription,
     selected: BTreeSet<ClientImportPart>,
+    show_routing: bool,
     scanning: bool,
     /// Incremented per scan so a slower, older scan never overwrites a newer result.
     scan_generation: u64,
@@ -90,6 +91,7 @@ impl ClientImportSheet {
             dir_input,
             plan: None,
             selected: BTreeSet::new(),
+            show_routing: false,
             scanning: false,
             applying: false,
             error: None,
@@ -208,6 +210,7 @@ impl ClientImportSheet {
     }
 
     fn clear_scan(&mut self) {
+        self.show_routing = false;
         self.scan_generation += 1;
         self.plan = None;
         self.selected.clear();
@@ -692,6 +695,32 @@ impl Render for ClientImportSheet {
                     self.render_parts(plan, cx),
                 ));
             }
+            if !self.selected_profiles.is_empty() && !plan.reviews.is_empty() {
+                let weak = cx.weak_entity();
+                body = body.child(
+                    Chip::filter(
+                        "client-import-routing",
+                        rust_i18n::t!("settings.maintenance.client_import.routing.title")
+                            .into_owned(),
+                    )
+                    .tonal(true)
+                    .selected(self.show_routing)
+                    .on_change(move |on, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.show_routing = on;
+                            cx.notify();
+                        });
+                    }),
+                );
+                if self.show_routing {
+                    let global = self.selected.contains(&ClientImportPart::GlobalOverrides);
+                    for &index in &self.selected_profiles {
+                        if let Some(review) = plan.routing_review(index, global) {
+                            body = body.child(routing_group(&plan.profiles[index].name, review));
+                        }
+                    }
+                }
+            }
             if !self.selection_notes.is_empty() {
                 body = body.child(render_notes(
                     "client-import-plan-notes",
@@ -743,6 +772,91 @@ impl Render for ClientImportSheet {
             )
             .child(SheetFooter::new().child(apply_btn))
     }
+}
+
+fn routing_group(name: &str, review: verve_core::RoutingReview) -> impl IntoElement {
+    use TonalPillTone as Tone;
+    use verve_core::RoutingReview;
+    let label = |key: &str| {
+        rust_i18n::t!(format!("settings.maintenance.client_import.routing.{key}")).into_owned()
+    };
+    let mut badges = div().flex().flex_wrap().gap(px(6.));
+    let mut rows = Vec::new();
+    match review {
+        RoutingReview::Missing => {
+            badges = badges.child(TonalPill::new(label("missing")).tone(Tone::Warning))
+        }
+        RoutingReview::Failed => {
+            badges = badges.child(TonalPill::new(label("failed")).tone(Tone::Error))
+        }
+        RoutingReview::Ready {
+            nodes,
+            groups,
+            members,
+            rules,
+            reordered,
+            skipped,
+            scripts,
+        } => {
+            for (key, active) in [("skipped", skipped), ("scripts", scripts)] {
+                if active {
+                    badges = badges.child(TonalPill::new(label(key)).tone(Tone::Warning));
+                }
+            }
+            for (key, counts) in [
+                ("nodes", nodes),
+                ("groups", groups),
+                ("members", members),
+                ("rules", rules),
+            ] {
+                let mut line = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Text::body_medium(label(key))));
+                if counts.changed && counts.before == counts.after {
+                    let state = if key == "rules" && reordered {
+                        "order"
+                    } else {
+                        "changed"
+                    };
+                    line = line.child(TonalPill::new(label(state)).tone(Tone::Primary));
+                }
+                let value = if counts.before == counts.after {
+                    counts.after.to_string()
+                } else {
+                    format!("{} → {}", counts.before, counts.after)
+                };
+                rows.push(
+                    SegmentedRow::new()
+                        .padding_x(px(14.))
+                        .padding_y(px(8.))
+                        .child(line.child(Text::body_medium(value).emphasized(counts.changed))),
+                );
+            }
+        }
+    }
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Text::title_small(name.to_owned()).wrap()),
+        )
+        .child(badges);
+    SegmentedGroup::new()
+        .row(
+            SegmentedRow::new()
+                .padding_x(px(14.))
+                .padding_y(px(10.))
+                .child(header),
+        )
+        .rows(rows)
 }
 
 fn composition_rows(

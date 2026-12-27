@@ -1021,7 +1021,7 @@ fn split_report(target: &OverrideTarget, report: CompileReport) -> EditorOutcome
     }
 }
 
-fn read_optional_override(
+pub(super) fn read_optional_override(
     manager: &ConfigManager,
     file_name: &str,
 ) -> Result<Option<String>, CoreError> {

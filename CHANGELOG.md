@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Compare cached profiles with their declarative import results, including group references and rule order.
+
 - Import eligible FlClash custom profiles with ordered rules and live source bindings after explicit selection.
 
 - Bind all nodes from a cached profile to a group and follow additions and removals on refresh.

@@ -1149,6 +1149,18 @@ settings:
       undo_done_toast: "Restored previous configuration"
       restored_toast: "Restored safety snapshot %{id}"
     client_import:
+      routing:
+        title: "Routing changes"
+        nodes: "Nodes"
+        groups: "Groups"
+        members: "Members"
+        rules: "Rules"
+        order: "Reordered"
+        changed: "Changed"
+        missing: "Needs refresh"
+        failed: "Compilation failed"
+        skipped: "Override skipped"
+        scripts: "Script excluded"
       choose_client_btn: "Choose Client"
       detected_badge: "Detected"
       title: "Import from %{client}"

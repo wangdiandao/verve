@@ -1149,6 +1149,18 @@ settings:
       undo_done_toast: "已撤销恢复并还原先前配置"
       restored_toast: "已还原保护快照 %{id}"
     client_import:
+      routing:
+        title: "分流差异"
+        nodes: "节点"
+        groups: "策略组"
+        members: "成员引用"
+        rules: "规则"
+        order: "顺序变化"
+        changed: "内容变化"
+        missing: "待刷新"
+        failed: "编译失败"
+        skipped: "已跳过覆写"
+        scripts: "脚本未运行"
       choose_client_btn: "选择客户端"
       detected_badge: "已检测"
       title: "从 %{client} 导入"

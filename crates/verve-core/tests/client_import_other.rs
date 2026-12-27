@@ -1488,6 +1488,9 @@ async fn flclash_composition_import_remaps_sources_and_rejects_partial_writes() 
         .await
         .unwrap();
     assert_eq!(plan.compositions.len(), 1);
+    assert!(
+        matches!(plan.routing_review(0,false),Some(verve_core::RoutingReview::Ready{nodes,..}) if nodes.before==1&&nodes.after==1)
+    );
     assert!(!plan.compositions[0].selected);
     assert_eq!(
         plan.compositions[0].sources().collect::<Vec<_>>(),
@@ -1594,4 +1597,35 @@ fn flclash_incomplete_or_unsupported_compositions_keep_the_skip_report() {
             }
         )));
     }
+}
+
+#[tokio::test]
+async fn flclash_routing_review_switches_global_merge_without_touching_files() {
+    use verve_core::RoutingReview;
+    let src = custom_fixture();
+    let data = tempfile::tempdir().unwrap();
+    Connection::open(src.path().join("database.sqlite"))
+        .unwrap()
+        .execute_batch("INSERT INTO rules VALUES (44,NULL,'DOMAIN','global.test','DIRECT','1')")
+        .unwrap();
+    let mut handle = spawn(data.path(), "routing-review");
+    let plan = handle
+        .bus()
+        .plan_client_import(ImportClient::FlClash, Some(src.path().to_owned()))
+        .await
+        .unwrap();
+    let Some(RoutingReview::Ready { rules: before, .. }) = plan.routing_review(0, false) else {
+        panic!()
+    };
+    let Some(RoutingReview::Ready { rules: after, .. }) = plan.routing_review(0, true) else {
+        panic!()
+    };
+    assert_eq!((before.before, before.after), (1, 1));
+    assert_eq!((after.before, after.after), (1, 2));
+    assert!(!data.path().join("profiles/home.yaml").exists());
+    let second = plan.routing_review(1, true);
+    let selected = plan.select_profiles(&BTreeSet::from([1]));
+    assert_eq!(selected.routing_review(0, true), second);
+    assert_eq!(selected.routing_review(1, true), None);
+    handle.shutdown().await.unwrap();
 }

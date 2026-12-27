@@ -229,6 +229,10 @@ flowchart LR
 
 When multiple profiles are available the import sheet shows the selected count and individually selectable names. The category switch selects or clears all profiles. It follows the first selection and the last deselection. FlClash source statuses reflect the selection. Changing the path or rescanning clears the old plan and selection. Only results matching the current path and scan generation are accepted. Submission retains only selected profiles, their overrides and corresponding refresh jobs.
 
+### Import routing changes
+
+Expand Routing changes in the import preview to compare each selected cached profile with the output of declarative overrides. Nodes, groups, group members and rules show counts and equal-size changes. A badge marks reordered rules, missing caches, skipped Merge stages, compilation errors and excluded scripts. Toggling global overrides switches the comparison.
+
 ### FlClash import results
 
 The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references. Eligible compositions show their ID and group and rule counts. Each starts off and requires all its sources to be selected.
