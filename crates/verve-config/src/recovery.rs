@@ -69,7 +69,7 @@ impl ReadOnlyFlags {
         match domain {
             SchemaDomain::Syncable => self.syncable.load(Ordering::Relaxed),
             SchemaDomain::Local => self.local.load(Ordering::Relaxed),
-            SchemaDomain::StateDb => false,
+            SchemaDomain::StateDb | SchemaDomain::UsageDb => false,
         }
     }
 
@@ -77,7 +77,7 @@ impl ReadOnlyFlags {
         match domain {
             SchemaDomain::Syncable => self.syncable.store(true, Ordering::Relaxed),
             SchemaDomain::Local => self.local.store(true, Ordering::Relaxed),
-            SchemaDomain::StateDb => {}
+            SchemaDomain::StateDb | SchemaDomain::UsageDb => {}
         }
     }
 }

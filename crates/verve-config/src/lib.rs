@@ -11,6 +11,7 @@ mod sanitize;
 mod schema;
 mod state;
 mod syncable;
+mod usage;
 
 pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;
@@ -54,3 +55,4 @@ pub use syncable::{
     normalize_find_process_mode, normalize_geo_auto_update_interval_days,
     normalize_hotkey_shortcut, normalize_locale, validate_tun_interface_name,
 };
+pub use usage::{UsageBatch, UsageBucket, UsagePeriod, UsageStore, UsageToken, UsageWrite};

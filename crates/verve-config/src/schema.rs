@@ -27,6 +27,8 @@ pub enum SchemaDomain {
     Local,
     /// SQLite WAL runtime metadata database persisted to `state.db`.
     StateDb,
+    /// Opt-in local aggregate history stored separately in `usage.db`.
+    UsageDb,
 }
 
 impl SchemaDomain {
@@ -36,6 +38,7 @@ impl SchemaDomain {
             Self::Syncable => "settings.toml",
             Self::Local => "local.toml",
             Self::StateDb => "state.db",
+            Self::UsageDb => "usage.db",
         }
     }
 }

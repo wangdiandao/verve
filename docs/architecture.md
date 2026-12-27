@@ -298,6 +298,12 @@ Preview compiles and preflights every profile whose effective rules change. Conf
 
 A kernel generation advances on start, stop or process identity changes. Connection frames and paused copies retain their generation. Confirmation freezes matching IDs and start times. The Mihomo client preserves UUID hyphens in the request path. Escaped hyphens can produce HTTP 204 while the connection remains open. Core rechecks live identities and issues at most four concurrent per-ID requests in a single batch, never a global close. A generation change stops new requests. The coordinator removes only successful, identical connections in the same generation. Route details come from the observed connection instead of inferring historical sources from the current rule list.
 
+#### Local usage history
+
+`ConfigManager::open_usage_store` explicitly opens `usage.db` at the data root. Normal configuration startup leaves this database untouched. Backups, sync and diagnostics exclude it. A single background writer submits aggregated byte deltas and gap counts, grouped by the UTC observation time. The store accepts no connection details. Each batch carries the current clear token, a session ID, a kernel generation and a sequence number. A single SQLite transaction deduplicates the batch and updates both hourly and daily totals. Clearing replaces the token and removes aggregates and receipts together, so queued writes from before the clear cannot repopulate history.
+
+The store keeps 168 UTC hours and 90 UTC days including the current buckets. Receipts expire with their daily totals. Opening and writing advance the retention cutoffs monotonically. Queries select bucket starts in a half-open Unix time range. The caller supplies the clock, converts timestamps for display and reports recording gaps. The database file is capped at 100 MiB. A failed write rolls back the entire batch.
+
 ### 5.4 Privileged supervisor & authenticated IPC (`verve-service` & `verve-protocol`)
 
 `verve-service` is strictly a minimal, zero-business-logic process supervisor:
