@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Bind profiles to Windows networks on this device, preserving manual selections on the current network.
+
 - Compare cached profiles with their declarative import results, including group references and rule order.
 
 - Import eligible FlClash custom profiles with ordered rules and live source bindings after explicit selection.

@@ -29,6 +29,20 @@ pub enum QuickRuleAction {
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
+    /// Inspect the current local binding.
+    ReviewNetwork {
+        /// Receives the observed binding.
+        reply: Option<oneshot::Sender<Result<crate::NetworkBindingReview, CoreError>>>,
+    },
+    /// Replace or remove a reviewed binding.
+    BindNetwork {
+        /// Snapshot shown to the user.
+        review: crate::NetworkBindingReview,
+        /// Target profile, or None to unbind.
+        profile_id: Option<String>,
+        /// Receives the updated binding.
+        reply: Option<oneshot::Sender<Result<crate::NetworkBindingReview, CoreError>>>,
+    },
     /// Review a replacement rule library against affected profiles.
     PreviewRuleLibrary {
         /// Proposed library.
@@ -633,6 +647,28 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Profile(ProfileCommand::ReorderProfiles {
                 ordered_ids,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Inspect the current device-local network binding.
+    pub async fn review_network(&self) -> Result<crate::NetworkBindingReview, CoreError> {
+        self.call(|reply| AppCommand::Profile(ProfileCommand::ReviewNetwork { reply: Some(reply) }))
+            .await
+    }
+
+    /// Change the binding if the reviewed network and previous target still match.
+    pub async fn bind_network(
+        &self,
+        review: crate::NetworkBindingReview,
+        profile_id: Option<String>,
+    ) -> Result<crate::NetworkBindingReview, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::BindNetwork {
+                review,
+                profile_id,
                 reply: Some(reply),
             })
         })

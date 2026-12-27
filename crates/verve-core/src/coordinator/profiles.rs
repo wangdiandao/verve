@@ -570,8 +570,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_reorder_profiles(ordered_ids);
                 send_reply("reorder_profiles", reply, res);
             }
+            ProfileCommand::ReviewNetwork { reply } => {
+                let res = self.review_network().await;
+                send_reply("review_network", reply, res);
+            }
+            ProfileCommand::BindNetwork {
+                review,
+                profile_id,
+                reply,
+            } => {
+                let res = self.bind_network(review, profile_id).await;
+                send_reply("bind_network", reply, res);
+            }
             ProfileCommand::ActivateProfile { profile_id, reply } => {
                 let res = self.handle_activate_profile(&profile_id).await;
+                if res.is_ok() {
+                    self.manual_network_selection().await;
+                }
                 send_reply("activate_profile", reply, res);
             }
         }
@@ -1609,6 +1624,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.config_manager.save_syncable(&self.syncable)?;
         self.config_manager.remove_profile_files(&entry)?;
         self.state_store.remove_profile_metadata(profile_id)?;
+        self.bindings.reconcile(&self.state_store, &self.syncable)?;
 
         self.in_flight_profile_refreshes.remove(profile_id);
         self.snapshots.publish_profiles(|profiles| {

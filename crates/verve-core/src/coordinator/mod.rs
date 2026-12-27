@@ -16,7 +16,9 @@ mod disconnect;
 mod lifecycle;
 mod maintenance;
 mod network;
+mod network_binding;
 mod overrides;
+pub use network_binding::NetworkBindingReview;
 mod profiles;
 pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};
 mod proxies;
@@ -115,6 +117,7 @@ impl ServiceProbeResult {
 
 /// Internal completion messages sent from spawned async I/O tasks back to the single-writer loop.
 pub(super) enum InternalEvent {
+    NetworkObserved(u64, Option<String>, verve_sys::LocalNetworkId),
     Disconnected {
         successful: crate::ConnectionSelection,
         report: crate::DisconnectReport,
@@ -221,6 +224,7 @@ pub(super) enum InternalEvent {
 /// Single-writer CQRS orchestrator serializing configuration, compilation, and kernel control.
 pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) config_manager: ConfigManager,
+    bindings: network_binding::Bindings,
     pub(super) state_store: StateStore,
     pub(super) syncable: SyncableConfig,
     pub(super) local: LocalMachineConfig,
@@ -585,6 +589,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .unwrap_or_default();
 
         let mut coordinator = Self {
+            bindings: network_binding::Bindings::load(&state_store, &syncable),
             config_manager,
             state_store,
             syncable,
@@ -744,6 +749,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
+        self.observe_network();
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
         let auto_update_interval = self
             .config
@@ -798,6 +804,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "coordinator os_events subscriber lagged");
+                            self.queue_os_transition("network_changed");
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             os_rx = None;
@@ -809,10 +816,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         Ok(()) => {
                             tracing::info!("received OS suspend signal; deferring network transitions until wake");
                             self.system_suspended = true;
+                            self.bindings.invalidate();
                             self.pending_os_transition = None;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             self.system_suspended = true;
+                            self.bindings.invalidate();
                             self.pending_os_transition = None;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
@@ -823,6 +832,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 () = sleep_until_optional(self.pending_os_transition.map(|(_, at)| at)), if self.pending_os_transition.is_some() => {
                     if let Some((reason, _)) = self.pending_os_transition.take() {
                         self.handle_os_wake_or_network_change(reason).await;
+                        self.observe_network();
                     }
                 }
                 () = sleep_until_optional(self.boot_service_retry_next_attempt()), if self.boot_service_retry.is_some() => {
@@ -939,6 +949,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     fn queue_os_transition(&mut self, reason: &'static str) {
+        self.bindings.invalidate();
         if reason == "wake_up" {
             self.system_suspended = false;
         }
@@ -967,6 +978,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     async fn handle_internal_event(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::NetworkObserved(epoch, active, id) => {
+                self.apply_network(epoch, active, id).await
+            }
             InternalEvent::Disconnected {
                 successful,
                 report,
