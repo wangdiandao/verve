@@ -812,6 +812,15 @@ pub fn export_encrypted_archive_to_file(
     passphrase: &str,
     dest_path: &Path,
 ) -> Result<BackupMeta, SyncError> {
+    let managed = manager.backups_dir().join("automatic");
+    if let Some(parent) = dest_path.parent()
+        && (parent == managed
+            || matches!((parent.canonicalize(), managed.canonicalize()), (Ok(a), Ok(b)) if a == b))
+    {
+        return Err(SyncError::Backend(
+            "automatic backup directory is reserved".into(),
+        ));
+    }
     let (archive, meta) = create_encrypted_archive(manager, passphrase)?;
     atomic_write_bytes(dest_path, &archive)?;
     Ok(meta)

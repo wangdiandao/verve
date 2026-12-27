@@ -372,7 +372,7 @@ Local and WebDAV archives share a single-use restore candidate. A worker decrypt
 
 #### Automatic local encrypted archives
 
-The single writer invokes this operation explicitly on a worker. Archives in `backups/automatic/` contain only syncable settings, referenced profiles and overrides. A local index records encrypted file metadata in insertion order and retains the ten most recent backups. Before skipping unchanged content, the worker checks the latest ciphertext digest, decrypts with the current passphrase, runs restore validation and compares syncable fingerprints. Each new archive passes the same validation and is written atomically before indexing and rotation. A passphrase mismatch stops the operation. Rotation skips unregistered manual backups, modified files and links. Clock rollback and same-second writes preserve insertion order.
+The single writer invokes this operation explicitly on a worker. Archives in `backups/automatic/` contain only syncable settings, referenced profiles and overrides. Manual export cannot write into this managed directory. A local index records encrypted file metadata in insertion order and retains the ten most recent backups. Before skipping unchanged content, the worker checks the latest ciphertext digest, decrypts with the current passphrase, runs restore validation and compares syncable fingerprints. Each new archive passes the same validation and is written atomically before indexing and rotation. A passphrase mismatch stops the operation. Rotation skips unregistered manual backups, modified files and links. Clock rollback and same-second writes preserve insertion order.
 
 ### Import routing changes
 

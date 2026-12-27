@@ -225,6 +225,11 @@ mod tests {
         change(&manager, 8001);
         let first = backup(&manager, 110);
         assert!(first.created);
+        for dest in [&first.path, &first.path.parent().unwrap().join(INDEX)] {
+            assert!(
+                crate::archive::export_encrypted_archive_to_file(&manager, "manual", dest).is_err()
+            );
+        }
         fs::write(root.path().join("usage.db"), b"usage").unwrap();
         fs::write(manager.local_path(), b"schema_version = 1\n").unwrap();
         let reused = backup(&manager, 150);
