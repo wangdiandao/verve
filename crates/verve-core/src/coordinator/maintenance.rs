@@ -228,6 +228,22 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_activity_command(&mut self, command: ActivityCommand) {
         match command {
+            ActivityCommand::SetUsageRecording { enabled, reply } => {
+                let result = self.set_usage_recording(enabled).await;
+                send_reply("set_usage_recording", reply, result);
+            }
+            ActivityCommand::UsageHistory {
+                period,
+                range,
+                reply,
+            } => {
+                let result = self.usage_history(period, range).await;
+                send_reply("usage_history", reply, result);
+            }
+            ActivityCommand::ClearUsageHistory { reply } => {
+                let result = self.clear_usage_history().await;
+                send_reply("clear_usage_history", reply, result);
+            }
             ActivityCommand::RefreshRules { reply } => {
                 let res = self.handle_refresh_rules().await;
                 send_reply("refresh_rules", reply, res);

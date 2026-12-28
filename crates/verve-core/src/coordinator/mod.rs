@@ -20,7 +20,9 @@ mod network_binding;
 mod overrides;
 pub use network_binding::NetworkBindingReview;
 mod profiles;
+mod usage;
 pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};
+pub use usage::UsageHistory;
 mod proxies;
 mod recovery;
 mod restore;
@@ -232,6 +234,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) supervisor: KernelSupervisor,
     pub(super) kernel: Arc<K>,
     pub(super) snapshots: Arc<SnapshotStore>,
+    usage: Option<usage::Recorder>,
     pub(super) telemetry: TelemetryHub<K>,
     pub(super) sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
     pub(super) sysproxy_applied: bool,
@@ -598,6 +601,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             supervisor,
             kernel: Arc::clone(&kernel),
             snapshots: Arc::clone(&snapshots),
+            usage: None,
             telemetry: telemetry.clone(),
             sysproxy_manager,
             sysproxy_applied: false,
@@ -748,6 +752,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.mark_initial_bootstrap_settled("no_auto_start");
         }
 
+        self.resume_usage().await;
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         self.observe_network();
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
