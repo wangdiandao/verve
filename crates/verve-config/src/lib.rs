@@ -55,4 +55,7 @@ pub use syncable::{
     normalize_find_process_mode, normalize_geo_auto_update_interval_days,
     normalize_hotkey_shortcut, normalize_locale, validate_tun_interface_name,
 };
-pub use usage::{UsageBatch, UsageBucket, UsagePeriod, UsageStore, UsageToken, UsageWrite};
+pub use usage::{
+    UsageBatch, UsageBucket, UsageDetail, UsageDetailBucket, UsageDimension, UsagePeriod,
+    UsageStore, UsageToken, UsageWrite,
+};

@@ -310,6 +310,12 @@ A kernel generation advances on start, stop or process identity changes. Connect
 
 The store keeps 168 UTC hours and 90 UTC days including the current buckets. Receipts expire with their daily totals. Opening and writing advance the retention cutoffs monotonically. Queries select bucket starts in a half-open Unix time range. The caller supplies the clock, converts timestamps for display and reports recording gaps. The database file is capped at 100 MiB. A failed write rolls back the entire batch.
 
+#### Process and domain aggregates
+
+Usage database v2 adds an optional breakdown table. Opening v1 upgrades it transactionally, preserving totals, receipts and the clear token. Older readers reject v2 to keep their clear operation from leaving labels behind. Upgraded history starts with empty breakdowns. The totals-only API continues to work.
+
+Each authorized batch may include process basenames and ASCII DNS names, each limited to 253 UTF-8 bytes. The store rejects paths, URLs, IP addresses and control characters without logging the supplied label. Per dimension and UTC bucket, the first 64 distinct names keep their own counters. Missing labels and excess names share an Other row. Process and domain totals overlap and are queried separately. They never contribute to the kernel counters. A single transaction deduplicates the batch and writes all applicable buckets. Breakdown rows expire and clear with their parent totals, within the same 100 MiB database limit.
+
 #### Usage recording
 
 Recording defaults to off. A dedicated writer owns a connections lease and commits local byte totals and gaps every minute and on query, pause or shutdown. The first sample establishes a baseline. Failed writes retain up to 120 batches with stable sequence numbers for retry. Overflow contributes a gap. Pausing releases the lease and keeps history. Clearing rotates the store token and resets the sampling baseline. Queries without an existing database return empty when recording is off.

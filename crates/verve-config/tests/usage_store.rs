@@ -1,5 +1,6 @@
 use verve_config::{
-    ConfigError, ConfigManager, SchemaDomain, UsageBatch, UsageBucket,
+    ConfigError, ConfigManager, SchemaDomain, UsageBatch, UsageBucket, UsageDetail, UsageDimension,
+    UsageDimension::{Domain, Process},
     UsagePeriod::{Day, Hour},
     UsageStore, UsageWrite,
 };
@@ -185,5 +186,189 @@ fn invalid_times_do_not_consume_a_sequence() {
     assert_eq!(
         store.record(&batch(&store, 1, NOW), NOW).unwrap(),
         UsageWrite::Recorded
+    );
+}
+
+fn detail(dimension: UsageDimension, name: &str) -> UsageDetail {
+    UsageDetail {
+        dimension,
+        label: Some(name.into()),
+        upload_bytes: 1,
+        download_bytes: 2,
+    }
+}
+
+#[test]
+fn upgrade_preserves_totals_receipts_and_tokens_and_rolls_back_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let mut old = manager.open_usage_store(NOW).unwrap();
+    let prior = batch(&old, 1, NOW);
+    old.record(&prior, NOW).unwrap();
+    drop(old);
+    let db = rusqlite::Connection::open(dir.path().join("usage.db")).unwrap();
+    db.execute_batch("DROP TABLE breakdown; PRAGMA user_version=1;")
+        .unwrap();
+    let version = || {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert!(manager.open_usage_store(-1).is_err());
+    assert_eq!(version(), 1);
+    let mut store = manager.open_usage_store(NOW).unwrap();
+    assert_eq!(version(), 2);
+    assert_eq!(prior.token, store.token().unwrap());
+    assert_eq!(
+        store
+            .record_with_details(&prior, &[detail(Process, "test.exe")], NOW)
+            .unwrap(),
+        UsageWrite::Duplicate
+    );
+    assert_eq!(store.query(Hour, NOW..NOW + 1).unwrap(), [expected(NOW, 1)]);
+    assert!(
+        store
+            .query_details(Hour, NOW..NOW + 1, Process)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn names_are_limited_per_dimension_and_utc_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let mut store = manager.open_usage_store(NOW).unwrap();
+    let mut names = vec![UsageDetail {
+        label: None,
+        ..detail(Process, "")
+    }];
+    names.extend((0..66).map(|n| detail(Process, &format!("app{n}.exe"))));
+    names.extend([
+        detail(Domain, "EXAMPLE.org"),
+        detail(Domain, "example.org"),
+        detail(Process, "app0.exe"),
+    ]);
+    let first = batch(&store, 1, NOW);
+    assert_eq!(
+        store.record_with_details(&first, &names, NOW).unwrap(),
+        UsageWrite::Recorded
+    );
+    drop(store);
+    let mut store = manager.open_usage_store(NOW).unwrap();
+    assert_eq!(
+        store.record_with_details(&first, &names, NOW).unwrap(),
+        UsageWrite::Duplicate
+    );
+    let later = batch(&store, 2, NOW + HOUR);
+    store
+        .record_with_details(&later, &[detail(Process, "其他.exe")], NOW + HOUR)
+        .unwrap();
+    let day = store.query_details(Day, NOW..NOW + DAY, Process).unwrap();
+    assert_eq!(day.len(), 65);
+    assert_eq!(day[0].label, None);
+    assert_eq!((day[0].upload_bytes, day[0].download_bytes), (4, 8));
+    assert_eq!(day[1].label.as_deref(), Some("app0.exe"));
+    assert_eq!(day[1].upload_bytes, 2);
+    assert_eq!(day.iter().map(|r| r.upload_bytes).sum::<u64>(), 69);
+    let hour = store
+        .query_details(Hour, NOW + HOUR..NOW + DAY, Process)
+        .unwrap();
+    assert_eq!(hour.len(), 1);
+    assert_eq!(hour[0].start_unix_secs, NOW + HOUR);
+    assert_eq!(hour[0].label.as_deref(), Some("其他.exe"));
+    let domains = store.query_details(Hour, NOW..NOW + HOUR, Domain).unwrap();
+    assert_eq!(domains.len(), 1);
+    assert_eq!(domains[0].label.as_deref(), Some("example.org"));
+    assert_eq!(domains[0].download_bytes, 4);
+    assert_eq!(
+        store.query(Day, NOW..NOW + DAY).unwrap(),
+        [expected(NOW, 2)]
+    );
+}
+
+#[test]
+fn unsafe_labels_are_redacted_and_the_batch_is_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let mut store = manager.open_usage_store(NOW).unwrap();
+    for unsafe_label in [
+        "",
+        ".",
+        "..",
+        "app\nname",
+        "127.0.0.1",
+        "010.000.0.1",
+        "[::1]",
+        "::1",
+        "https://example.org/auth",
+        "user@example.org",
+        r"C:\users\app.exe",
+        "/usr/bin/app",
+        &"a".repeat(254),
+    ] {
+        assert!(!Process.accepts_label(unsafe_label));
+        assert!(!Domain.accepts_label(unsafe_label));
+    }
+    for invalid in [
+        "bad..name",
+        "-host.test",
+        "host-.test",
+        "bad name",
+        &"z".repeat(64),
+    ] {
+        assert!(!Domain.accepts_label(invalid));
+    }
+    let item = batch(&store, 1, NOW);
+    let raw = "private.example/auth";
+    let err = store
+        .record_with_details(&item, &[detail(Process, "app"), detail(Domain, raw)], NOW)
+        .unwrap_err();
+    assert!(!err.to_string().contains(raw));
+    assert!(store.query(Hour, 0..i64::MAX).unwrap().is_empty());
+    assert!(
+        store
+            .query_details(Hour, 0..i64::MAX, Process)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .record_with_details(&item, &[detail(Process, "app")], NOW)
+            .unwrap(),
+        UsageWrite::Recorded
+    );
+}
+
+#[test]
+fn labels_expire_with_parent_totals_and_cannot_return_after_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let mut store = manager.open_usage_store(NOW).unwrap();
+    let data = [detail(Domain, "example.org")];
+    let queued = batch(&store, 2, NOW);
+    store
+        .record_with_details(&batch(&store, 1, NOW), &data, NOW)
+        .unwrap();
+    store.prune(NOW + 168 * HOUR).unwrap();
+    assert!(
+        store
+            .query_details(Hour, 0..i64::MAX, Domain)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.query_details(Day, 0..i64::MAX, Domain).unwrap().len(),
+        1
+    );
+    store.clear().unwrap();
+    assert_eq!(
+        store.record_with_details(&queued, &data, NOW).unwrap(),
+        UsageWrite::Cleared
+    );
+    assert!(
+        store
+            .query_details(Day, 0..i64::MAX, Domain)
+            .unwrap()
+            .is_empty()
     );
 }
