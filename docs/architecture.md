@@ -296,9 +296,15 @@ Preview compiles and preflights every profile whose effective rules change. Conf
 
 #### On-demand usage totals
 
-`TelemetryHub::subscribe_usage()` admits one recorder holding a shared `Connections` lease. While the subscription is active, a bounded queue holds up to 256 frames containing only timestamps, kernel generations, cumulative byte counters and stream breaks. Producers never wait for the recorder to drain the queue. Dropping the subscription releases the queue and lease.
+`TelemetryHub::subscribe_usage()` admits one recorder holding a shared `Connections` lease. By default, a bounded queue holds up to 256 frames containing only timestamps, kernel generations, cumulative byte counters and stream breaks. Producers never wait for the recorder to drain the queue. Dropping the subscription releases the queue and lease.
 
 The recorder calls `take_ready()` every minute to collect batches split at 60 seconds and UTC hour boundaries. Calling `finish()` returns the final partial batch. Clearing history calls `reset()` to replace the queue and discard the partial batch, baseline and pending gaps. The first frame establishes a baseline. Subsequent deltas belong to the hour of the later sample. Stream interruptions, kernel generation changes, counter or clock regressions and queue overruns mark gaps and reset the affected baseline. A counter that drops to zero resumes from the next positive reading while the other direction continues. Intervals longer than 60 seconds mark a gap and retain measurable same-generation deltas. Totals and gap counts are independent of the Activity page’s session statistics.
+
+#### Opt-in usage attribution
+
+`UsageSubscription::set_details` enables process and domain names independently. Both default to off. Each dimension uses the existing connection stream and totals batches, with up to 64 distinct names per frame and batch. Excess, missing and invalid names go into Other. Process labels accept file names and domain labels accept ASCII DNS names, up to 253 UTF-8 bytes. The queue excludes paths, URLs, IP addresses and connection IDs. Each dimension describes the same traffic independently. Short-lived connections can leave part of the kernel totals unattributed.
+
+Use `flush_detailed()` before changing collection preferences to retrieve the partial batch. A change preserves the totals baseline, discards pending attribution and counts only totals on the next frame. Clearing history replaces the queue and all baselines while preserving the selected dimensions. Generation changes, stream breaks, clock regression and queue loss establish new baselines. Attribution counts only consecutive observations and connections known to have opened within the sample interval. If connection increments exceed a kernel increment, that direction remains unattributed for the sample.
 
 #### Scoped connection disconnects
 
