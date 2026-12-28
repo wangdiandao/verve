@@ -54,7 +54,7 @@ pub use meta_sheet::{
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, apply_remote_import_feedback};
 use crate::features::profile_metrics::{compute_quota_summary, current_unix_secs};
-use crate::shell::nav::{symbol_icon, symbol_icon_filled};
+use crate::shell::nav::{RouteId, symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle, SideSheetSpec};
 
 use detail_sheet::ProfileDetailSheet;
@@ -204,6 +204,7 @@ pub struct ProfilesView {
     scroll: ScrollHandle,
     dock_scroll_state: Entity<ToolbarScrollState>,
     url_input: Option<Entity<TextFieldState>>,
+    return_focus: Option<gpui::FocusHandle>,
     url_has_text: bool,
     url_error: Option<String>,
     share_link_retry_url: Option<String>,
@@ -240,6 +241,7 @@ impl ProfilesView {
             scroll: ScrollHandle::new(),
             dock_scroll_state,
             url_input: None,
+            return_focus: None,
             url_has_text: false,
             url_error: None,
             share_link_retry_url: None,
@@ -983,6 +985,14 @@ impl ProfilesView {
         }
 
         let input = cx.new(|cx| TextFieldState::new(window, cx).placeholder(desired_placeholder));
+        if self.store.read(cx).profiles().profiles.is_empty() {
+            self.return_focus = window.focused(cx);
+            input
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .focus(window, cx);
+        }
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -1075,6 +1085,24 @@ impl Render for ProfilesView {
 
         let importing_url = self.importing_url;
         let pill_bar = div()
+            .when(profiles.profiles.is_empty() && !importing_url, |bar| {
+                let shell = self.shell.clone();
+                let input = url_input.clone();
+                let return_focus = self.return_focus.clone();
+                bar.on_key_down(move |event, window, cx| {
+                    let field = input.read(cx);
+                    if event.keystroke.key == "escape"
+                        && field.value().is_empty()
+                        && field.presentation().focus_handle().is_focused(window)
+                    {
+                        cx.stop_propagation();
+                        if let Some(handle) = &return_focus {
+                            handle.focus(window, cx);
+                        }
+                        shell.navigate(RouteId::Overview, window, cx);
+                    }
+                })
+            })
             .w_full()
             .rounded_full()
             .when(has_url_error, |el| el.border_2().border_color(tokens.error))
