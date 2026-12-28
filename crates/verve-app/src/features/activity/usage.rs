@@ -1,5 +1,8 @@
 //! Local traffic totals and recording controls.
+mod details;
 mod export;
+
+use details::Breakdown;
 
 use super::{ActivityView, CommandDispatcher, ShellHandle, symbol_icon};
 use crate::shell::{ConfirmDialogSpec, SideSheetSpec};
@@ -11,8 +14,8 @@ use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Switch, Text
 use gpui_material_symbols::Symbol;
 use rust_i18n::t;
 use verve_core::{
-    UsageHistory,
-    config::{UsageBucket, UsagePeriod},
+    UsageHistory, UsageScope,
+    config::{UsageBucket, UsageDimension, UsagePeriod},
 };
 use verve_ui_kit::{SheetBody, SheetFooter, format_bytes, format_unix_datetime, theme_tokens};
 
@@ -21,12 +24,15 @@ struct HistorySheet {
     shell: ShellHandle,
     period: UsagePeriod,
     history: Option<UsageHistory>,
+    breakdown: Option<Breakdown>,
     busy: bool,
     preview: bool,
 }
 enum Action {
     Read,
     Record(bool),
+    Scope(UsageScope),
+    View(Option<UsageDimension>),
     Clear,
 }
 
@@ -38,6 +44,7 @@ impl ActivityView {
             shell: self.shell.clone(),
             period: UsagePeriod::Hour,
             history: None,
+            breakdown: None,
             busy: false,
             preview: false,
         });
@@ -64,6 +71,15 @@ impl HistorySheet {
         if self.busy {
             return;
         }
+        let dimension = match &action {
+            Action::View(next) => *next,
+            _ => self.breakdown.as_ref().map(|v| v.dimension),
+        };
+        let selection = self
+            .breakdown
+            .as_ref()
+            .filter(|_| self.period == period)
+            .and_then(Breakdown::selected_start);
         self.busy = true;
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
@@ -71,7 +87,8 @@ impl HistorySheet {
         window
             .spawn(cx, async move |cx| {
                 let outcome = match action {
-                    Action::Read => Ok(()),
+                    Action::Read | Action::View(_) => Ok(()),
+                    Action::Scope(scope) => commands.set_usage_scope(scope).await,
                     Action::Record(enabled) => commands.set_usage_recording(enabled).await,
                     Action::Clear => commands.clear_usage_history().await,
                 };
@@ -79,9 +96,23 @@ impl HistorySheet {
                     commands.notify_core_error(&err);
                 }
                 let result = commands.usage_history(period).await;
+                let breakdown = if let Some(dimension) = dimension
+                    && result.is_ok()
+                {
+                    match commands.usage_details(period, dimension).await {
+                        Ok(rows) => Some(Breakdown::new(dimension, rows, selection)),
+                        Err(err) => {
+                            commands.notify_core_error(&err);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let _ = cx.update(|_, cx| {
                     weak.update(cx, |this, cx| {
                         this.busy = false;
+                        this.breakdown = breakdown;
                         match result {
                             Ok(history) => {
                                 this.period = period;
@@ -184,7 +215,13 @@ impl Render for HistorySheet {
                     }),
             );
         }
-        let mut body = SheetBody::new().child(controls).child(periods);
+        let mut body = SheetBody::new().child(controls);
+        if let Some(h) = &self.history
+            && h.recording
+        {
+            body = body.child(self.permissions(h.scope, cx));
+        }
+        body = body.child(self.views(cx)).child(periods);
         if self.history.is_none() && !self.busy {
             let pause = cx.weak_entity();
             body = body.child(
@@ -197,7 +234,9 @@ impl Render for HistorySheet {
                 ),
             );
         }
-        if let Some(history) = &self.history {
+        if let Some(breakdown) = &self.breakdown {
+            body = breakdown.render(body, self.busy, cx);
+        } else if let Some(history) = &self.history {
             let rows = &history.buckets;
             if rows.is_empty() {
                 body = body.child(Text::title_medium(t!("activity.usage.empty").into_owned()));
@@ -263,16 +302,16 @@ impl Render for HistorySheet {
             }
         }
         let preview = cx.weak_entity();
-        let footer = SheetFooter::new()
-            .child(
-                Button::new("usage-clear", t!("activity.usage.clear").into_owned())
-                    .variant(ButtonVariant::Text)
-                    .disabled(self.busy || self.history.is_none())
-                    .on_activate(move |window, cx| {
-                        let _ = clear.update(cx, |this, cx| this.confirm_clear(window, cx));
-                    }),
-            )
-            .child(
+        let mut footer = SheetFooter::new().child(
+            Button::new("usage-clear", t!("activity.usage.clear").into_owned())
+                .variant(ButtonVariant::Text)
+                .disabled(self.busy || self.history.is_none())
+                .on_activate(move |window, cx| {
+                    let _ = clear.update(cx, |this, cx| this.confirm_clear(window, cx));
+                }),
+        );
+        if self.breakdown.is_none() {
+            footer = footer.child(
                 Button::tonal("usage-preview", t!("activity.usage.preview").into_owned())
                     .disabled(
                         self.busy || self.history.as_ref().is_none_or(|h| h.buckets.is_empty()),
@@ -284,6 +323,7 @@ impl Render for HistorySheet {
                         });
                     }),
             );
+        }
         div()
             .size_full()
             .flex()
