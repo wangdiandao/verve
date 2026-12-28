@@ -10,6 +10,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Record local hourly and daily traffic totals on request, with pause and clear controls.
 - Preview and export hourly or daily traffic totals and recording gaps as CSV.
+- Manage process and domain recording separately in Activity and browse observed traffic by hour or day.
 
 - Manage the local backup schedule and open the latest recovery point from Settings.
 

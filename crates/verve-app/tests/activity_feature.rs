@@ -553,6 +553,23 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         view.update(cx, |v, cx| v.open_usage_history(window, cx));
         assert!(sheet_host.read(cx).is_open(cx));
         let _ = window.draw(cx);
+        for id in [
+            "usage-totals",
+            "usage-processes",
+            "usage-domains",
+            "usage-preview",
+        ] {
+            assert!(
+                gpui_base::test_support::find(window, &[], &id.into()).is_some(),
+                "missing {id}"
+            );
+        }
+        for id in ["usage-record-processes", "usage-record-domains"] {
+            assert!(
+                gpui_base::test_support::find(window, &[], &id.into()).is_none(),
+                "unexpected {id}"
+            );
+        }
         sheet_host.update(cx, |h, cx| h.close(window, cx));
         let _empty_providers = view.update(cx, |v, cx| v.open_rule_providers_sheet(window, cx));
         assert!(sheet_host.read(cx).is_open(cx));

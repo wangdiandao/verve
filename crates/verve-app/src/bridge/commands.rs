@@ -834,6 +834,25 @@ impl CommandDispatcher {
         self.call_on_tokio(async move { bus.usage_history(period, 0..i64::MAX).await })
             .await
     }
+    pub(crate) async fn set_usage_scope(
+        &self,
+        scope: verve_core::UsageScope,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_usage_scope(scope).await })
+            .await
+    }
+
+    pub(crate) async fn usage_details(
+        &self,
+        period: verve_core::config::UsagePeriod,
+        dimension: verve_core::config::UsageDimension,
+    ) -> Result<Vec<verve_core::config::UsageDetailBucket>, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.usage_details(period, 0..i64::MAX, dimension).await })
+            .await
+    }
+
     pub(crate) async fn set_usage_recording(&self, enabled: bool) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.set_usage_recording(enabled).await })

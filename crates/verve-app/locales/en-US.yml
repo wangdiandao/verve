@@ -643,6 +643,15 @@ profiles:
 
 activity:
   usage:
+    totals: "Totals"
+    processes: "Processes"
+    domains: "Domains"
+    record_processes: "Record process names"
+    record_domains: "Record domains"
+    previous: "Previous interval"
+    next: "Next interval"
+    observed: "Observed traffic"
+    other: "Other"
     preview: "Preview CSV"
     save: "Save CSV…"
     saved: "Usage exported"
@@ -660,7 +669,7 @@ activity:
     gap: "Gaps"
     clear: "Clear history"
     confirm: "Clear all usage history?"
-    description: "All hourly and daily totals on this device will be deleted."
+    description: "All totals, process names and domains recorded on this device will be deleted."
   title: "Activity"
   tabs_label: "Activity views"
   refresh_rules: "Refresh"
