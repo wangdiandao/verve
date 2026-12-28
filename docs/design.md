@@ -248,7 +248,7 @@ Open Node sources from the profile card to review bindings. Choose a source, sea
 
 ### Usage history
 
-Open usage history from the Activity connections dock. The local background recorder starts disabled. Pausing retains history. Hourly and daily views label the start of each UTC bucket in local time and show upload, download and gaps. Refresh reads new totals. Clearing requires confirmation and preserves the recording preference.
+Open usage history from the Activity connections dock. The local background recorder starts disabled. Pausing retains history. Hourly and daily views label the start of each UTC bucket in local time and show upload, download and gaps. Refresh reads new totals. Clearing requires confirmation and preserves the recording preference. CSV preview freezes the displayed hourly or daily data and shows each interval in local time with exact upload bytes, download bytes and gap counts. The system save dialog creates a new CSV file with UTC Unix start seconds, period, upload bytes, download bytes and gaps in ascending time order. Canceling leaves files unchanged. Existing files are never overwritten.
 
 ### Rule fragments
 

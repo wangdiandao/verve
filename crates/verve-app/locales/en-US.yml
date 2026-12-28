@@ -643,6 +643,12 @@ profiles:
 
 activity:
   usage:
+    preview: "Preview CSV"
+    save: "Save CSV…"
+    saved: "Usage exported"
+    exists: "File already exists"
+    failed: "Unable to export usage"
+    bytes: "bytes"
     pause: "Pause recording"
     title: "Usage history"
     record: "Record in background"
