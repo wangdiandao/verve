@@ -1907,7 +1907,7 @@ impl SettingsView {
             "settings-local-backup-row",
             rust_i18n::t!("settings.maintenance.local_backup.title").into_owned(),
             None,
-            open_local_btn,
+            self.target(super::Field::Backup, open_local_btn),
             &tokens,
         );
 
@@ -2017,7 +2017,7 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(config_btn)
+                .child(self.target(super::Field::WebDav, config_btn))
                 .child(backup_btn)
                 .child(history_btn),
             &tokens,
@@ -2074,7 +2074,8 @@ impl SettingsView {
                 this.open_safety_snapshots_sheet(window, cx);
             });
         });
-        safety_actions = safety_actions.child(browse_snaps_btn);
+        safety_actions =
+            safety_actions.child(self.target(super::Field::SafetySnapshots, browse_snaps_btn));
 
         let safety_snapshots_row = setting_action_item(
             "settings-safety-snapshots-row",
@@ -2249,13 +2250,13 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(preview_btn)
+                .child(self.target(super::Field::Diagnostics, preview_btn))
                 .child(export_btn),
             &tokens,
         );
 
         let section = ListSection::segmented("settings-maintenance-logs-list")
-            .item(retention_tile)
+            .item(self.target_choice(super::Field::Retention, retention_tile))
             .item(setting_content_item(
                 "settings-logs-dirs-actions-row",
                 rust_i18n::t!("settings.maintenance.logs_dirs.title").into_owned(),
@@ -2495,7 +2496,7 @@ impl SettingsView {
 
         let section = ListSection::segmented("settings-about-list")
             .item(brand_row)
-            .item(auto_check_row)
+            .item(self.target_switch(super::Field::AutoUpdate, auto_check_row))
             .item(repo_row);
 
         editorial_list_section(

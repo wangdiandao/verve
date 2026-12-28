@@ -5,6 +5,8 @@
 mod client_import_sheet;
 mod diagnostics_sheet;
 mod dns_query_sheet;
+mod search;
+pub(crate) use search::{Field, SettingsTarget};
 mod dns_sheet;
 mod general;
 mod kernel;
@@ -23,9 +25,9 @@ use gpui::{
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
     Banner, BannerColors, Button, ChoiceOption, ChoiceTile, CollapsibleColors, ControlSize,
-    ListItem, ListItemColors, ListItemStateColors, ListSection, NumberInput, NumberInputState,
-    NumberInputStepper, Scrollbar, SemanticTone, SwitchTile, Text, TextAreaState, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldState,
+    IconButton, ListItem, ListItemColors, ListItemStateColors, ListSection, NumberInput,
+    NumberInputState, NumberInputStepper, Scrollbar, SemanticTone, SwitchTile, Text, TextAreaState,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
@@ -359,6 +361,7 @@ pub struct SettingsView {
     category_transition_dir: i8,
     category_transition_gen: u64,
     scroll: ScrollHandle,
+    destination: Option<search::Destination>,
     network: network::NetworkSectionState,
     kernel: kernel::KernelSectionState,
     general: general::GeneralSectionState,
@@ -418,6 +421,7 @@ impl SettingsView {
             category_transition_dir: 0,
             category_transition_gen: 0,
             scroll: ScrollHandle::new(),
+            destination: None,
             network: network::NetworkSectionState::default(),
             kernel: kernel::KernelSectionState::new(&initial_ext_ctrl),
             general: general::GeneralSectionState::default(),
@@ -484,6 +488,7 @@ impl SettingsView {
             (category.category_index() - self.active_category.category_index()).signum();
         self.category_transition_gen = self.category_transition_gen.wrapping_add(1);
         self.active_category = category;
+        self.destination = None;
         self.scroll.set_offset(gpui::Point::default());
         cx.notify();
     }
@@ -654,7 +659,20 @@ impl SettingsView {
             .flex_row()
             .justify_center()
             .pt(px(4.0))
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
             .child(switcher)
+            .child(
+                IconButton::new(
+                    "settings-search",
+                    rust_i18n::t!("command_palette.accessible_label").into_owned(),
+                    symbol_icon(Symbol::SEARCH),
+                )
+                .on_activate(|window, cx| {
+                    window.dispatch_action(Box::new(crate::shell::OpenCommandPalette), cx)
+                }),
+            )
     }
 
     /// Warning banners for `settings.toml` / `local.toml` files recovered from a backup or opened
@@ -748,6 +766,7 @@ impl Render for SettingsView {
                 .into_any_element(),
         };
 
+        self.finish_navigation(window, cx);
         let has_dirty = self.has_active_dirty_changes();
         let dirty_dock = has_dirty.then(|| self.render_dirty_save_dock(cx));
 
