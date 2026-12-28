@@ -1196,7 +1196,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.finish_unified_geo_update(automatic, result, reply)
                     .await;
             }
-            InternalEvent::LocalBackupDone(done) => self.finish_local_backup(*done),
+            InternalEvent::LocalBackupDone(done) => self.finish_local_backup(*done).await,
             InternalEvent::WebDavBackup {
                 automatic,
                 outcome,
