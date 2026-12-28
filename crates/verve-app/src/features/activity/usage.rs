@@ -1,4 +1,6 @@
 //! Local traffic totals and recording controls.
+mod export;
+
 use super::{ActivityView, CommandDispatcher, ShellHandle, symbol_icon};
 use crate::shell::{ConfirmDialogSpec, SideSheetSpec};
 use gpui::{
@@ -20,6 +22,7 @@ struct HistorySheet {
     period: UsagePeriod,
     history: Option<UsageHistory>,
     busy: bool,
+    preview: bool,
 }
 enum Action {
     Read,
@@ -36,6 +39,7 @@ impl ActivityView {
             period: UsagePeriod::Hour,
             history: None,
             busy: false,
+            preview: false,
         });
         sheet.update(cx, |this, cx| {
             this.request(Action::Read, UsagePeriod::Hour, window, cx)
@@ -117,6 +121,11 @@ fn total(b: &UsageBucket) -> u64 {
 
 impl Render for HistorySheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.preview
+            && let Some(history) = &self.history
+        {
+            return self.render_preview(&history.buckets, cx);
+        }
         let tokens = theme_tokens(cx);
         let record = cx.weak_entity();
         let refresh = cx.weak_entity();
@@ -253,14 +262,28 @@ impl Render for HistorySheet {
                 }
             }
         }
-        let footer = SheetFooter::new().child(
-            Button::new("usage-clear", t!("activity.usage.clear").into_owned())
-                .variant(ButtonVariant::Text)
-                .disabled(self.busy || self.history.is_none())
-                .on_activate(move |window, cx| {
-                    let _ = clear.update(cx, |this, cx| this.confirm_clear(window, cx));
-                }),
-        );
+        let preview = cx.weak_entity();
+        let footer = SheetFooter::new()
+            .child(
+                Button::new("usage-clear", t!("activity.usage.clear").into_owned())
+                    .variant(ButtonVariant::Text)
+                    .disabled(self.busy || self.history.is_none())
+                    .on_activate(move |window, cx| {
+                        let _ = clear.update(cx, |this, cx| this.confirm_clear(window, cx));
+                    }),
+            )
+            .child(
+                Button::tonal("usage-preview", t!("activity.usage.preview").into_owned())
+                    .disabled(
+                        self.busy || self.history.as_ref().is_none_or(|h| h.buckets.is_empty()),
+                    )
+                    .on_activate(move |_, cx| {
+                        let _ = preview.update(cx, |this, cx| {
+                            this.preview = true;
+                            cx.notify();
+                        });
+                    }),
+            );
         div()
             .size_full()
             .flex()

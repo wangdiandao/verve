@@ -636,6 +636,12 @@ profiles:
 
 activity:
   usage:
+    preview: "预览 CSV"
+    save: "保存 CSV…"
+    saved: "用量已导出"
+    exists: "文件已存在"
+    failed: "无法导出用量"
+    bytes: "字节"
     pause: "暂停记录"
     title: "历史用量"
     record: "后台记录用量"
