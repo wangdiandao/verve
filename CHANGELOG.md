@@ -23,6 +23,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Compare cached profiles with their declarative import results, including group references and rule order.
 
+- Start a first subscription import from Overview or Ctrl+3 with the URL field focused.
+
 - Import eligible FlClash custom profiles with ordered rules and live source bindings after explicit selection.
 
 - Bind all nodes from a cached profile to a group and follow additions and removals on refresh.

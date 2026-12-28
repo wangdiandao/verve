@@ -138,11 +138,13 @@ impl OverviewView {
                                 ),
                         )
                         .child(
-                            Button::tonal(
-                                "overview-go-profiles",
-                                rust_i18n::t!("overview.profile_card.open_profiles").into_owned(),
+                            Button::filled(
+                                "overview-import-subscription",
+                                rust_i18n::t!("overview.profile_card.import_subscription")
+                                    .into_owned(),
                             )
-                            .size(ControlSize::ExtraSmall)
+                            .size(ControlSize::Small)
+                            .leading_icon(symbol_icon(Symbol::ADD))
                             .on_activate(move |window, cx| {
                                 empty_shell.navigate(RouteId::Profiles, window, cx);
                             }),

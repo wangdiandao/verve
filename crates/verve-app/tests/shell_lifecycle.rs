@@ -1439,6 +1439,10 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     vcx.simulate_keystrokes("ctrl-3");
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Profiles));
 
+    // The first subscription field receives focus. Cancelling it restores shell shortcuts.
+    vcx.simulate_keystrokes("escape");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Overview));
+
     vcx.simulate_keystrokes("ctrl-4");
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Activity));
 

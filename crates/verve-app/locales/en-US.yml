@@ -244,7 +244,7 @@ overview:
     expires_on: "Expires %{date}"
     manage: "Manage"
     empty_title: "No active profile"
-    open_profiles: "Open Profiles"
+    import_subscription: "Import subscription"
   outbound:
     all_proxies: "All Proxies"
     test_group: "Test Group"

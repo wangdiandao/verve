@@ -73,7 +73,7 @@ Priority tiers:
 
 | Audited Feature | Tier | Rationale & Handling |
 | --- | :---: | --- |
-| Top URL bar one-click remote subscription import | **P0** | Paste URL to import; parses subscription quota/expiry headers automatically. |
+| Top URL bar one-click remote subscription import | **P0** | With no profiles, Import subscription on Overview or Ctrl+3 opens Profiles with the URL field focused. Enter submits the URL. Escape in the empty field returns to Overview. Subscription quota and expiry headers are parsed automatically. |
 | Create local profile / import local YAML file | **P0** | Unified "New / Import" side sheet. |
 | Profile cards: activate, quota progress, expiry, updated time, refresh, delete | **P0** | Clear active indication and lightweight delete confirmation. |
 | Update all subscriptions & scheduled auto-update interval | **P1** | Background scheduler; failed updates preserve active config with clear diagnostics. |

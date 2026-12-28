@@ -244,7 +244,7 @@ overview:
     expires_on: "到期时间 %{date}"
     manage: "管理"
     empty_title: "尚未激活配置"
-    open_profiles: "打开配置"
+    import_subscription: "导入订阅"
   outbound:
     all_proxies: "全部代理"
     test_group: "测速本组"
