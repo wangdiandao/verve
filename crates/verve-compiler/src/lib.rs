@@ -2,6 +2,7 @@
 
 mod authority;
 pub mod composition;
+mod dialer;
 mod inbounds;
 mod merge;
 mod model;

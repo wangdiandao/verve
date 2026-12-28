@@ -143,28 +143,6 @@ fn reserve(names: &mut HashSet<String>, name: &str) -> Result<(), CompositionErr
     Ok(())
 }
 
-fn validate_chains(edges: &HashMap<String, String>) -> Result<(), CompositionError> {
-    let mut done = HashSet::new();
-    for start in edges.keys() {
-        if done.contains(start) {
-            continue;
-        }
-        let mut path = HashSet::new();
-        let mut current = start;
-        while let Some(next) = edges.get(current) {
-            if done.contains(current) {
-                break;
-            }
-            if !path.insert(current) {
-                return Err(ErrorKind::Cycle(current.clone()));
-            }
-            current = next;
-        }
-        done.extend(path);
-    }
-    Ok(())
-}
-
 fn includes_providers(group: &Value) -> bool {
     ["include-all", "include-all-providers"].iter().any(|key| {
         group.get(key).is_some_and(|v| {
@@ -403,7 +381,7 @@ pub fn compose_nodes<'a>(
         }
         let mut available = source_nodes(&mut doc, source.all_nodes.is_some(), &selected)?;
         append_providers(&mut base, &groups, source, &mut doc, &mut provider_origins)?;
-        let mut edges = HashMap::new();
+        let mut edges = Vec::new();
         let missing = |name: &str| ErrorKind::MissingNode {
             profile: id.into(),
             name: name.into(),
@@ -421,7 +399,7 @@ pub fn compose_nodes<'a>(
                     let target = *selected
                         .get(dialer.as_str())
                         .ok_or_else(|| missing(&dialer))?;
-                    edges.insert(name.to_owned(), target.to_owned());
+                    edges.push((name.to_owned(), target.to_owned()));
                     *value = Value::String(target.into());
                 }
             }
@@ -441,7 +419,9 @@ pub fn compose_nodes<'a>(
                 },
             );
         }
-        validate_chains(&edges)?;
+        if let Some(cycle) = crate::dialer::find_cycle(&edges) {
+            return Err(ErrorKind::Cycle(cycle[0].to_owned()));
+        }
     }
     Ok(Composition {
         yaml: serde_yaml_ng::to_string(&base).map_err(|_| ErrorKind::Encoding)?,
