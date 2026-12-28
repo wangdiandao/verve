@@ -4,7 +4,10 @@ use std::{ops::Range, time::Duration};
 use crate::{ConfigError, ConfigManager, SchemaDomain};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-const VERSION: u32 = 1;
+mod details;
+pub use details::{UsageDetail, UsageDetailBucket, UsageDimension};
+
+const VERSION: u32 = 2;
 const CAP_BYTES: i64 = 100 * 1024 * 1024;
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
@@ -113,7 +116,12 @@ impl ConfigManager {
     pub fn open_usage_store(&self, now_unix_secs: i64) -> Result<UsageStore, ConfigError> {
         let mut conn = Connection::open(self.root_dir().join(SchemaDomain::UsageDb.as_str()))?;
         conn.busy_timeout(Duration::from_millis(250))?;
-        let found: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        conn.pragma_update(None, "max_page_count", CAP_BYTES / page_size)?;
+        conn.pragma_update(None, "secure_delete", true)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if found > VERSION {
             return Err(ConfigError::UnsupportedSchemaVersion {
                 domain: SchemaDomain::UsageDb,
@@ -121,12 +129,11 @@ impl ConfigManager {
                 max_supported: VERSION,
             });
         }
-        let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
-        conn.pragma_update(None, "max_page_count", CAP_BYTES / page_size)?;
-        conn.pragma_update(None, "secure_delete", true)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if found == 0 {
             tx.execute_batch(SCHEMA)?;
+        }
+        if found < 2 {
+            tx.execute_batch(details::SCHEMA)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         retain(&tx, now_unix_secs)?;
@@ -236,6 +243,17 @@ impl UsageStore {
         batch: &UsageBatch,
         now_unix_secs: i64,
     ) -> Result<UsageWrite, ConfigError> {
+        self.record_with_details(batch, &[], now_unix_secs)
+    }
+
+    /// Apply totals and authorized breakdowns under one receipt and clear token.
+    /// Retries must supply the same details. A rejected label rolls back the batch.
+    pub fn record_with_details(
+        &mut self,
+        batch: &UsageBatch,
+        details: &[UsageDetail],
+        now_unix_secs: i64,
+    ) -> Result<UsageWrite, ConfigError> {
         let time = batch.observed_at_unix_secs;
         check_time(time)?;
         if time > now_unix_secs {
@@ -279,6 +297,9 @@ impl UsageStore {
                             counter(batch.gaps)?
                         ],
                     )?;
+                    if !details.is_empty() {
+                        details::record(&tx, period, time / period * period, details)?;
+                    }
                 }
             }
             UsageWrite::Recorded
