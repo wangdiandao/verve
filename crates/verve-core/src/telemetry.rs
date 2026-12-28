@@ -834,7 +834,8 @@ mod tests {
 
     #[tokio::test]
     async fn device_history_records_only_observed_increments_and_releases_on_pause() {
-        use verve_config::{ConfigManager, UsagePeriod};
+        use crate::UsageScope;
+        use verve_config::{ConfigManager, UsageDimension, UsagePeriod};
         use verve_kernel::{DirectProcessSupervisor, KernelSupervisor};
         let dir = tempfile::tempdir().unwrap();
         let start = |rx| {
@@ -853,6 +854,15 @@ mod tests {
         let bus = handle.bus();
         let history = || bus.usage_history(UsagePeriod::Hour, 0..i64::MAX);
         assert!(!history().await.unwrap().recording);
+        let processes = UsageScope {
+            processes: true,
+            domains: false,
+        };
+        let domains = UsageScope {
+            processes: false,
+            domains: true,
+        };
+        assert!(bus.set_usage_scope(processes).await.is_err());
         assert_eq!(handle.telemetry().ref_count(TelemetryKind::Connections), 0);
         assert!(!dir.path().join("usage.db").exists());
         bus.set_usage_recording(true).await.unwrap();
@@ -865,7 +875,11 @@ mod tests {
                 tx.send(Ok(TelemetryEvent::Connections {
                     upload_total: n,
                     download_total: 2 * n,
-                    connections: Vec::new(),
+                    connections: vec![ConnectionInfo {
+                        process: "test.exe".into(),
+                        process_path: r"C:\Private\test.exe".into(),
+                        ..make_conn("stable", n, 2 * n)
+                    }],
                 }))
                 .await
                 .unwrap();
@@ -885,9 +899,41 @@ mod tests {
             assert!(h.recording);
             assert_eq!(h.buckets.iter().map(|b| b.upload_bytes).sum::<u64>(), 9);
         }
+        let details = |dimension| bus.usage_details(UsagePeriod::Hour, 0..i64::MAX, dimension);
+        assert!(details(UsageDimension::Process).await.unwrap().is_empty());
+        bus.set_usage_scope(processes).await.unwrap();
+        emit(110).await;
+        emit(120).await;
+        let apps = details(UsageDimension::Process).await.unwrap();
+        assert!(
+            apps.iter()
+                .any(|r| r.label.as_deref() == Some("test.exe") && r.upload_bytes == 10)
+        );
+        assert!(details(UsageDimension::Domain).await.unwrap().is_empty());
+        bus.set_usage_scope(domains).await.unwrap();
+        emit(130).await;
         emit(150).await;
+        let names = details(UsageDimension::Domain).await.unwrap();
+        assert!(
+            names
+                .iter()
+                .any(|r| r.label.as_deref() == Some("example.com") && r.download_bytes == 40)
+        );
+        assert_eq!(details(UsageDimension::Process).await.unwrap(), apps);
+        assert_eq!(
+            history()
+                .await
+                .unwrap()
+                .buckets
+                .iter()
+                .map(|b| b.upload_bytes)
+                .sum::<u64>(),
+            50
+        );
         bus.clear_usage_history().await.unwrap();
         assert!(history().await.unwrap().buckets.is_empty());
+        assert!(details(UsageDimension::Domain).await.unwrap().is_empty());
+        assert!(details(UsageDimension::Process).await.unwrap().is_empty());
         emit(160).await;
         emit(163).await;
         handle.shutdown().await.unwrap();
@@ -900,7 +946,14 @@ mod tests {
             .unwrap();
         assert!(h.recording);
         assert_eq!(h.buckets.iter().map(|b| b.download_bytes).sum::<u64>(), 6);
+        assert_eq!(h.scope, domains);
         bus.set_usage_recording(false).await.unwrap();
+        assert!(
+            !bus.usage_details(UsagePeriod::Day, 0..i64::MAX, UsageDimension::Domain)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             restored.telemetry().ref_count(TelemetryKind::Connections),
             0
@@ -912,6 +965,14 @@ mod tests {
                 .unwrap()
                 .buckets
                 .is_empty()
+        );
+        bus.set_usage_recording(true).await.unwrap();
+        assert_eq!(
+            bus.usage_history(UsagePeriod::Day, 0..i64::MAX)
+                .await
+                .unwrap()
+                .scope,
+            UsageScope::default()
         );
         restored.shutdown().await.unwrap();
     }

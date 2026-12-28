@@ -40,7 +40,7 @@ pub use coordinator::{
     DEFAULT_SHUTDOWN_TIMEOUT, FragmentPreview, InboundReview, LocalBackupAction,
     LocalBackupFailure, LocalBackupStatus, MihomoCoordinatorBuilder, NamedChanges,
     NetworkBindingReview, RestorePreview, RestoreSource, SubscriptionChanges, SubscriptionPreview,
-    UsageHistory, resolve_default_mihomo_kernel,
+    UsageHistory, UsageScope, resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{
     ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,

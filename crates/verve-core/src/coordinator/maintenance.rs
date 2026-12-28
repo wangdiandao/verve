@@ -232,6 +232,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let result = self.set_usage_recording(enabled).await;
                 send_reply("set_usage_recording", reply, result);
             }
+            ActivityCommand::SetUsageScope { scope, reply } => {
+                let result = self.set_usage_scope(scope).await;
+                send_reply("set_usage_scope", reply, result);
+            }
+            ActivityCommand::UsageDetails {
+                period,
+                range,
+                dimension,
+                reply,
+            } => {
+                let result = self.usage_details(period, range, dimension).await;
+                send_reply("usage_details", reply, result);
+            }
             ActivityCommand::UsageHistory {
                 period,
                 range,

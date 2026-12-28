@@ -324,7 +324,9 @@ Each authorized batch may include process basenames and ASCII DNS names, each li
 
 #### Usage recording
 
-Recording defaults to off. A dedicated writer owns a connections lease and commits local byte totals and gaps every minute and on query, pause or shutdown. The first sample establishes a baseline. Failed writes retain up to 120 batches with stable sequence numbers for retry. Overflow contributes a gap. Pausing releases the lease and keeps history. Clearing rotates the store token and resets the sampling baseline. Queries without an existing database return empty when recording is off.
+Recording defaults to off. Enabling starts with totals only. Process names and domains require separate opt-ins while recording. Each scope is stored only on this device and resumes on restart. Pausing revokes both opt-ins and preserves history. Only explicit detail queries return labels, even while paused. Each dimension measures observed connection deltas independently and may differ from kernel totals. Queries and exports of totals omit labels.
+
+A dedicated writer owns a connections lease and commits local byte totals and gaps every minute and on query, pause or shutdown. The first sample establishes a baseline. Failed writes retain up to 120 batches with stable sequence numbers for retry. Overflow contributes a gap. Pausing releases the lease and keeps history. Clearing rotates the store token and resets the sampling baseline. Queries without an existing database return empty when recording is off.
 
 ### 5.4 Privileged supervisor & authenticated IPC (`verve-service` & `verve-protocol`)
 
