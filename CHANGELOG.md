@@ -36,6 +36,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Select nodes from other cached profiles, edit aliases and preview destination groups from the profile card.
 - Bind selected nodes from cached profiles to a base configuration, with preview and dependency checks before applying changes.
 
+- Opt in to process and domain usage separately while recording on this device. Pausing resets both choices.
+
 - Preview local and WebDAV backup changes before restoring. Verve checks archived profiles and rejects stale confirmations before replacing files.
 - Scope quick rules to a profile or all profiles, pause individual rules and reorder them within each scope.
 - Reuse named rule fragments across profiles with independent priority and activation. Preview changes across affected profiles before applying.

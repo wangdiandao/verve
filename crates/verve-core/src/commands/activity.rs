@@ -41,6 +41,24 @@ pub enum ActivityCommand {
         /// Completion after the local preference is committed.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Change the detail categories collected while recording.
+    SetUsageScope {
+        /// Independently authorized categories.
+        scope: crate::UsageScope,
+        /// Completion after applying the selection.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Read a single dimension without mixing it into totals.
+    UsageDetails {
+        /// Hour or day.
+        period: verve_config::UsagePeriod,
+        /// Half-open UTC range.
+        range: std::ops::Range<i64>,
+        /// One authorized or previously recorded category.
+        dimension: verve_config::UsageDimension,
+        /// Retained observations.
+        reply: Option<oneshot::Sender<Result<Vec<verve_config::UsageDetailBucket>, CoreError>>>,
+    },
     /// Read local UTC buckets, including the current partial sample.
     UsageHistory {
         /// Width of the requested buckets.
@@ -119,6 +137,35 @@ impl CommandBus {
         })
         .await
     }
+    /// Change collection permissions on the active recorder.
+    pub async fn set_usage_scope(&self, scope: crate::UsageScope) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::SetUsageScope {
+                scope,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Query one category of retained usage, even while recording is paused.
+    pub async fn usage_details(
+        &self,
+        period: verve_config::UsagePeriod,
+        range: std::ops::Range<i64>,
+        dimension: verve_config::UsageDimension,
+    ) -> Result<Vec<verve_config::UsageDetailBucket>, CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::UsageDetails {
+                period,
+                range,
+                dimension,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
     /// Read all UTC bucket starts inside the half-open Unix time range.
     pub async fn usage_history(
         &self,

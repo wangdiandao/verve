@@ -24,7 +24,7 @@ pub use network_binding::NetworkBindingReview;
 mod profiles;
 mod usage;
 pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};
-pub use usage::UsageHistory;
+pub use usage::{UsageHistory, UsageScope};
 mod proxies;
 mod recovery;
 mod restore;
