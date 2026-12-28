@@ -393,6 +393,10 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     let service_control = Arc::new(MockServiceControlBackend::default());
     let service_ipc = Arc::new(MockServiceIpcClient::new(true));
 
+    // Keep the service install digest independent of the bundled Mihomo binary.
+    let kernel = dir.path().join("mock-kernel.bin");
+    std::fs::write(&kernel, b"mock kernel").expect("write kernel fixture");
+
     let mut handle = rt.block_on(async {
         AppCoordinator::spawn(
             cfg_mgr,
@@ -400,6 +404,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
             KernelSupervisor::Direct(DirectProcessSupervisor::new()),
             Arc::new(NoopKernel),
             CoordinatorConfig {
+                kernel_binary_path: Some(kernel),
                 control_endpoint: ControlEndpoint::default_for_session("settings-commands"),
                 system_proxy_backend: Some(sysproxy_backend),
                 auto_launch_backend: Some(
