@@ -25,8 +25,9 @@ use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
 use verve_core::kernel::{
     ConfigDiagnostic, ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor,
-    KernelCapabilities, KernelError, KernelSupervisor, ProviderKind, ProxyKernel, ProxyTopology,
-    RemoteKernelStatus, RuleSnapshot, ServiceIpcClient, TelemetryKind, TelemetryStream,
+    KernelCapabilities, KernelError, KernelSupervisor, ProviderKind, ProxyGroup, ProxyGroupKind,
+    ProxyKernel, ProxyTopology, RemoteKernelStatus, RuleSnapshot, ServiceIpcClient, TelemetryKind,
+    TelemetryStream,
 };
 use verve_core::sys::InMemorySystemProxyBackend;
 use verve_core::{
@@ -66,7 +67,16 @@ impl ProxyKernel for ConfigurableReloadKernel {
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
         Ok(ProxyTopology {
-            groups: Vec::new(),
+            // Keep service restarts out of the empty-topology startup grace period.
+            groups: vec![ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("DIRECT".into()),
+                fixed: None,
+                all: vec!["DIRECT".into()],
+                hidden: false,
+                test_url: None,
+            }],
             nodes: BTreeMap::new(),
         })
     }
