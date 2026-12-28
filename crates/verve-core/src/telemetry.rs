@@ -328,6 +328,8 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                     self.inner.snapshots.snapshot().runtime.kernel_generation,
                     now_unix_ms(),
                     None,
+                    &[],
+                    &[],
                 );
             }
         }
@@ -505,7 +507,7 @@ async fn run_stream_loop<K: ProxyKernel>(
         if should_reconnect && kind == TelemetryKind::Connections {
             inner
                 .usage
-                .publish(&cancel, kernel_generation, now_unix_ms(), None);
+                .publish(&cancel, kernel_generation, now_unix_ms(), None, &[], &[]);
         }
         if !should_reconnect || cancel.is_cancelled() {
             break;
@@ -626,12 +628,6 @@ fn apply_telemetry_event<K: ProxyKernel>(
         } => {
             let now = Instant::now();
             let now_ms = now_unix_ms();
-            inner.usage.publish(
-                cancel,
-                kernel_generation,
-                now_ms,
-                Some((upload_total, download_total)),
-            );
             let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
             let mut deltas: Vec<(u64, u64, bool)> = Vec::with_capacity(connections.len());
             {
@@ -683,6 +679,14 @@ fn apply_telemetry_event<K: ProxyKernel>(
                 *prev_conns = next_conns;
             }
 
+            inner.usage.publish(
+                cancel,
+                kernel_generation,
+                now_ms,
+                Some((upload_total, download_total)),
+                &connections,
+                &deltas,
+            );
             let stats_snapshot = {
                 let mut agg = inner.conn_agg.lock().unwrap_or_else(|p| p.into_inner());
                 agg.ingest_frame(&connections, &deltas, now_ms);
@@ -962,6 +966,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_permissions_change_without_losing_totals_or_replaying_older_labels() {
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            Arc::new(SnapshotStore::default()),
+        );
+        let mut usage = hub.subscribe_usage().unwrap();
+        let emit = |generation, n| {
+            let mut conn = make_conn("active", n, 2 * n);
+            conn.process = "测试.EXE".into();
+            conn.process_path = r"C:\user\测试.EXE".into();
+            conn.host = "WWW.Example.COM.".into();
+            apply_telemetry_event(
+                &hub.inner,
+                &hub.inner.root_token,
+                TelemetryEvent::Connections {
+                    upload_total: n,
+                    download_total: 2 * n,
+                    connections: vec![conn],
+                },
+                generation,
+            );
+        };
+        emit(1, 1000);
+        emit(1, 1005);
+        let plain = usage.flush_detailed().pop().unwrap();
+        assert_eq!(plain.totals.download_bytes, 10);
+        assert!(plain.processes.is_empty() && plain.domains.is_empty());
+
+        usage.set_details(true, false);
+        emit(1, 1010);
+        emit(1, 1012);
+        let process = usage.flush_detailed().pop().unwrap();
+        assert_eq!(process.totals.upload_bytes, 7);
+        assert_eq!(process.processes[0].label.as_deref(), Some("测试.exe"));
+        assert_eq!(process.processes[0].upload_bytes, 2);
+        assert!(process.domains.is_empty());
+        emit(1, 1014);
+        assert!(usage.take_ready_detailed().is_empty());
+        emit(1, 1015);
+        usage.set_details(false, true);
+        emit(1, 1016);
+        emit(1, 1019);
+        let domain = usage.flush_detailed().pop().unwrap();
+        assert_eq!(domain.totals.upload_bytes, 7);
+        assert!(domain.processes.is_empty());
+        assert_eq!(domain.domains[0].label.as_deref(), Some("www.example.com"));
+        assert_eq!(domain.domains[0].download_bytes, 6);
+
+        usage.set_details(true, true);
+        emit(1, 1020);
+        emit(1, 1025);
+        usage.reset();
+        emit(1, 1027);
+        emit(2, 4000);
+        emit(2, 4005);
+        let both = usage.finish_detailed();
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].totals.kernel_generation, 2);
+        assert_eq!(both[0].totals.gaps, 1);
+        assert_eq!(both[0].totals.upload_bytes, 5);
+        assert_eq!(both[0].processes[0].upload_bytes, 5);
+        assert_eq!(both[0].domains[0].upload_bytes, 5);
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 0);
+    }
+
+    #[tokio::test]
+    async fn usage_filters_untrusted_labels_and_counts_new_connections_only_since_last_frame() {
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            Arc::new(SnapshotStore::default()),
+        );
+        let mut usage = hub.subscribe_usage().unwrap();
+        usage.set_details(true, true);
+        let emit = |ms, counters, connections: &[ConnectionInfo], deltas: &[(u64, u64, bool)]| {
+            hub.inner
+                .usage
+                .publish(&hub.inner.root_token, 1, ms, counters, connections, deltas);
+        };
+        emit(1000, Some((5, 10)), &[], &[]);
+        let rows = (0..70)
+            .map(|i| {
+                let mut conn = make_conn("private", 1, 1);
+                conn.process = format!("app{i}.exe");
+                conn.host = format!("site{i}.org");
+                conn.start_unix_ms = 1500;
+                conn
+            })
+            .collect::<Vec<_>>();
+        emit(2000, Some((75, 80)), &rows, &[(1, 1, true); 70]);
+        let unsafe_names = [
+            "192.0.2.1",
+            "::1",
+            "https://example.org",
+            r"C:\test.exe",
+            "/usr/bin/app",
+        ];
+        let invalid: Vec<_> = unsafe_names
+            .iter()
+            .map(|name| {
+                let mut conn = make_conn("private", 1, 1);
+                conn.process = name.to_string();
+                conn.host = name.to_string();
+                conn
+            })
+            .collect();
+        emit(3000, Some((80, 85)), &invalid, &[(1, 1, false); 5]);
+        let first = usage.flush_detailed().pop().unwrap();
+        for view in [&first.domains, &first.processes] {
+            assert_eq!(view.len(), 65);
+            assert_eq!(
+                view.iter()
+                    .find(|r| r.label.is_none())
+                    .unwrap()
+                    .upload_bytes,
+                11
+            );
+            assert_eq!(view.iter().map(|r| r.download_bytes).sum::<u64>(), 75);
+        }
+        emit(4000, Some((90, 90)), &rows[..1], &[(1, 1, true)]);
+        let stale = usage.flush_detailed().pop().unwrap();
+        assert!(stale.processes.is_empty() && stale.domains.is_empty());
+        emit(5000, Some((91, 95)), &invalid, &[(1, 1, false); 5]);
+        let mismatch = usage.flush_detailed().pop().unwrap();
+        for view in [&mismatch.domains, &mismatch.processes] {
+            assert_eq!(view.len(), 1);
+            assert_eq!(view[0].label, None);
+            assert_eq!(view[0].upload_bytes, 0);
+            assert_eq!(view[0].download_bytes, 5);
+        }
+        emit(6000, None, &[], &[]);
+        emit(7000, Some((901, 905)), &rows[..1], &[(800, 800, false)]);
+        emit(8000, Some((902, 906)), &rows[..1], &[(1, 1, false)]);
+        let tail = usage.finish_detailed();
+        assert_eq!(tail[0].totals.gaps, 1);
+        assert!(tail[0].processes.is_empty());
+        assert_eq!(tail[1].domains[0].download_bytes, 1);
+    }
+
+    #[tokio::test]
+    async fn attribution_stays_with_hourly_totals_and_drops_the_first_delta_after_lag() {
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            Arc::new(SnapshotStore::default()),
+        );
+        let mut usage = hub.subscribe_usage().unwrap();
+        usage.set_details(true, true);
+        let mut conn = make_conn("active", 0, 0);
+        for n in 0..300 {
+            conn.process = format!("app{n}.exe");
+            let ms = 3_599_800 + n;
+            hub.inner.usage.publish(
+                &hub.inner.root_token,
+                1,
+                ms,
+                Some((n, n)),
+                std::slice::from_ref(&conn),
+                &[(1, 1, false)],
+            );
+        }
+        let result = usage.finish_detailed();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].totals.gaps, 44);
+        assert_eq!(result[0].totals.upload_bytes, 155);
+        assert_eq!(result[1].totals.upload_bytes, 100);
+        for batch in result {
+            assert_eq!(batch.processes.len(), 65);
+            assert_eq!(
+                batch.processes.iter().map(|p| p.upload_bytes).sum::<u64>(),
+                batch.totals.upload_bytes
+            );
+            assert_eq!(batch.domains[0].download_bytes, batch.totals.download_bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn usage_reset_replaces_queue_and_discards_pending_bytes_and_gaps() {
         let hub = TelemetryHub::new(
             Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
@@ -971,7 +1150,7 @@ mod tests {
         let emit = |n| {
             hub.inner
                 .usage
-                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)))
+                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)), &[], &[])
         };
         emit(120);
         emit(125);
@@ -998,7 +1177,7 @@ mod tests {
         for n in 0..300 {
             hub.inner
                 .usage
-                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)));
+                .publish(&hub.inner.root_token, 1, 1000, Some((n, n)), &[], &[]);
         }
         let result = usage.finish();
         assert_eq!(result.len(), 1);

@@ -1,6 +1,12 @@
-//! Opt-in, counter-only usage recording from the existing connections stream.
+//! Opt-in totals and bounded usage attribution from the existing connections stream.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+use verve_config::UsageDimension;
+use verve_kernel::ConnectionInfo;
 
 use arc_swap::ArcSwapOption;
 use tokio::sync::broadcast::{self, error::TryRecvError};
@@ -11,11 +17,12 @@ use crate::TelemetryLease;
 const CAPACITY: usize = 256;
 const BATCH_SECS: i64 = 60;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Frame {
     generation: u64,
     at: i64,
     counters: Option<(u64, u64)>,
+    details: Option<Arc<FrameDetails>>,
 }
 
 /// One non-overlapping batch of observed kernel counter increments.
@@ -33,9 +40,164 @@ pub struct UsageDelta {
     pub gaps: u64,
 }
 
+/// Increments attributed to one sanitized name or the catch-all bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageAttribution {
+    /// Normalized file name or domain. Missing, unsafe and excess labels use None.
+    pub label: Option<String>,
+    /// Observed outgoing bytes.
+    pub upload_bytes: u64,
+    /// Observed incoming bytes.
+    pub download_bytes: u64,
+}
+
+/// Independent views of the same batch. Both dimensions can undercount brief connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedUsageDelta {
+    /// Kernel totals, unaffected by the selected dimensions.
+    pub totals: UsageDelta,
+    /// Per-process increments when enabled.
+    pub processes: Vec<UsageAttribution>,
+    /// Per-domain increments when enabled.
+    pub domains: Vec<UsageAttribution>,
+}
+
+impl From<DetailedUsageDelta> for UsageDelta {
+    fn from(delta: DetailedUsageDelta) -> Self {
+        delta.totals
+    }
+}
+
+const MAX_NAMES: usize = 64;
+
+#[derive(Default)]
+struct Buckets(BTreeMap<Option<String>, (u64, u64)>);
+
+impl Buckets {
+    fn add(&mut self, mut label: Option<String>, up: u64, down: u64) {
+        if up | down == 0 {
+            return;
+        }
+        if self.0.len() >= MAX_NAMES
+            && self.0.len() - usize::from(self.0.contains_key(&None)) >= MAX_NAMES
+            && !self.0.contains_key(&label)
+        {
+            label = None;
+        }
+        let entry = self.0.entry(label).or_default();
+        entry.0 = entry.0.saturating_add(up);
+        entry.1 = entry.1.saturating_add(down);
+    }
+
+    fn merge(&mut self, sample: &Self, limits: (u64, u64)) {
+        let sums = sample
+            .0
+            .values()
+            .fold((0u128, 0u128), |(up, down), &(a, b)| {
+                (up + u128::from(a), down + u128::from(b))
+            });
+        for (label, &(up, down)) in &sample.0 {
+            self.add(
+                label.clone(),
+                if sums.0 <= u128::from(limits.0) {
+                    up
+                } else {
+                    0
+                },
+                if sums.1 <= u128::from(limits.1) {
+                    down
+                } else {
+                    0
+                },
+            );
+        }
+    }
+
+    fn finish(&mut self) -> Vec<UsageAttribution> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|(label, (upload_bytes, download_bytes))| UsageAttribution {
+                label,
+                upload_bytes,
+                download_bytes,
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Details {
+    processes: Buckets,
+    domains: Buckets,
+}
+
+struct FrameDetails {
+    policy: Weak<Channel>,
+    rows: Details,
+}
+
+struct Channel {
+    tx: broadcast::Sender<Frame>,
+    processes: bool,
+    domains: bool,
+    last_ms: AtomicU64,
+}
+
+impl Channel {
+    fn new(tx: broadcast::Sender<Frame>, processes: bool, domains: bool) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            processes,
+            domains,
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn attribute(
+        self: &Arc<Self>,
+        now_ms: u64,
+        connections: &[ConnectionInfo],
+        deltas: &[(u64, u64, bool)],
+    ) -> Option<Arc<FrameDetails>> {
+        if !self.processes && !self.domains {
+            return None;
+        }
+        let previous = self.last_ms.swap(now_ms, Ordering::Relaxed);
+        if previous == 0 || now_ms < previous {
+            return None;
+        }
+        let mut rows = Details::default();
+        for (conn, &(up, down, new)) in connections.iter().zip(deltas) {
+            if up | down == 0
+                || (new && !(previous < conn.start_unix_ms && conn.start_unix_ms <= now_ms))
+            {
+                continue;
+            }
+            if self.processes {
+                let name = &conn.process;
+                let label = UsageDimension::Process
+                    .accepts_label(name)
+                    .then(|| name.to_ascii_lowercase());
+                rows.processes.add(label, up, down);
+            }
+            if self.domains {
+                let host = conn.host.strip_suffix('.').unwrap_or(&conn.host);
+                let label = UsageDimension::Domain
+                    .accepts_label(host)
+                    .then(|| host.to_ascii_lowercase());
+                rows.domains.add(label, up, down);
+            }
+        }
+        Some(Arc::new(FrameDetails {
+            policy: Arc::downgrade(self),
+            rows,
+        }))
+    }
+}
+
 /// Only a subscribed recorder allocates a queue.
 #[derive(Default, Clone)]
-pub(crate) struct UsageFeed(Arc<ArcSwapOption<broadcast::Sender<Frame>>>);
+pub(crate) struct UsageFeed(Arc<ArcSwapOption<Channel>>);
 
 impl UsageFeed {
     pub(crate) fn subscribe(
@@ -43,14 +205,16 @@ impl UsageFeed {
         acquire: impl FnOnce() -> TelemetryLease,
     ) -> Option<UsageSubscription> {
         let (tx, rx) = broadcast::channel(CAPACITY);
+        let channel = Channel::new(tx, false, false);
         let prev = self
             .0
-            .compare_and_swap(&None::<Arc<broadcast::Sender<Frame>>>, Some(Arc::new(tx)));
+            .compare_and_swap(&None::<Arc<Channel>>, Some(channel.clone()));
         if prev.is_some() {
             return None;
         }
         Some(UsageSubscription {
             feed: Some(self.clone()),
+            channel,
             rx,
             accumulator: Accumulator::default(),
             _lease: acquire(),
@@ -63,11 +227,18 @@ impl UsageFeed {
         generation: u64,
         now_ms: u64,
         counters: Option<(u64, u64)>,
+        connections: &[ConnectionInfo],
+        deltas: &[(u64, u64, bool)],
     ) {
-        if let Some(tx) = self.0.load().as_ref()
+        if let Some(channel) = self.0.load().as_ref()
             && !cancel.is_cancelled()
         {
-            let _ = tx.send(Frame {
+            let details = channel.attribute(now_ms, connections, deltas);
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = channel.tx.send(Frame {
+                details,
                 generation,
                 at: (now_ms / 1000) as i64,
                 counters,
@@ -80,6 +251,7 @@ impl UsageFeed {
 #[must_use = "keep the subscription alive to record usage"]
 pub struct UsageSubscription {
     feed: Option<UsageFeed>,
+    channel: Arc<Channel>,
     rx: broadcast::Receiver<Frame>,
     accumulator: Accumulator,
     _lease: TelemetryLease,
@@ -98,13 +270,46 @@ impl UsageSubscription {
         }
     }
 
+    /// Set the permitted dimensions, preserving counter continuity. Flush first to retain
+    /// any outstanding details collected under the previous permissions.
+    pub fn set_details(&mut self, processes: bool, domains: bool) {
+        if self.channel.processes == processes && self.channel.domains == domains {
+            return;
+        }
+        self.accumulator.details = Details::default();
+        self.replace_channel(Channel::new(self.channel.tx.clone(), processes, domains));
+    }
+
+    fn replace_channel(&mut self, channel: Arc<Channel>) {
+        if let Some(feed) = &self.feed {
+            feed.0.store(Some(channel.clone()));
+            self.channel = channel;
+        }
+    }
+
     /// Drain complete batches without waiting for a frame. Poll at least once per minute.
     pub fn take_ready(&mut self) -> Vec<UsageDelta> {
+        self.drain()
+    }
+
+    /// Drain complete batches with permitted attribution.
+    pub fn take_ready_detailed(&mut self) -> Vec<DetailedUsageDelta> {
+        self.drain()
+    }
+
+    fn drain<T: From<DetailedUsageDelta>>(&mut self) -> Vec<T> {
         let mut batches = Vec::new();
         // Allow one lag notification followed by a full queue.
         for _ in 0..=CAPACITY {
             match self.rx.try_recv() {
-                Ok(frame) => self.accumulator.record(frame, &mut batches),
+                Ok(mut frame) => {
+                    if frame.details.as_ref().is_some_and(|details| {
+                        details.policy.as_ptr() != Arc::as_ptr(&self.channel)
+                    }) {
+                        frame.details = None;
+                    }
+                    self.accumulator.record(frame, &mut batches);
+                }
                 Err(TryRecvError::Lagged(n)) => self.accumulator.lagged(n),
                 Err(TryRecvError::Closed | TryRecvError::Empty) => break,
             }
@@ -114,11 +319,13 @@ impl UsageSubscription {
 
     /// Discard all queued samples, partial batches and gaps, then establish a fresh baseline.
     pub fn reset(&mut self) {
-        if let Some(feed) = &self.feed {
-            let (tx, rx) = broadcast::channel(CAPACITY);
-            feed.0.store(Some(Arc::new(tx)));
-            self.rx = rx;
-        }
+        let (tx, rx) = broadcast::channel(CAPACITY);
+        self.replace_channel(Channel::new(
+            tx,
+            self.channel.processes,
+            self.channel.domains,
+        ));
+        self.rx = rx;
         self.accumulator = Accumulator::default();
     }
 
@@ -127,6 +334,19 @@ impl UsageSubscription {
         let mut batches = self.take_ready();
         self.accumulator.flush(&mut batches);
         batches
+    }
+
+    /// Include the partial batch with attribution and keep the current baseline.
+    pub fn flush_detailed(&mut self) -> Vec<DetailedUsageDelta> {
+        let mut batches = self.take_ready_detailed();
+        self.accumulator.flush(&mut batches);
+        batches
+    }
+
+    /// Detach, drain the final attributed batches and release the lease.
+    pub fn finish_detailed(mut self) -> Vec<DetailedUsageDelta> {
+        self.detach();
+        self.flush_detailed()
     }
 
     /// Stop recording, return all queued and partial batches, then release the stream lease.
@@ -156,6 +376,7 @@ fn direction(last: Option<u64>, current: u64) -> (Option<u64>, u64, bool) {
 struct Accumulator {
     baseline: Option<Baseline>,
     pending: Option<UsageDelta>,
+    details: Details,
     started: i64,
     lost: u64,
 }
@@ -166,15 +387,22 @@ impl Accumulator {
         self.lost = self.lost.saturating_add(n);
     }
 
-    fn flush(&mut self, output: &mut Vec<UsageDelta>) {
+    fn flush(&mut self, output: &mut Vec<impl From<DetailedUsageDelta>>) {
         if let Some(batch) = self.pending.take()
             && (batch.upload_bytes | batch.download_bytes | batch.gaps) != 0
         {
-            output.push(batch);
+            output.push(
+                DetailedUsageDelta {
+                    totals: batch,
+                    processes: self.details.processes.finish(),
+                    domains: self.details.domains.finish(),
+                }
+                .into(),
+            );
         }
     }
 
-    fn record(&mut self, frame: Frame, output: &mut Vec<UsageDelta>) {
+    fn record(&mut self, frame: Frame, output: &mut Vec<impl From<DetailedUsageDelta>>) {
         let previous = self.baseline.take();
         let mut gaps = std::mem::take(&mut self.lost);
         let mut bytes = (0, 0);
@@ -210,6 +438,12 @@ impl Accumulator {
         }) {
             self.flush(output);
         }
+        if let Some(details) = frame.details
+            && bytes != (0, 0)
+        {
+            self.details.processes.merge(&details.rows.processes, bytes);
+            self.details.domains.merge(&details.rows.domains, bytes);
+        }
         let batch = self.pending.get_or_insert_with(|| {
             self.started = previous
                 .filter(|f| f.generation == frame.generation && f.at <= frame.at)
@@ -238,6 +472,7 @@ mod tests {
             generation,
             at,
             counters: Some((up, down)),
+            details: None,
         }
     }
 
@@ -269,7 +504,7 @@ mod tests {
     #[test]
     fn duplicate_frames_and_single_samples_never_emit_lifetime_totals() {
         let first = sample(1, 40, 100, 700);
-        assert!(collect([first, first, sample(1, 100, 100, 700)]).is_empty());
+        assert!(collect([first.clone(), first, sample(1, 100, 100, 700)]).is_empty());
     }
 
     #[test]
@@ -346,6 +581,7 @@ mod tests {
                 generation: 1,
                 at: 1,
                 counters: None,
+                details: None,
             },
             sample(1, 2, 1000, 2000),
             sample(1, 100, 1012, 2034),
