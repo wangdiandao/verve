@@ -520,8 +520,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 content,
                 reply,
             } => {
-                let res = self.handle_save_override_content(target, content).await;
-                send_reply("save_override_content", reply, res);
+                self.protect_edit(super::local_backup::Edit::Save(target, content, reply))
+                    .await;
             }
             ProfileCommand::PreviewCompile {
                 profile_id,
@@ -563,8 +563,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("edit_quick_rule", reply, res);
             }
             ProfileCommand::DeleteProfile { profile_id, reply } => {
-                let res = self.handle_delete_profile(&profile_id).await;
-                send_reply("delete_profile", reply, res);
+                self.protect_edit(super::local_backup::Edit::Delete(profile_id, reply))
+                    .await;
             }
             ProfileCommand::ReorderProfiles { ordered_ids, reply } => {
                 let res = self.handle_reorder_profiles(ordered_ids);

@@ -1,6 +1,9 @@
 //! Scheduled local archives. The coordinator owns the schedule and serializes backup jobs.
 use super::{AppCoordinator, InternalEvent, maintenance::webdav_failure_backoff_secs};
-use crate::CoreError;
+use crate::{
+    CoreError,
+    commands::{OverrideCompileReport, OverrideTarget},
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf};
 use tokio::sync::oneshot;
@@ -138,10 +141,50 @@ impl Schedule {
     }
 }
 
+type EditReply<T> = Option<oneshot::Sender<Result<T, CoreError>>>;
+
+pub(super) enum Edit {
+    Save(OverrideTarget, String, EditReply<OverrideCompileReport>),
+    Delete(String, EditReply<()>),
+}
+
+impl Edit {
+    fn reject(self, err: CoreError) {
+        match self {
+            Self::Save(_, _, reply) => super::send_reply("save_override_content", reply, Err(err)),
+            Self::Delete(_, reply) => super::send_reply("delete_profile", reply, Err(err)),
+        }
+    }
+
+    async fn apply<K: ProxyKernel>(self, app: &mut AppCoordinator<K>) {
+        match self {
+            Self::Save(target, content, reply) => {
+                if !reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    let result = app.handle_save_override_content(target, content).await;
+                    super::send_reply("save_override_content", reply, result);
+                }
+            }
+            Self::Delete(id, reply) => {
+                if !reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    let result = app.handle_delete_profile(&id).await;
+                    super::send_reply("delete_profile", reply, result);
+                }
+            }
+        }
+    }
+}
+
+enum Request {
+    Scheduled,
+    Manual(Reply),
+    Checkpoint(Edit),
+}
+
 pub(crate) struct Completed {
     proposed: Option<Schedule>,
     outcome: Result<LocalAutoBackup, CoreError>,
-    reply: Option<Reply>,
+    request: Request,
+    writes: u64,
 }
 
 impl<K: ProxyKernel> AppCoordinator<K> {
@@ -174,7 +217,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .next_check
                 .is_none_or(|t| self.current_webdav_unix_secs() >= t)
         {
-            self.start_local_backup(None, None);
+            self.start_local_backup(None, Request::Scheduled);
         }
     }
     pub(super) fn local_backup_command(&mut self, action: LocalBackupAction, reply: Reply) {
@@ -223,22 +266,37 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 }
                 next.status.minutes = Some(minutes);
-                self.start_local_backup(Some(next), Some(reply));
+                self.start_local_backup(Some(next), Request::Manual(reply));
             }
-            LocalBackupAction::Run => self.start_local_backup(None, Some(reply)),
+            LocalBackupAction::Run => self.start_local_backup(None, Request::Manual(reply)),
         }
     }
-    fn start_local_backup(&mut self, proposed: Option<Schedule>, reply: Option<Reply>) {
+    pub(super) async fn protect_edit(&mut self, edit: Edit) {
+        if self.local_backup.status.minutes.is_none() {
+            edit.apply(self).await;
+        } else if self.backup_busy() {
+            edit.reject(CoreError::InvalidInput(
+                "backup or restore already running".into(),
+            ));
+        } else {
+            self.start_local_backup(None, Request::Checkpoint(edit));
+        }
+    }
+
+    fn start_local_backup(&mut self, proposed: Option<Schedule>, request: Request) {
         let Some(credential) = proposed
             .as_ref()
             .unwrap_or(&self.local_backup)
             .credential
             .clone()
         else {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(CoreError::InvalidInput(
-                    "backup passphrase required".into(),
-                )));
+            let error = CoreError::InvalidInput("backup passphrase required".into());
+            match request {
+                Request::Checkpoint(edit) => edit.reject(error),
+                Request::Manual(reply) => {
+                    let _ = reply.send(Err(error));
+                }
+                Request::Scheduled => tracing::warn!("missing automatic backup credential"),
             }
             return;
         };
@@ -262,15 +320,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = tx.send(InternalEvent::LocalBackupDone(Box::new(Completed {
                 proposed,
                 outcome,
-                reply,
+                request,
+                writes,
             })));
         });
     }
-    pub(super) fn finish_local_backup(&mut self, done: Completed) {
+    pub(super) async fn finish_local_backup(&mut self, done: Completed) {
         let Completed {
             proposed,
             outcome,
-            reply,
+            request,
+            writes,
         } = done;
         self.local_backup.status.running = false;
         let now = self.current_webdav_unix_secs();
@@ -286,10 +346,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             saved.and(outcome).map(|_| self.local_backup.status.clone())
         };
-        if let Some(reply) = reply {
-            let _ = reply.send(result);
-        } else if result.is_err() {
-            tracing::warn!("automatic local backup failed");
+        match request {
+            Request::Manual(reply) => {
+                let _ = reply.send(result);
+            }
+            Request::Scheduled => {
+                if result.is_err() {
+                    tracing::warn!("automatic local backup failed");
+                }
+            }
+            Request::Checkpoint(edit) => match result {
+                Err(error) => edit.reject(error),
+                Ok(_) if writes != self.config_manager.syncable_writes() => edit.reject(
+                    CoreError::InvalidInput("configuration changed during backup".into()),
+                ),
+                Ok(_) => edit.apply(self).await,
+            },
         }
     }
 }

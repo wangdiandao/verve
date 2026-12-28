@@ -639,3 +639,86 @@ async fn local_edits_share_one_early_deadline_across_restart() {
     .unwrap();
     handle.shutdown().await.unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn protected_edits_restore_prior_content_and_reject_invalid_checkpoints() {
+    use verve_core::{LocalBackupAction as Action, OverrideTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let mut handle = spawn_test_coordinator(
+        dir.path(),
+        Arc::new(ProgrammableBackupBackend::new(false)),
+        Arc::new(AtomicI64::new(1000)),
+    );
+    let bus = handle.bus();
+    let secret = "checkpoint-test";
+    bus.local_backup(Action::Enable {
+        minutes: 60,
+        passphrase: Some(secret.into()),
+    })
+    .await
+    .unwrap();
+    let initial = "proxies: [{name: Original, type: direct}]\nrules: ['MATCH,DIRECT']";
+    let entry = bus
+        .import_local_profile("example", "Example", initial, None)
+        .await
+        .unwrap();
+    let target = || OverrideTarget::ProfileRaw(entry.id.clone());
+    let revised = initial.replace("Original", "Edited");
+    bus.save_override_content(target(), revised.clone())
+        .await
+        .unwrap();
+    let prior = bus
+        .local_backup(Action::Status)
+        .await
+        .unwrap()
+        .path
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let restored = ConfigManager::open(other.path()).unwrap();
+    verve_core::sync::restore_encrypted_archive_from_file(&restored, secret, &prior).unwrap();
+    assert_eq!(
+        restored.read_profile_yaml(&entry.file_name).unwrap(),
+        initial
+    );
+    let index = prior.parent().unwrap().join("index-v1.json");
+    let original_index = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"broken").unwrap();
+    assert!(bus.delete_profile(entry.id.clone()).await.is_err());
+    assert!(bus.save_override_content(target(), initial).await.is_err());
+    assert_eq!(bus.read_override_content(target()).await.unwrap(), revised);
+    std::fs::write(&index, original_index).unwrap();
+
+    let (reply, cancelled) = tokio::sync::oneshot::channel();
+    bus.dispatch(verve_core::AppCommand::Profile(
+        verve_core::ProfileCommand::DeleteProfile {
+            profile_id: entry.id.clone(),
+            reply: Some(reply),
+        },
+    ))
+    .await
+    .unwrap();
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while bus.local_backup(Action::Status).await.unwrap().running {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bus.read_override_content(target()).await.unwrap(), revised);
+    bus.delete_profile(entry.id.clone()).await.unwrap();
+    let latest = bus
+        .local_backup(Action::Status)
+        .await
+        .unwrap()
+        .path
+        .unwrap();
+    assert_ne!(prior, latest);
+    verve_core::sync::restore_encrypted_archive_from_file(&restored, secret, &latest).unwrap();
+    assert_eq!(
+        restored.read_profile_yaml(&entry.file_name).unwrap(),
+        revised
+    );
+    handle.shutdown().await.unwrap();
+}
