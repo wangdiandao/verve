@@ -19,10 +19,11 @@ use thiserror::Error;
 
 pub use archive::{
     ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC, AUTO_SNAPSHOT_SUFFIX, ArchiveKdfParams, ArchiveManifest,
-    KEEP_AUTO_SNAPSHOTS, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, PreparedRestore, RestoreChanges,
-    create_encrypted_archive, create_encrypted_archive_with_fingerprint,
-    create_encrypted_archive_with_params, export_encrypted_archive_to_file, is_auto_snapshot_id,
-    recover_interrupted_restore, restore_encrypted_archive, restore_encrypted_archive_from_file,
+    KEEP_AUTO_SNAPSHOTS, LocalAutoBackup, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, PreparedRestore,
+    RestoreChanges, create_encrypted_archive, create_encrypted_archive_with_fingerprint,
+    create_encrypted_archive_with_params, create_local_auto_backup,
+    export_encrypted_archive_to_file, is_auto_snapshot_id, recover_interrupted_restore,
+    restore_encrypted_archive, restore_encrypted_archive_from_file,
     restore_encrypted_archive_from_file_with_safety_snapshot,
     restore_encrypted_archive_with_safety_snapshot, select_auto_snapshots_to_prune, sha256_hex,
     syncable_fingerprint, validate_snapshot_id,
