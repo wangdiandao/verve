@@ -266,6 +266,10 @@ A remote profile’s details sheet shows the requested inbound counts and an **A
 
 The remote profile menu opens a version history sheet ordered newest first. Each revision shows its local date, time and size. Confirm the selected timestamp before restoring. A status chip identifies suspended scheduling. The existing profile refresh action resumes updates.
 
+### Local backup controls
+
+The local backup sheet switches between Files and Schedule. Choose an interval and an independent passphrase to start with an immediate backup. Later interval changes can reuse the saved credential. The schedule also offers backup now, retry and disable. Restore opens the file form with the latest archive path filled in. The export action stays disabled for managed automatic archives. Enter the passphrase to review changes.
+
 ### Encrypted backup restore preview
 
 Restoring a local backup or a WebDAV snapshot first checks the archive and previews changes. The confirmation groups profiles by addition, replacement and removal, and shows override file changes, the active profile and retained device settings. Cancelling discards the candidate. An incorrect passphrase, a corrupt archive or a compilation failure leaves the current configuration intact.

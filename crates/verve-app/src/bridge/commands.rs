@@ -1269,6 +1269,15 @@ impl CommandDispatcher {
             .await
     }
 
+    pub(crate) async fn local_backup(
+        &self,
+        action: verve_core::LocalBackupAction,
+    ) -> Result<verve_core::LocalBackupStatus, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.local_backup(action).await })
+            .await
+    }
+
     /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
     pub async fn request_export_local_backup(
         &self,

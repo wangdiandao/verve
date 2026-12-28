@@ -1172,6 +1172,15 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         let _ = window.draw(cx);
 
         settings_view.update(cx, |v, cx| {
+            v.open_local_backup_sheet(window, cx);
+        });
+        let _ = window.draw(cx);
+        click_observed_element(window, "backup-schedule", cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, "backup-files", cx);
+        let _ = window.draw(cx);
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        settings_view.update(cx, |v, cx| {
             v.set_local_backup_drafts("ui-vault-pass", backup_file_str.clone(), window, cx);
             assert!(v.export_local_backup(window, cx));
 
