@@ -952,6 +952,24 @@ impl CommandDispatcher {
             .await
     }
 
+    pub(crate) async fn review_network(
+        &self,
+    ) -> Result<verve_core::NetworkBindingReview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.review_network().await })
+            .await
+    }
+
+    pub(crate) async fn bind_network(
+        &self,
+        review: verve_core::NetworkBindingReview,
+        profile_id: Option<String>,
+    ) -> Result<verve_core::NetworkBindingReview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.bind_network(review, profile_id).await })
+            .await
+    }
+
     pub(crate) async fn node_inventory(
         &self,
         id: String,

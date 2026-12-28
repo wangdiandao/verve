@@ -14,6 +14,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Bind profiles to Windows networks on this device, preserving manual selections on the current network.
 
+- Choose or remove the current network’s profile from the Profiles dock.
+
 - Compare cached profiles with their declarative import results, including group references and rule order.
 
 - Import eligible FlClash custom profiles with ordered rules and live source bindings after explicit selection.

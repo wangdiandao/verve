@@ -9,6 +9,7 @@ pub mod editor_sheet;
 mod history_sheet;
 pub mod import_sheet;
 pub mod meta_sheet;
+mod network_sheet;
 mod preview_sheet;
 mod source_sheet;
 
@@ -1289,6 +1290,21 @@ impl Render for ProfilesView {
             }),
         );
         if !is_empty {
+            let binding = cx.weak_entity();
+            let label = rust_i18n::t!("profiles.binding.title").into_owned();
+            floating_dock = floating_dock.child(Tooltip::plain(
+                "network-binding-tip",
+                IconButton::new(
+                    "profiles-network-binding",
+                    label.clone(),
+                    symbol_icon(Symbol::LAN),
+                )
+                .size(ControlSize::Small)
+                .on_activate(move |window, cx| {
+                    let _ = binding.update(cx, |this, cx| this.open_network_binding(window, cx));
+                }),
+                label,
+            ));
             let weak_update_all = cx.weak_entity();
             floating_dock = floating_dock.child(DockDivider::new()).child(
                 Button::new(
