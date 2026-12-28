@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Inspect live selections and dialer chains in proxy group details.
+
 - View local traffic history and control recording from the Activity connections dock.
 
 - Record local hourly and daily traffic totals on request, with pause and clear controls.
