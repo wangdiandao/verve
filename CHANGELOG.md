@@ -12,6 +12,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Schedule local encrypted backups on Windows with automatic retries and device-only credentials.
 
+- Group changes to settings, profiles and overrides into an earlier check when local backups are enabled.
+
 - Bind profiles to Windows networks on this device, preserving manual selections on the current network.
 
 - Choose or remove the current network’s profile from the Profiles dock.

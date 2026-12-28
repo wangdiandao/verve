@@ -72,6 +72,8 @@ pub(super) struct Schedule {
     status: LocalBackupStatus,
     credential: Option<LocalBackupCredential>,
     failures: u32,
+    #[serde(skip)]
+    observed_writes: u64,
 }
 impl Schedule {
     pub(super) fn load(store: &StateStore) -> Self {
@@ -96,6 +98,19 @@ impl Schedule {
         store.set_kv_meta(KEY, &json, now)?;
         Ok(())
     }
+    fn observe_edits(&mut self, writes: u64, now: i64) -> bool {
+        if self.observed_writes == writes || self.status.running || self.status.minutes.is_none() {
+            return false;
+        }
+        self.observed_writes = writes;
+        let due = now.saturating_add(30);
+        if self.failures == 0 && self.status.next_check.is_some_and(|t| due < t) {
+            self.status.next_check = Some(due);
+            return true;
+        }
+        false
+    }
+
     fn complete(&mut self, now: i64, result: &Result<LocalAutoBackup, CoreError>) {
         self.status.running = false;
         let interval = i64::from(self.status.minutes.unwrap_or(1)) * 60;
@@ -135,6 +150,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             || self.webdav_backup_in_flight
             || self.webdav_restore_in_flight
     }
+    pub(super) fn observe_backup_edits(&mut self) {
+        if self.local_backup.status.minutes.is_none() || self.local_backup.status.running {
+            return;
+        }
+        let writes = self.config_manager.syncable_writes();
+        if writes == self.local_backup.observed_writes {
+            return;
+        }
+        let now = self.current_webdav_unix_secs();
+        if self.local_backup.observe_edits(writes, now)
+            && self.local_backup.save(&self.state_store, now).is_err()
+        {
+            tracing::warn!("could not persist earlier backup deadline");
+        }
+    }
+
     pub(super) fn schedule_local_backup(&mut self) {
         let status = &self.local_backup.status;
         if !self.backup_busy()
@@ -213,6 +244,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
         let manager = self.config_manager.clone();
         let tx = self.internal_tx.clone();
+        let writes = manager.syncable_writes();
+        let mut proposed = proposed;
+        if let Some(next) = &mut proposed {
+            next.observed_writes = writes;
+        } else {
+            self.local_backup.observed_writes = writes;
+        }
         self.local_backup.status.running = true;
         tokio::spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || {
@@ -253,5 +291,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         } else if result.is_err() {
             tracing::warn!("automatic local backup failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_during_backup_survive_and_never_bypass_backoff() {
+        let mut plan = Schedule::default();
+        assert!(!plan.observe_edits(1, 100));
+        plan.status.minutes = Some(60);
+        plan.status.next_check = Some(3700);
+        plan.status.running = true;
+        assert!(!plan.observe_edits(2, 101));
+        plan.status.running = false;
+        assert!(plan.observe_edits(2, 102));
+        assert!(!plan.observe_edits(3, 110));
+        assert_eq!(plan.status.next_check, Some(132));
+        plan.failures = 1;
+        plan.status.next_check = Some(192);
+        assert!(!plan.observe_edits(4, 133));
+        assert_eq!(plan.status.next_check, Some(192));
     }
 }

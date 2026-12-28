@@ -584,3 +584,58 @@ async fn local_schedule_verifies_credentials_restarts_and_retries_without_webdav
     assert!(bus.local_backup(Action::Run).await.is_err());
     handle.shutdown().await.unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_edits_share_one_early_deadline_across_restart() {
+    use verve_core::LocalBackupAction as Action;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicI64::new(1000));
+    let spawn = || {
+        spawn_test_coordinator(
+            dir.path(),
+            Arc::new(ProgrammableBackupBackend::new(false)),
+            clock.clone(),
+        )
+    };
+    let mut handle = spawn();
+    let bus = handle.bus();
+    let initial = bus
+        .local_backup(Action::Enable {
+            minutes: 60,
+            passphrase: Some("local-edits-test".into()),
+        })
+        .await
+        .unwrap();
+    bus.set_theme_mode("light").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while bus.local_backup(Action::Status).await.unwrap().next_check != Some(1030) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    clock.store(1010, Ordering::SeqCst);
+    bus.set_theme_mode("dark").await.unwrap();
+    handle.shutdown().await.unwrap();
+    let mut handle = spawn();
+    let bus = handle.bus();
+    let pending = bus.local_backup(Action::Status).await.unwrap();
+    assert_eq!(pending.path, initial.path);
+    assert_eq!(pending.next_check, Some(1030));
+    clock.store(1030, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = bus.local_backup(Action::Status).await.unwrap();
+            if status.next_check == Some(4630) {
+                assert_ne!(initial.path, status.path);
+                assert!(status.path.unwrap().is_file());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await.unwrap();
+}

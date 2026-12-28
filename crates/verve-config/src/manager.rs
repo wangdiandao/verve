@@ -1,6 +1,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::recovery::{
@@ -88,6 +89,7 @@ pub struct ConfigManager {
     root: PathBuf,
     /// Domains loaded from a newer schema: saves are skipped (shared across clones).
     read_only: Arc<ReadOnlyFlags>,
+    writes: Arc<AtomicU64>,
 }
 
 impl ConfigManager {
@@ -104,6 +106,7 @@ impl ConfigManager {
         let manager = Self {
             root,
             read_only: Arc::default(),
+            writes: Arc::default(),
         };
         manager.ensure_layout()?;
         Ok(manager)
@@ -135,6 +138,18 @@ impl ConfigManager {
         std::fs::create_dir_all(self.overrides_dir())?;
         std::fs::create_dir_all(self.runtime_dir())?;
         std::fs::create_dir_all(self.logs_dir())?;
+        Ok(())
+    }
+
+    /// Process-local counter shared by clones. Counts successful writes, including
+    /// identical content, so consumers can defer content comparison to a worker.
+    pub fn syncable_writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    fn write_syncable_file(&self, path: &Path, content: &str) -> Result<(), ConfigError> {
+        atomic_write_str(path, content)?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -328,7 +343,7 @@ impl ConfigManager {
         let toml = config.to_toml_string()?;
         let path = self.settings_path();
         backup_before_save(&path, &toml, SyncableConfig::from_toml_str_with_report)?;
-        atomic_write_str(&path, &toml)?;
+        self.write_syncable_file(&path, &toml)?;
         Ok(SaveOutcome::Saved)
     }
 
@@ -459,7 +474,7 @@ impl ConfigManager {
     /// Atomically writes raw YAML content for a profile into `profiles/{file_name}`.
     pub fn write_profile_yaml(&self, file_name: &str, yaml: &str) -> Result<(), ConfigError> {
         let path = self.profile_path(file_name)?;
-        atomic_write_str(&path, yaml)
+        self.write_syncable_file(&path, yaml)
     }
 
     /// Reads an override (Merge YAML or JS script) file from `overrides/{file_name}`.
@@ -471,7 +486,7 @@ impl ConfigManager {
     /// Atomically writes an override (Merge YAML or JS script) file into `overrides/{file_name}`.
     pub fn write_override_file(&self, file_name: &str, content: &str) -> Result<(), ConfigError> {
         let path = self.override_path(file_name)?;
-        atomic_write_str(&path, content)
+        self.write_syncable_file(&path, content)
     }
 
     /// Safely deletes the profile YAML (`profiles/{file_name}`) and any associated
@@ -527,6 +542,20 @@ fn remove_file_if_exists(path: &Path) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syncable_writes_track_only_committed_shared_content() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(root.path()).unwrap();
+        let writer = manager.clone();
+        writer.save_local(&Default::default()).unwrap();
+        assert!(writer.write_profile_yaml("../bad.yaml", "").is_err());
+        assert_eq!(manager.syncable_writes(), 0);
+        writer.save_syncable(&Default::default()).unwrap();
+        writer.write_profile_yaml("test.yaml", "rules: []").unwrap();
+        writer.write_override_file("test.merge.yaml", "{}").unwrap();
+        assert_eq!(manager.syncable_writes(), 3);
+    }
 
     #[test]
     fn portable_marker_next_to_exe_selects_data_subdir() {
