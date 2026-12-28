@@ -826,6 +826,25 @@ impl CommandDispatcher {
         });
     }
 
+    pub(crate) async fn usage_history(
+        &self,
+        period: verve_core::config::UsagePeriod,
+    ) -> Result<verve_core::UsageHistory, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.usage_history(period, 0..i64::MAX).await })
+            .await
+    }
+    pub(crate) async fn set_usage_recording(&self, enabled: bool) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_usage_recording(enabled).await })
+            .await
+    }
+    pub(crate) async fn clear_usage_history(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.clear_usage_history().await })
+            .await
+    }
+
     /// Clears the in-memory log buffer in `ActivitySlice`.
     pub fn clear_logs(&self) {
         let bus = self.bus.clone();
