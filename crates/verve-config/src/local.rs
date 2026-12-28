@@ -341,6 +341,52 @@ fn migrate_local_step(from_version: u32, _table: &mut toml::Table) -> Result<(),
     }
 }
 
+/// Opaque, user-bound local backup credential. Only the protected value is serializable.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LocalBackupCredential(String);
+
+impl LocalBackupCredential {
+    fn unavailable() -> ConfigError {
+        ConfigError::InvalidField {
+            field: "local_backup.passphrase",
+            value: "[REDACTED]".into(),
+            reason: "local backup credential unavailable".into(),
+        }
+    }
+    /// Protect a new passphrase for this Windows user.
+    pub fn protect(passphrase: &str) -> Result<Self, ConfigError> {
+        if passphrase.is_empty() || passphrase.len() > 512 {
+            return Err(Self::unavailable());
+        }
+        #[cfg(windows)]
+        {
+            dpapi::protect_secret(
+                "local_backup.passphrase",
+                &format!("local-backup-v1:{passphrase}"),
+            )
+            .map(Self)
+        }
+        #[cfg(not(windows))]
+        Err(Self::unavailable())
+    }
+
+    /// Open this credential only for the duration of an archive operation.
+    pub fn resolve(&self) -> Result<String, ConfigError> {
+        #[cfg(windows)]
+        if self.0.starts_with("dpapi:") {
+            let mut value = self.0.clone();
+            dpapi::unprotect_secret_in_place(&mut value);
+            if let Some(passphrase) = value
+                .strip_prefix("local-backup-v1:")
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(passphrase.to_owned());
+            }
+        }
+        Err(Self::unavailable())
+    }
+}
+
 #[cfg(windows)]
 mod dpapi {
     use std::ffi::c_void;
@@ -398,7 +444,7 @@ mod dpapi {
         unprotect_secret_in_place(&mut webdav.backup_passphrase);
     }
 
-    fn protect_secret(field: &'static str, raw: &str) -> Result<String, ConfigError> {
+    pub(super) fn protect_secret(field: &'static str, raw: &str) -> Result<String, ConfigError> {
         if raw.is_empty() || raw.starts_with(DPAPI_PREFIX) {
             return Ok(raw.to_owned());
         }
@@ -450,7 +496,7 @@ mod dpapi {
         Ok(format!("{DPAPI_PREFIX}{}", encode_base64(&cipher)))
     }
 
-    fn unprotect_secret_in_place(value: &mut String) {
+    pub(super) fn unprotect_secret_in_place(value: &mut String) {
         let Some(encoded) = value.strip_prefix(DPAPI_PREFIX) else {
             // Legacy plaintext entry: preserve seamlessly without modification.
             return;

@@ -378,6 +378,10 @@ Local and WebDAV archives share a single-use restore candidate. A worker decrypt
 
 The single writer invokes this operation explicitly on a worker. Archives in `backups/automatic/` contain only syncable settings, referenced profiles and overrides. Manual export cannot write into this managed directory. A local index records encrypted file metadata in insertion order and retains the ten most recent backups. Before skipping unchanged content, the worker checks the latest ciphertext digest, decrypts with the current passphrase, runs restore validation and compares syncable fingerprints. Each new archive passes the same validation and is written atomically before indexing and rotation. A passphrase mismatch stops the operation. Rotation skips unregistered manual backups, modified files and links. Clock rollback and same-second writes preserve insertion order.
 
+#### Local backup schedule
+
+Local backups default to off on Windows. Enabling verifies the passphrase and completes a backup before committing the schedule. Intervals range from 1 to 43,200 minutes. The device state database holds the current user’s DPAPI-protected passphrase and run status. Disabling drops the credential and keeps existing archives. Startup and periodic checks run due jobs, mutually exclusive with WebDAV backup and restore. Failures back off exponentially from one minute up to the interval. Manual retries bypass the delay. Status includes the latest recovery timestamp, archive path and failure category.
+
 ### Import routing changes
 
 The coordinator builds the import comparison on the scan worker. It runs the existing compiler with the current runtime settings and global quick rules, the converted profile Merge and either the current or the selected incoming global Merge. Scripts are excluded from both runs. Only counts and change flags return to the view. It compares the cached source YAML with the declarative result, without running the source client or fetching providers.

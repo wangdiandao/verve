@@ -375,6 +375,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         command: MaintenanceCommand,
     ) -> bool {
         match command {
+            MaintenanceCommand::LocalBackup { action, reply } => {
+                self.local_backup_command(action, reply)
+            }
             MaintenanceCommand::CleanupLogsNow { reply } => {
                 let res = self.handle_cleanup_logs_now().await;
                 send_reply("cleanup_logs_now", reply, res);
@@ -1142,7 +1145,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    fn current_webdav_unix_secs(&self) -> i64 {
+    pub(super) fn current_webdav_unix_secs(&self) -> i64 {
         self.config
             .webdav_clock
             .as_ref()
@@ -1197,7 +1200,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// Schedules a non-blocking periodic WebDAV backup if enabled and due (respecting persisted
     /// `kv_meta` schedule timestamps, local fingerprint skip, and failure exponential backoff).
     pub(super) fn schedule_due_webdav_sync(&mut self) {
-        if self.webdav_backup_in_flight || self.webdav_restore_in_flight {
+        if self.backup_busy() {
             return;
         }
         if !self.local.webdav.enabled {
@@ -1250,6 +1253,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         id: String,
     ) -> Result<(), CoreError> {
         let manager = self.config_manager.clone();
+        if self.backup_busy() {
+            return Err(CoreError::InvalidInput(
+                "backup or restore already running".into(),
+            ));
+        }
         let id_for_restore = id.clone();
         let restored = tokio::task::spawn_blocking(move || {
             restore_local_safety_snapshot(&manager, &id_for_restore)
@@ -1371,7 +1379,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         passphrase: Option<String>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     ) {
-        if self.webdav_backup_in_flight || self.webdav_restore_in_flight {
+        if self.backup_busy() {
             send_reply(
                 "webdav_backup_now",
                 reply,

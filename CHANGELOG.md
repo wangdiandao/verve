@@ -8,6 +8,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Record local hourly and daily traffic totals on request, with pause and clear controls.
 
+- Schedule local encrypted backups on Windows with automatic retries and device-only credentials.
+
 - Bind profiles to Windows networks on this device, preserving manual selections on the current network.
 
 - Compare cached profiles with their declarative import results, including group references and rule order.

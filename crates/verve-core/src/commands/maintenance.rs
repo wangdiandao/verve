@@ -16,6 +16,13 @@ use crate::updater::UpdateCheckResult;
 /// Maintenance, backup, sync, diagnostics, and shutdown commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum MaintenanceCommand {
+    /// Inspect or run the device-only backup schedule.
+    LocalBackup {
+        /// Requested operation.
+        action: crate::LocalBackupAction,
+        /// Updated device status.
+        reply: oneshot::Sender<Result<crate::LocalBackupStatus, CoreError>>,
+    },
     /// Immediately prunes rotated log files older than the configured retention period.
     CleanupLogsNow {
         /// Optional reply channel receiving the count of deleted expired log files.
@@ -171,6 +178,17 @@ pub enum MaintenanceCommand {
 }
 
 impl CommandBus {
+    /// Inspect or run this device's encrypted backup schedule.
+    pub async fn local_backup(
+        &self,
+        action: crate::LocalBackupAction,
+    ) -> Result<crate::LocalBackupStatus, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::LocalBackup { action, reply })
+        })
+        .await
+    }
+
     /// Prunes rotated log files older than the configured retention period.
     pub async fn cleanup_logs_now(&self) -> Result<usize, CoreError> {
         self.call(|reply| {
