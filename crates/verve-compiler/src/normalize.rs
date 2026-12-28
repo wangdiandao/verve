@@ -88,7 +88,14 @@ impl CompilerStage for NormalizeStage {
         clean_proxies_and_groups_definitions(root_map, &mut warnings);
         normalize_hysteria_alpn(root_map, &mut warnings);
         clean_groups(root_map, &mut warnings);
-        clean_dialer_proxies(root_map, &mut warnings);
+        if let Some(cycle) = clean_dialer_proxies(root_map, &mut warnings) {
+            return Err(CompileDiagnostic {
+                stage: self.name().into(),
+                line: None,
+                column: None,
+                message: format!("dialer-proxy cycle: {cycle}"),
+            });
+        }
         clean_rules(root_map, &mut warnings);
         clean_sub_rules(root_map, &mut warnings);
         warn_provider_path_traversal(root_map, &mut warnings);
@@ -474,27 +481,40 @@ fn break_proxy_group_cycles(groups: &mut [Value], warnings: &mut Vec<String>) {
     }
 }
 
-fn clean_dialer_proxies(root_map: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+fn clean_dialer_proxies(
+    root_map: &mut Map<String, Value>,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
     let known = known_outbounds(root_map);
-    let Some(Value::Array(proxies)) = root_map.get_mut("proxies") else {
-        return;
-    };
+    let proxies = root_map.get_mut("proxies")?.as_array_mut()?;
+    let mut edges = Vec::new();
     for proxy in proxies.iter_mut().filter_map(Value::as_object_mut) {
         let Some(dialer) = proxy.get("dialer-proxy").and_then(scalar_name) else {
             continue;
         };
-        if dialer.trim().is_empty() || is_builtin(&dialer) || known.contains(&dialer) {
+        if dialer.trim().is_empty() || is_builtin(&dialer) {
             continue;
         }
         let proxy_name = proxy
             .get("name")
             .and_then(scalar_name)
             .unwrap_or_else(|| "<unnamed>".into());
+        if known.contains(&dialer) {
+            edges.push((proxy_name, dialer));
+            continue;
+        }
         proxy.remove("dialer-proxy");
         warnings.push(format!(
             "proxy `{proxy_name}`: removed dangling `dialer-proxy` `{dialer}`"
         ));
     }
+    let cycle = crate::dialer::find_cycle(&edges)?;
+    let mut path = cycle.iter().take(SHOWN_NAMES).copied().collect::<Vec<_>>();
+    if cycle.len() > SHOWN_NAMES {
+        path.push("…");
+    }
+    path.push(cycle[0]);
+    Some(path.join(" -> "))
 }
 
 enum ParsedRule<'a> {
@@ -702,7 +722,7 @@ mod tests {
         fix_bind_address(map, &mut warnings);
         clean_proxies_and_groups_definitions(map, &mut warnings);
         clean_groups(map, &mut warnings);
-        clean_dialer_proxies(map, &mut warnings);
+        assert_eq!(clean_dialer_proxies(map, &mut warnings), None);
         clean_rules(map, &mut warnings);
         clean_sub_rules(map, &mut warnings);
         warn_provider_path_traversal(map, &mut warnings);

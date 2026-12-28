@@ -2553,3 +2553,39 @@ fn composed_nodes_survive_normalization_and_base_overrides() {
         serde_json::json!(["DOMAIN,local.example,alias", "MATCH,Work"])
     );
 }
+
+#[test]
+fn static_dialer_loop_stops_before_preflight_and_preserves_recovery_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active.yaml");
+    let backup = dir.path().join("last_known_good.yaml");
+    std::fs::write(&active, "mixed-port: 7890").unwrap();
+    std::fs::write(&backup, "mixed-port: 7891").unwrap();
+    let mut ctx = base_context();
+    ctx.profile_merge_yaml = Some("proxies: [{name: prefix, dialer-proxy: A}, {name: A, dialer-proxy: B}, {name: B, dialer-proxy: A}]".into());
+    let err = block_on(CompilerPipeline::default().compile_and_commit(
+        "rules: [MATCH]",
+        &ctx,
+        dir.path(),
+        |_| async { panic!("unexpected preflight") },
+    ))
+    .unwrap_err();
+    assert_eq!(err.stage, "normalize");
+    assert_eq!(err.message, "dialer-proxy cycle: A -> B -> A");
+    assert_eq!(std::fs::read_to_string(active).unwrap(), "mixed-port: 7890");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), "mixed-port: 7891");
+}
+
+#[test]
+fn static_dialer_checks_stop_at_groups_and_reject_self_references() {
+    let pipeline = CompilerPipeline::default();
+    let ctx = base_context();
+    let err = pipeline
+        .compile_to_yaml("proxies: [{name: A, dialer-proxy: A}]", &ctx)
+        .unwrap_err();
+    assert_eq!(err.message, "dialer-proxy cycle: A -> A");
+    pipeline.compile_to_yaml(
+        "proxies: [{name: A, dialer-proxy: G}, {name: B, dialer-proxy: G}]\nproxy-groups: [{name: G, type: select, proxies: [DIRECT, A]}]",
+        &ctx,
+    ).unwrap();
+}
