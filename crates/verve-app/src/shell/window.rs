@@ -48,7 +48,9 @@ use crate::features::activity::ActivityView;
 use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
-use crate::features::settings::{SettingsCategory, SettingsView};
+use crate::features::settings::{
+    Field as SettingsField, SettingsCategory, SettingsTarget, SettingsView,
+};
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{
     ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ShellHandle, SideSheetHost,
@@ -865,6 +867,14 @@ impl AppShell {
         }
     }
 
+    /// Returns the mounted settings page, including its local drafts.
+    pub fn active_settings_view(&self) -> Option<Entity<SettingsView>> {
+        match &self.active_view {
+            ActiveRouteView::Settings(view) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
     /// Navigates to [`RouteId::Settings`] and selects `category`, consulting any open side
     /// sheet's `before_close` guard first.
     pub fn navigate_to_settings_category(
@@ -873,12 +883,21 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_settings(SettingsTarget::Category(category), window, cx);
+    }
+
+    fn navigate_settings(
+        &mut self,
+        target: SettingsTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let weak = cx.weak_entity();
         let allowed = self.sheet_host.update(cx, |host, cx| {
             host.request_close_or_defer(
-                move |window, cx| {
+                move |_, cx| {
                     let _ = weak.update(cx, |shell, cx| {
-                        shell.apply_navigate_to_settings_category(category, window, cx);
+                        shell.apply_settings_navigation(target, cx);
                     });
                 },
                 window,
@@ -886,30 +905,25 @@ impl AppShell {
             )
         });
         if allowed {
-            self.apply_navigate_to_settings_category(category, window, cx);
+            self.apply_settings_navigation(target, cx);
         }
     }
 
-    fn apply_navigate_to_settings_category(
-        &mut self,
-        category: SettingsCategory,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let ActiveRouteView::Settings(view) = &self.active_view {
-            view.update(cx, |settings, cx| settings.select_category(category, cx));
-            cx.notify();
-            return;
+    fn apply_settings_navigation(&mut self, target: SettingsTarget, cx: &mut Context<Self>) {
+        if self.active_route != RouteId::Settings {
+            let prev_route = self.active_route;
+            self.active_route = RouteId::Settings;
+            let store = self.store.clone();
+            let commands = self.commands.clone();
+            let shell = self.shell_handle.clone();
+            self.active_view = ActiveRouteView::Settings(cx.new(|cx| {
+                SettingsView::with_category(store, commands, shell, target.category(), cx)
+            }));
+            self.record_route_transition(prev_route, RouteId::Settings);
         }
-        let prev_route = self.active_route;
-        self.active_route = RouteId::Settings;
-        let store = self.store.clone();
-        let commands = self.commands.clone();
-        let shell = self.shell_handle.clone();
-        self.active_view = ActiveRouteView::Settings(
-            cx.new(|cx| SettingsView::with_category(store, commands, shell, category, cx)),
-        );
-        self.record_route_transition(prev_route, RouteId::Settings);
+        if let Some(view) = self.active_settings_view() {
+            view.update(cx, |settings, cx| settings.reveal(target, cx));
+        }
         cx.notify();
     }
 
@@ -2173,83 +2187,96 @@ impl AppShell {
         let commands = self.commands.clone();
         let scrim_opacity = if tokens.is_dark { 0.52 } else { 0.28 };
 
-        CommandPalette::grouped(
-            "verve-command-palette",
-            &self.command_palette,
-            [nav_group, routing_group, actions_group],
-        )
-        .accessible_label(rust_i18n::t!("command_palette.accessible_label").into_owned())
-        .placeholder(rust_i18n::t!("command_palette.placeholder").into_owned())
-        .empty_label(rust_i18n::t!("command_palette.empty").into_owned())
-        .clear_label(rust_i18n::t!("material.clear").into_owned())
-        .close_label(rust_i18n::t!("shell.window.close").into_owned())
-        .scrim_top_inset(px(TITLE_BAR_HEIGHT_PX))
-        .layer(1)
-        .scrim_opacity(scrim_opacity)
-        .on_select(move |item, window, cx| match item.id().as_ref() {
-            "nav:overview" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.navigate(RouteId::Overview, window, cx);
-                });
-            }
-            "nav:proxies" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.navigate(RouteId::Proxies, window, cx);
-                });
-            }
-            "nav:profiles" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.navigate(RouteId::Profiles, window, cx);
-                });
-            }
-            "nav:activity" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.navigate(RouteId::Activity, window, cx);
-                });
-            }
-            "nav:settings" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.navigate(RouteId::Settings, window, cx);
-                });
-            }
-            "mode:rule" => commands.set_proxy_mode(ProxyMode::Rule),
-            "mode:global" => commands.set_proxy_mode(ProxyMode::Global),
-            "mode:direct" => commands.set_proxy_mode(ProxyMode::Direct),
-            "network:toggle-sysproxy" => commands.set_system_proxy(!sysproxy_enabled),
-            "network:toggle-tun" => {
-                let _ = weak_shell.update(cx, |shell, cx| {
-                    shell.toggle_tun_from_shell(!tun_enabled, window, cx);
-                });
-            }
-            "network:copy-terminal-proxy" => {
-                let shell = TerminalShell::resolve_preferred(
-                    store_palette
-                        .read(cx)
-                        .settings()
-                        .local
-                        .terminal_shell
-                        .as_deref(),
-                );
-                let cmd = format_terminal_proxy_command(shell, LOOPBACK_PROXY_HOST, mixed_port);
-                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                commands.notify_info(
-                    rust_i18n::t!("overview.terminal_proxy.copied", shell = shell.label())
-                        .into_owned(),
-                );
-            }
-            "kernel:toggle" => {
-                if kernel_running {
-                    commands.stop_kernel();
-                } else {
-                    commands.start_kernel();
+        let mut groups = vec![nav_group, routing_group, actions_group];
+        if self.command_palette.read(cx).is_open(cx) {
+            let index = if self.active_route == RouteId::Settings {
+                0
+            } else {
+                groups.len()
+            };
+            groups.insert(index, SettingsField::commands());
+        }
+
+        CommandPalette::grouped("verve-command-palette", &self.command_palette, groups)
+            .accessible_label(rust_i18n::t!("command_palette.accessible_label").into_owned())
+            .placeholder(rust_i18n::t!("command_palette.placeholder").into_owned())
+            .empty_label(rust_i18n::t!("command_palette.empty").into_owned())
+            .clear_label(rust_i18n::t!("material.clear").into_owned())
+            .close_label(rust_i18n::t!("shell.window.close").into_owned())
+            .scrim_top_inset(px(TITLE_BAR_HEIGHT_PX))
+            .layer(1)
+            .scrim_opacity(scrim_opacity)
+            .on_select(move |item, window, cx| match item.id().as_ref() {
+                id if id.starts_with("settings:") => {
+                    if let Some(field) = SettingsField::from_command(id) {
+                        let _ = weak_shell.update(cx, |shell, cx| {
+                            shell.navigate_settings(SettingsTarget::Field(field), window, cx)
+                        });
+                    }
                 }
-            }
-            "kernel:restart" => commands.restart_kernel(),
-            "theme:toggle" => commands.set_theme_mode(next_theme_mode),
-            "profiles:refresh-all" => commands.refresh_all_profiles(),
-            _ => {}
-        })
-        .into_any_element()
+                "nav:overview" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.navigate(RouteId::Overview, window, cx);
+                    });
+                }
+                "nav:proxies" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.navigate(RouteId::Proxies, window, cx);
+                    });
+                }
+                "nav:profiles" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.navigate(RouteId::Profiles, window, cx);
+                    });
+                }
+                "nav:activity" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.navigate(RouteId::Activity, window, cx);
+                    });
+                }
+                "nav:settings" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.navigate(RouteId::Settings, window, cx);
+                    });
+                }
+                "mode:rule" => commands.set_proxy_mode(ProxyMode::Rule),
+                "mode:global" => commands.set_proxy_mode(ProxyMode::Global),
+                "mode:direct" => commands.set_proxy_mode(ProxyMode::Direct),
+                "network:toggle-sysproxy" => commands.set_system_proxy(!sysproxy_enabled),
+                "network:toggle-tun" => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.toggle_tun_from_shell(!tun_enabled, window, cx);
+                    });
+                }
+                "network:copy-terminal-proxy" => {
+                    let shell = TerminalShell::resolve_preferred(
+                        store_palette
+                            .read(cx)
+                            .settings()
+                            .local
+                            .terminal_shell
+                            .as_deref(),
+                    );
+                    let cmd = format_terminal_proxy_command(shell, LOOPBACK_PROXY_HOST, mixed_port);
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    commands.notify_info(
+                        rust_i18n::t!("overview.terminal_proxy.copied", shell = shell.label())
+                            .into_owned(),
+                    );
+                }
+                "kernel:toggle" => {
+                    if kernel_running {
+                        commands.stop_kernel();
+                    } else {
+                        commands.start_kernel();
+                    }
+                }
+                "kernel:restart" => commands.restart_kernel(),
+                "theme:toggle" => commands.set_theme_mode(next_theme_mode),
+                "profiles:refresh-all" => commands.refresh_all_profiles(),
+                _ => {}
+            })
+            .into_any_element()
     }
 }
 

@@ -2088,6 +2088,63 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
         );
     });
 
+    // Search by a Chinese field name in the English UI and type directly into the target.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.update(|window, cx| {
+        let palette = shell.read(cx).command_palette().clone();
+        palette.update(cx, |p, cx| {
+            p.set_query("unknown-setting-xyz123", window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| {
+        let palette = shell.read(cx).command_palette().clone();
+        assert!(palette.read(cx).is_open(cx));
+        palette.update(cx, |p, cx| p.set_query("排除网卡", window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    let settings = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        shell
+            .read(cx)
+            .active_settings_view()
+            .expect("settings route")
+    });
+    vcx.simulate_input("Ethernet");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(settings.read(cx).has_active_dirty_changes());
+        let focus = shell.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+    });
+
+    // Jump across categories by alias, preserving the mounted form and its network draft.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.update(|window, cx| {
+        let palette = shell.read(cx).command_palette().clone();
+        palette.update(cx, |p, cx| p.set_query("api", window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(settings.read(cx).is_external_controller_expanded());
+        assert!(!settings.read(cx).has_active_dirty_changes());
+        shell.update(cx, |shell, cx| {
+            shell.navigate_to_settings_category(
+                verve_app::features::settings::SettingsCategory::Network,
+                window,
+                cx,
+            )
+        });
+        assert!(settings.read(cx).has_active_dirty_changes());
+        let focus = shell.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        let _ = window.draw(cx);
+    });
+
     // Execute a real verve-core command (Switch to Direct Mode) via CommandPalette.
     vcx.simulate_keystrokes("ctrl-k");
     vcx.update(|window, cx| {

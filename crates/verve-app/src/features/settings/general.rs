@@ -980,13 +980,13 @@ impl SettingsView {
             .item(setting_control_item(
                 "settings-theme-mode-row",
                 rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
-                appearance_selector,
+                self.target(super::Field::Theme, appearance_selector),
                 &tokens,
             ))
             .item(setting_control_item(
                 "settings-ui-density-row",
                 rust_i18n::t!("settings.appearance.ui_density").into_owned(),
-                density_selector,
+                self.target(super::Field::Density, density_selector),
                 &tokens,
             ))
             .item(accent_row);
@@ -1073,12 +1073,12 @@ impl SettingsView {
             .item(setting_control_item(
                 "settings-locale-row",
                 rust_i18n::t!("settings.general.language").into_owned(),
-                locale_selector,
+                self.target(super::Field::Language, locale_selector),
                 &tokens,
             ))
-            .item(auto_launch_row)
-            .item(silent_start_row)
-            .item(confirm_on_exit_row);
+            .item(self.target_switch(super::Field::AutoLaunch, auto_launch_row))
+            .item(self.target_switch(super::Field::SilentStart, silent_start_row))
+            .item(self.target_switch(super::Field::ConfirmExit, confirm_on_exit_row));
 
         editorial_list_section(
             rust_i18n::t!("settings.general.title").into_owned(),
@@ -1351,7 +1351,7 @@ impl SettingsView {
                 .color(ColorRole::OnSurface),
         )
         .show_indicator(false)
-        .trailing(hotkeys_switch)
+        .trailing(self.target(super::Field::Hotkeys, hotkeys_switch))
         .colors(editorial_collapsible_colors(&tokens))
         .content_padding(LogicalEdges::new(4.0, 10.0, 10.0, 10.0))
         .content(revealed_list)

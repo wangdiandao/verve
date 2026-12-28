@@ -1637,7 +1637,11 @@ impl SettingsView {
             })
         });
 
-        let mut path_content = div().w_full().flex().flex_col().child(path_field);
+        let mut path_content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.target(super::Field::KernelPath, path_field));
         if let Some(err) = self.kernel.binary_path_error.as_ref() {
             path_content =
                 path_content.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
@@ -1855,25 +1859,33 @@ impl SettingsView {
         .placeholder(rust_i18n::t!("settings.kernel.delay_timeout_placeholder").into_owned())
         .invalid(self.kernel.delay_timeout_error.is_some());
 
-        let mut probe_content = div().w_full().flex().flex_col().child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.0))
-                .child(div().flex_1().min_w(px(240.0)).child(delay_url_field))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(div().w(px(184.0)).max_w_full().child(delay_timeout_field))
-                        .child(TonalPill::new("ms").tone(TonalPillTone::Secondary)),
-                ),
-        );
+        let mut probe_content =
+            div().w_full().flex().flex_col().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(240.0))
+                            .child(self.target(super::Field::DelayUrl, delay_url_field)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(184.0)).max_w_full().child(
+                                self.target(super::Field::DelayTimeout, delay_timeout_field),
+                            ))
+                            .child(TonalPill::new("ms").tone(TonalPillTone::Secondary)),
+                    ),
+            );
         if self.kernel.delay_url_error.is_some() || self.kernel.delay_timeout_error.is_some() {
             let mut errs = div().pt(px(8.0)).flex().flex_row().flex_wrap().gap(px(8.0));
             if let Some(err) = self.kernel.delay_url_error.as_ref() {
@@ -1952,12 +1964,12 @@ impl SettingsView {
         );
 
         let section = ListSection::segmented("settings-kernel-behavior-list")
-            .item(log_level_tile)
-            .item(unified_delay_row)
-            .item(tcp_concurrent_row)
-            .item(sniffer_mode_tile)
-            .item(find_process_mode_tile)
-            .item(auto_close_row)
+            .item(self.target_choice(super::Field::LogLevel, log_level_tile))
+            .item(self.target_switch(super::Field::UnifiedDelay, unified_delay_row))
+            .item(self.target_switch(super::Field::TcpConcurrent, tcp_concurrent_row))
+            .item(self.target_choice(super::Field::Sniffer, sniffer_mode_tile))
+            .item(self.target_choice(super::Field::FindProcess, find_process_mode_tile))
+            .item(self.target_switch(super::Field::AutoClose, auto_close_row))
             .item(probe_row)
             .item(action_row);
 
@@ -2012,8 +2024,8 @@ impl SettingsView {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(query_dns_btn)
-            .child(edit_yaml_btn);
+            .child(self.target(super::Field::DnsQuery, query_dns_btn))
+            .child(self.target(super::Field::DnsYaml, edit_yaml_btn));
 
         let enable_cmd = self.commands.clone();
         let enable_dns = dns.clone();
@@ -2077,7 +2089,7 @@ impl SettingsView {
         revealed_list = revealed_list.item(setting_control_item(
             "settings-dns-mode-row",
             rust_i18n::t!("settings.dns.mode_label").into_owned(),
-            mode_selector,
+            self.target(super::Field::DnsMode, mode_selector),
             &tokens,
         ));
 
@@ -2131,10 +2143,10 @@ impl SettingsView {
                 .item(setting_control_item(
                     "settings-dns-enhanced-mode-row",
                     rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
-                    enhanced_selector,
+                    self.target(super::Field::EnhancedMode, enhanced_selector),
                     &tokens,
                 ))
-                .item(respect_rules_row);
+                .item(self.target_switch(super::Field::RespectRules, respect_rules_row));
 
             if current_enhanced == "fake-ip" {
                 let fake_ip_range_field = editorial_text_field(
@@ -2149,19 +2161,26 @@ impl SettingsView {
                     &inputs.dns_fake_ip_filter,
                     &tokens,
                 );
-                revealed_list = revealed_list.item(setting_content_item(
-                    "settings-dns-fake-ip-row",
-                    rust_i18n::t!("settings.dns.fake_ip_range_label").into_owned(),
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .child(div().w(px(200.0)).max_w_full().child(fake_ip_range_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(fake_ip_filter_field)),
-                    &tokens,
-                ));
+                revealed_list =
+                    revealed_list.item(setting_content_item(
+                        "settings-dns-fake-ip-row",
+                        rust_i18n::t!("settings.dns.fake_ip_range_label").into_owned(),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(
+                                div().w(px(200.0)).max_w_full().child(
+                                    self.target(super::Field::FakeIpRange, fake_ip_range_field),
+                                ),
+                            )
+                            .child(div().flex_1().min_w(px(220.0)).child(
+                                self.target(super::Field::FakeIpFilter, fake_ip_filter_field),
+                            )),
+                        &tokens,
+                    ));
             }
 
             let default_ns_field = editorial_text_field(
@@ -2260,8 +2279,18 @@ impl SettingsView {
                         .flex_row()
                         .flex_wrap()
                         .gap(px(12.0))
-                        .child(div().flex_1().min_w(px(220.0)).child(default_ns_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(nameserver_field)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .child(self.target(super::Field::DefaultNs, default_ns_field)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .child(self.target(super::Field::Nameserver, nameserver_field)),
+                        ),
                     &tokens,
                 ))
                 .item(setting_content_item(
@@ -2273,14 +2302,24 @@ impl SettingsView {
                         .flex_row()
                         .flex_wrap()
                         .gap(px(12.0))
-                        .child(div().flex_1().min_w(px(220.0)).child(direct_ns_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(fallback_field)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .child(self.target(super::Field::DirectNs, direct_ns_field)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .child(self.target(super::Field::Fallback, fallback_field)),
+                        ),
                     &tokens,
                 ))
                 .item(setting_content_item(
                     "settings-dns-hosts-row",
                     rust_i18n::t!("settings.dns.hosts_label").into_owned(),
-                    hosts_field,
+                    self.target(super::Field::Hosts, hosts_field),
                     &tokens,
                 ))
                 .item(setting_content_item(
@@ -2302,7 +2341,7 @@ impl SettingsView {
                 .color(ColorRole::OnSurface),
         )
         .show_indicator(false)
-        .trailing(dns_switch)
+        .trailing(self.target(super::Field::Dns, dns_switch))
         .colors(editorial_collapsible_colors(&tokens))
         .content_padding(LogicalEdges::new(4.0, 10.0, 10.0, 10.0))
         .content(revealed_list)
@@ -2511,7 +2550,7 @@ impl SettingsView {
         }
 
         section = section
-            .item(geo_auto_update_tile)
+            .item(self.target_choice(super::Field::GeoUpdate, geo_auto_update_tile))
             .item(setting_content_item(
                 "settings-kernel-runtime-actions-row",
                 rust_i18n::t!("settings.kernel.runtime_title").into_owned(),
@@ -2524,8 +2563,8 @@ impl SettingsView {
                     .gap(px(8.0))
                     .child(power_btn)
                     .child(restart_btn)
-                    .child(geodata_btn)
-                    .child(preview_btn),
+                    .child(self.target(super::Field::GeoData, geodata_btn))
+                    .child(self.target(super::Field::ActiveYaml, preview_btn)),
                 &tokens,
             ));
 
@@ -2686,42 +2725,55 @@ impl SettingsView {
                     .child(apply_btn),
             );
 
-            let revealed_list = ListSection::segmented("settings-ext-ctrl-form-list")
-                .item(enable_row)
-                .item(cors_private_row)
-                .item(setting_content_item(
-                    "settings-ext-ctrl-network-row",
-                    rust_i18n::t!("settings.external_controller.listen_addr_label").into_owned(),
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .child(div().w(px(220.0)).max_w_full().child(listen_addr_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(cors_origins_field)),
-                    &tokens,
-                ))
-                .item(setting_content_item(
-                    "settings-ext-ctrl-secret-row",
-                    rust_i18n::t!("settings.external_controller.secret_label").into_owned(),
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(div().flex_1().min_w(px(240.0)).child(secret_field))
-                        .child(gen_secret_btn),
-                    &tokens,
-                ))
-                .item(setting_content_item(
-                    "settings-ext-ctrl-actions-row",
-                    rust_i18n::t!("settings.external_controller.apply").into_owned(),
-                    action_content,
-                    &tokens,
-                ));
+            let revealed_list =
+                ListSection::segmented("settings-ext-ctrl-form-list")
+                    .item(self.target_switch(super::Field::Controller, enable_row))
+                    .item(self.target_switch(super::Field::CorsPrivate, cors_private_row))
+                    .item(setting_content_item(
+                        "settings-ext-ctrl-network-row",
+                        rust_i18n::t!("settings.external_controller.listen_addr_label")
+                            .into_owned(),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(div().w(px(220.0)).max_w_full().child(
+                                self.target(super::Field::ControllerAddress, listen_addr_field),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(self.target(super::Field::Cors, cors_origins_field)),
+                            ),
+                        &tokens,
+                    ))
+                    .item(setting_content_item(
+                        "settings-ext-ctrl-secret-row",
+                        rust_i18n::t!("settings.external_controller.secret_label").into_owned(),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div().flex_1().min_w(px(240.0)).child(
+                                    self.target(super::Field::ControllerSecret, secret_field),
+                                ),
+                            )
+                            .child(gen_secret_btn),
+                        &tokens,
+                    ))
+                    .item(setting_content_item(
+                        "settings-ext-ctrl-actions-row",
+                        rust_i18n::t!("settings.external_controller.apply").into_owned(),
+                        action_content,
+                        &tokens,
+                    ));
 
             collapsible = collapsible.content(revealed_list);
         }

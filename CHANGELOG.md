@@ -14,6 +14,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Import eligible FlClash custom profiles with ordered rules and live source bindings after explicit selection.
 
+- Search settings in English or Chinese with Ctrl+K and jump directly to a control using the keyboard.
+
 - Bind all nodes from a cached profile to a group and follow additions and removals on refresh.
 - Add inline proxy providers from cached profiles to selected groups with an optional alias.
 - Select nodes from other cached profiles, edit aliases and preview destination groups from the profile card.

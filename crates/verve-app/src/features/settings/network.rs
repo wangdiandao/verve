@@ -1373,7 +1373,12 @@ impl SettingsView {
                         .items_center()
                         .gap(px(8.0))
                         .child(TonalPill::new(":").tone(TonalPillTone::Primary))
-                        .child(div().w(px(176.0)).max_w_full().child(port_field)),
+                        .child(
+                            div()
+                                .w(px(176.0))
+                                .max_w_full()
+                                .child(self.target(super::Field::MixedPort, port_field)),
+                        ),
                 ),
         );
         if let Some(err) = self.network.mixed_port_error.as_ref() {
@@ -1489,7 +1494,12 @@ impl SettingsView {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().w(px(164.0)).max_w_full().child(interval_field))
+                        .child(
+                            div()
+                                .w(px(164.0))
+                                .max_w_full()
+                                .child(self.target(super::Field::GuardInterval, interval_field)),
+                        )
                         .child(TonalPill::new("s").tone(TonalPillTone::Secondary)),
                 ),
         );
@@ -1508,7 +1518,7 @@ impl SettingsView {
                 .color(ColorRole::OnSurface),
         )
         .show_indicator(false)
-        .trailing(guard_switch)
+        .trailing(self.target(super::Field::Guard, guard_switch))
         .colors(editorial_collapsible_colors(&tokens))
         .content_padding(LogicalEdges::new(4.0, 20.0, 14.0, 20.0))
         .content(guard_body)
@@ -1529,7 +1539,11 @@ impl SettingsView {
             .sysproxy_bypass_dropped
             .clone();
 
-        let mut bypass_content = div().w_full().flex().flex_col().child(bypass_field);
+        let mut bypass_content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.target(super::Field::Bypass, bypass_field));
         if !dropped_bypass.is_empty() {
             bypass_content = bypass_content.child(
                 div().pt(px(10.0)).child(
@@ -1612,9 +1626,9 @@ impl SettingsView {
 
         let primary_list = ListSection::segmented("settings-network-list")
             .item(port_row)
-            .item(allow_lan_row)
-            .item(ipv6_row)
-            .item(default_bypass_row);
+            .item(self.target_switch(super::Field::AllowLan, allow_lan_row))
+            .item(self.target_switch(super::Field::Ipv6, ipv6_row))
+            .item(self.target_switch(super::Field::DefaultBypass, default_bypass_row));
 
         let bypass_list = ListSection::segmented("settings-network-bypass-list")
             .item(bypass_row)
@@ -1751,8 +1765,18 @@ impl SettingsView {
                 .flex_row()
                 .flex_wrap()
                 .gap(px(12.0))
-                .child(div().w(px(200.0)).max_w_full().child(mtu_field))
-                .child(div().flex_1().min_w(px(200.0)).child(interface_field)),
+                .child(
+                    div()
+                        .w(px(200.0))
+                        .max_w_full()
+                        .child(self.target(super::Field::Mtu, mtu_field)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .child(self.target(super::Field::TunInterface, interface_field)),
+                ),
         );
         if let Some(err) = self.network.tun_mtu_error.as_ref() {
             mtu_iface_content = mtu_iface_content
@@ -1786,8 +1810,18 @@ impl SettingsView {
                 .flex_row()
                 .flex_wrap()
                 .gap(px(12.0))
-                .child(div().flex_1().min_w(px(220.0)).child(dns_hijack_field))
-                .child(div().flex_1().min_w(px(220.0)).child(exclude_routes_field)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .child(self.target(super::Field::DnsHijack, dns_hijack_field)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .child(self.target(super::Field::ExcludeRoutes, exclude_routes_field)),
+                ),
             &tokens,
         );
 
@@ -1803,29 +1837,24 @@ impl SettingsView {
             &inputs.tun_include_interface,
             &tokens,
         );
-        let interfaces_row = setting_content_item(
-            "settings-tun-interfaces-row",
-            rust_i18n::t!("settings.tun.exclude_interface_label").into_owned(),
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(220.0))
-                        .child(exclude_interface_field),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(220.0))
-                        .child(include_interface_field),
-                ),
-            &tokens,
-        );
+        let interfaces_row =
+            setting_content_item(
+                "settings-tun-interfaces-row",
+                rust_i18n::t!("settings.tun.exclude_interface_label").into_owned(),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .child(div().flex_1().min_w(px(220.0)).child(
+                        self.target(super::Field::ExcludeInterface, exclude_interface_field),
+                    ))
+                    .child(div().flex_1().min_w(px(220.0)).child(
+                        self.target(super::Field::IncludeInterface, include_interface_field),
+                    )),
+                &tokens,
+            );
 
         let apply_view = cx.weak_entity();
         let tun_busy = self.network.tun_saving;
@@ -1918,12 +1947,12 @@ impl SettingsView {
             .item(setting_control_item(
                 "settings-tun-stack-row",
                 rust_i18n::t!("settings.tun.stack_label").into_owned(),
-                stack_selector,
+                self.target(super::Field::Stack, stack_selector),
                 &tokens,
             ))
-            .item(auto_route_row)
-            .item(strict_route_row)
-            .item(auto_disable_row)
+            .item(self.target_switch(super::Field::AutoRoute, auto_route_row))
+            .item(self.target_switch(super::Field::StrictRoute, strict_route_row))
+            .item(self.target_switch(super::Field::AutoDisableProxy, auto_disable_row))
             .item(mtu_iface_row)
             .item(routes_row)
             .item(interfaces_row)
@@ -2046,7 +2075,8 @@ impl SettingsView {
             });
         });
 
-        let mut section = ListSection::segmented("settings-service-list").item(service_mode_row);
+        let mut section = ListSection::segmented("settings-service-list")
+            .item(self.target_switch(super::Field::ServiceMode, service_mode_row));
 
         let mismatched_version = mismatched_service_version(
             runtime.service_version.as_deref(),
