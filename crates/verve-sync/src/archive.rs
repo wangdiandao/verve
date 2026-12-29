@@ -21,7 +21,7 @@ use crate::{BackupMeta, SyncError};
 mod automatic;
 pub use automatic::{LocalAutoBackup, create_local_auto_backup};
 mod preview;
-pub use preview::{PreparedRestore, RestoreChanges, recover_interrupted_restore};
+pub use preview::{PreparedRestore, RestoreChanges};
 
 /// Magic header prefix identifying Verve encrypted backup archives.
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"VRVB";
@@ -226,7 +226,7 @@ fn collect_syncable_files(manager: &ConfigManager) -> Result<BTreeMap<String, Ve
     Ok(files)
 }
 
-fn fingerprint_syncable_files(files: &BTreeMap<String, Vec<u8>>) -> String {
+pub(crate) fn fingerprint_syncable_files(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"verve-sync-fp-v1\0");
     hasher.update((files.len() as u64).to_be_bytes());
@@ -562,7 +562,7 @@ fn commit_with_safety_snapshot(
         profiles,
         overrides,
     } = plan;
-    let marker = manager.backups_dir().join(preview::JOURNAL);
+    let marker = manager.backups_dir().join(crate::safety_snapshot::JOURNAL);
     if marker.try_exists()? {
         return Err(SyncError::InvalidConfig(
             "pending restore requires recovery".into(),
@@ -579,11 +579,12 @@ fn commit_with_safety_snapshot(
         manager.save_syncable(&restored)?;
         Ok(())
     })
+    .map_err(SyncError::from)
     .and_then(|()| std::fs::remove_file(&marker).map_err(SyncError::from));
     if let Err(err) = commit {
         // Rollback within the file writer is best effort. Keep the marker until a complete
         // safety snapshot has been restored, even if storage is temporarily unavailable.
-        recover_interrupted_restore(manager)?;
+        crate::recover_interrupted_restore(manager)?;
         return Err(err);
     }
 
@@ -627,12 +628,37 @@ fn rollback_settings_file(path: &Path, previous: Option<&[u8]>) {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RestoreFailure {
+    #[error(transparent)]
+    Unchanged(#[from] SyncError),
+    #[error("restore failed and rollback could not be verified: {0}")]
+    Incomplete(SyncError),
+}
+
+impl From<RestoreFailure> for SyncError {
+    fn from(failure: RestoreFailure) -> Self {
+        match failure {
+            RestoreFailure::Unchanged(err) => err,
+            RestoreFailure::Incomplete(_) => Self::Backend(failure.to_string()),
+        }
+    }
+}
+
+fn snapshot_settings(path: &Path) -> Result<Option<Vec<u8>>, SyncError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(crate) fn apply_restore_files_and_commit<F>(
     manager: &ConfigManager,
     profiles: &BTreeMap<String, Vec<u8>>,
     overrides: &BTreeMap<String, Vec<u8>>,
     commit_settings: F,
-) -> Result<(), SyncError>
+) -> Result<(), RestoreFailure>
 where
     F: FnOnce() -> Result<(), SyncError>,
 {
@@ -651,7 +677,7 @@ fn apply_restore_files_with_pruner<F, P>(
     overrides: &BTreeMap<String, Vec<u8>>,
     commit_settings: F,
     mut pruner: P,
-) -> Result<(), SyncError>
+) -> Result<(), RestoreFailure>
 where
     F: FnOnce() -> Result<(), SyncError>,
     P: FnMut(&Path, &BTreeSet<String>) -> Result<(), SyncError>,
@@ -661,11 +687,7 @@ where
     let settings_path = manager.settings_path();
     let prev_profiles = snapshot_regular_files(&profiles_dir)?;
     let prev_overrides = snapshot_regular_files(&overrides_dir)?;
-    let prev_settings = match std::fs::read(&settings_path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(SyncError::Io(err)),
-    };
+    let prev_settings = snapshot_settings(&settings_path)?;
 
     let stage_commit_and_prune = || -> Result<(), SyncError> {
         for (file_name, bytes) in profiles {
@@ -691,7 +713,13 @@ where
         rollback_settings_file(&settings_path, prev_settings.as_deref());
         rollback_directory_files(&profiles_dir, &prev_profiles);
         rollback_directory_files(&overrides_dir, &prev_overrides);
-        return Err(err);
+        if snapshot_settings(&settings_path).is_ok_and(|bytes| bytes == prev_settings)
+            && snapshot_regular_files(&profiles_dir).is_ok_and(|files| files == prev_profiles)
+            && snapshot_regular_files(&overrides_dir).is_ok_and(|files| files == prev_overrides)
+        {
+            return Err(RestoreFailure::Unchanged(err));
+        }
+        return Err(RestoreFailure::Incomplete(err));
     }
 
     Ok(())
