@@ -1,5 +1,6 @@
 //! Proxy topology, selection persistence, non-blocking delay testing, and external providers.
 
+mod target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use verve_kernel::{
 use crate::commands::{BatchDelayResults, ProviderBatchUpdateReport, ProxyCommand};
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs, send_reply};
 use crate::error::CoreError;
-use crate::snapshot::{RuleProviderBatchProgress, RuleProviderUpdateState};
+use crate::snapshot::{RuleProviderBatchProgress, RuleProviderUpdateState, is_builtin_proxy_name};
 
 /// Maximum number of concurrent `update_provider` calls during `UpdateAllProviders`.
 pub(crate) const MAX_PROVIDER_UPDATE_CONCURRENCY: usize = 4;
@@ -58,6 +59,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ProxyCommand::UnfixProxy { group, reply } => {
                 let res = self.handle_unfix_proxy(&group).await;
                 send_reply("unfix_proxy", reply, res);
+            }
+            ProxyCommand::ProbeTarget {
+                node,
+                target,
+                timeout,
+                reply,
+            } => {
+                self.spawn_target_probe(node, target, timeout, reply);
             }
             ProxyCommand::TestDelay {
                 node,
@@ -851,6 +860,8 @@ pub(crate) struct DelayTests {
     generation_token: CancellationToken,
     /// Global concurrency cap shared across overlapping delay batches.
     semaphore: Arc<Semaphore>,
+    /// Allow at most one explicit target probe, also subject to the shared budget.
+    target_slot: Arc<Semaphore>,
     /// Nodes of each live batch whose results have not arrived yet.
     pending: BTreeMap<u64, BTreeSet<String>>,
     /// Highest batch sequence id started for each node in the current generation, ensuring older
@@ -866,6 +877,7 @@ impl DelayTests {
             next_id: 0,
             shutdown_token,
             generation_token,
+            target_slot: Arc::new(Semaphore::new(1)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DELAY_TESTS)),
             pending: BTreeMap::new(),
             latest_node_batch: HashMap::new(),
@@ -1517,13 +1529,6 @@ pub(super) fn backfill_dialer_proxies(
             }
         }
     }
-}
-
-fn is_builtin_proxy_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    )
 }
 
 #[cfg(test)]

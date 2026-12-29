@@ -8,6 +8,9 @@
 //!   import with CVR headers, `--allow-sha256` service installation, `spawn_or_idle` dynamic binary
 //!   path updates, and boot auto-start / `bootstrap_runtime`.
 
+#[path = "reliability_hardening/target_probe.rs"]
+mod target_probe;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::TcpListener;

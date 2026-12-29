@@ -28,8 +28,9 @@ pub use client_import::{
 pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
     ConnectionSelection, DisconnectReport, KernelCommand, MaintenanceCommand,
-    OverrideCompileReport, OverrideTarget, ProfileCommand, ProviderBatchUpdateReport, ProxyCommand,
-    QuickRuleAction, ServiceControlAction, SettingsCommand,
+    OverrideCompileReport, OverrideTarget, ProbeTarget, ProfileCommand, ProviderBatchUpdateReport,
+    ProxyCommand, QuickRuleAction, ServiceControlAction, SettingsCommand, TargetProbeOutcome,
+    TargetProbeReport,
 };
 pub use connection_stats::{
     ConnectionAggregator, ConnectionStatsSnapshot, MAX_DOMAIN_BUCKETS, MAX_PROCESS_BUCKETS,
@@ -71,10 +72,11 @@ pub use service_ipc::{
 };
 pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ExitIpState, KernelExitKind,
-    KernelRecoveryState, KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice,
-    RecoveryAction, Revision, RuleProviderBatchProgress, RuleProviderUpdateState, RuntimeFault,
-    RuntimeFaultCode, RuntimeSlice, ServiceBusyAction, ServiceDriftReason, ServiceStatus,
-    SettingsSlice, SnapshotStore, TelemetrySlice, WebDavSyncOutcome, WebDavSyncStatus,
+    KernelRecoveryState, KernelTransitionState, ProbeRoute, ProfileRefreshFailure, ProfilesSlice,
+    ProxiesSlice, RecoveryAction, Revision, RuleProviderBatchProgress, RuleProviderUpdateState,
+    RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction, ServiceDriftReason,
+    ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice, WebDavSyncOutcome,
+    WebDavSyncStatus,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,
