@@ -98,7 +98,7 @@ pub use terminal_proxy::{
 };
 pub use updater::{
     DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, DEFAULT_GITHUB_REPO_URL,
-    GitHubReleaseAsset, GitHubUpdateChecker, MAX_INSTALLER_DOWNLOAD_BYTES,
+    GitHubReleaseAsset, GitHubUpdateChecker, InstallerReceipt, MAX_INSTALLER_DOWNLOAD_BYTES,
     RecordingUpdateInstaller, ReqwestUpdateDownloader, StaticUpdateChecker, StaticUpdateDownloader,
     UpdateAsset, UpdateCheckResult, UpdateChecker, UpdateDownloadProgressFn, UpdateDownloader,
     UpdateInstaller, UpdateProgress, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,

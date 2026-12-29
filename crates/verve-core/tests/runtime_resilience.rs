@@ -1296,6 +1296,31 @@ async fn portable_update_keeps_release_link_without_downloading_or_stopping() {
 }
 
 #[tokio::test]
+async fn changed_installer_is_rejected_before_kernel_or_system_proxy_handoff() {
+    let (mut h, installer) = running_update_fixture(false).await;
+    let original = h.handle.snapshot().runtime.kernel_pid;
+    let bus = h.handle.bus();
+    bus.check_for_updates().await.unwrap();
+    let path = bus.download_update().await.unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let error = bus.install_update().await.unwrap_err();
+    assert!(error.to_string().contains("SHA-256"));
+    assert!(matches!(
+        h.handle.snapshot().runtime.update.stage,
+        verve_core::UpdateStage::Failed { .. }
+    ));
+    assert!(installer.launched_paths().is_empty());
+    assert_eq!(h.handle.snapshot().runtime.kernel_pid, original);
+    assert!(h.sysproxy.snapshot().enable);
+    bus.download_update().await.unwrap();
+    bus.install_update().await.unwrap();
+    assert_eq!(installer.launched_paths(), vec![path]);
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_update_installer_does_not_interrupt_running_service() {
     let (mut h, installer) = running_update_fixture(false).await;
     let original = h.handle.snapshot().runtime.kernel_pid;
