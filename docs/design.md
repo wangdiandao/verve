@@ -239,6 +239,10 @@ Expand Routing changes in the import preview to compare each selected cached pro
 
 The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references. Eligible compositions show their ID and group and rule counts. Each starts off and requires all its sources to be selected.
 
+### Network check
+
+Open Settings → Data & Maintenance → Diagnostics → Network check. Enter an HTTP(S) URL and press Enter or click Test. The sheet shows DNS, TCP, TLS and HTTP timings in order and distinguishes skipped stages, failures and timeouts. Cancel an active request or edit the URL to clear the results. Closing the sheet drops the input and request. The system route can traverse TUN and works with a stopped kernel.
+
 ### Takeover diagnostics
 
 The sanitized diagnostic summary pairs requested and observed states for System Proxy and TUN. Status badges distinguish pending verification, repair, a stopped kernel and a mismatch. Opening diagnostics reads the latest observation without applying network settings.

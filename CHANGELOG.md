@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Open Network check from Settings to run, cancel and retry system route diagnostics.
 - Diagnose HTTP(S) targets through the system network route with per-stage timings in the core API.
 - Inspect live selections and dialer chains in proxy group details.
 - Run and cancel one-off tests in group details and review latency, node, origin and test time together.

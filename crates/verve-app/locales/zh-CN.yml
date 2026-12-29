@@ -1358,6 +1358,14 @@ settings:
       open_logs_dir: "打开日志目录"
       open_runtime_dir: "打开运行目录"
       open_dir_error: "打开目录失败：%{error}"
+    network_check:
+      title: "网络检测"
+      sheet: "系统路径检测"
+      address: "目标地址"
+      dns: "域名解析"
+      skipped: "跳过"
+      failed: "失败"
+      timeout: "超时"
     diagnostics:
       title: "诊断信息"
       preview_btn: "预览脱敏诊断"
