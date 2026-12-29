@@ -88,6 +88,11 @@ pub(crate) struct FetchOutcome {
     pub(crate) diagnostics: Option<FetchDiagnostics>,
 }
 
+pub(crate) enum RefreshTrigger {
+    Scheduled,
+    Explicit,
+}
+
 impl FetchOutcome {
     pub(super) fn cancelled() -> Self {
         Self {
@@ -468,7 +473,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 Err(err) => send_reply("import_deep_link", reply, Err(err)),
             },
             ProfileCommand::RefreshProfile { profile_id, reply } => {
-                self.spawn_refresh_profile(profile_id, reply);
+                self.spawn_refresh_profile(profile_id, reply, RefreshTrigger::Explicit);
             }
             ProfileCommand::RefreshAllProfiles { reply } => {
                 self.spawn_refresh_all_profiles(reply);
@@ -657,7 +662,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .collect();
 
         for profile_id in due_ids {
-            self.spawn_refresh_profile(profile_id, None);
+            self.spawn_refresh_profile(profile_id, None, RefreshTrigger::Scheduled);
         }
     }
 
@@ -915,6 +920,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         profile_id: String,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
+        trigger: RefreshTrigger,
     ) {
         if self.in_flight_profile_refreshes.contains_key(&profile_id) {
             send_reply(
@@ -966,6 +972,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 } => res,
             };
             let _ = tx.send(InternalEvent::RefreshProfile {
+                trigger,
                 profile_id,
                 generation,
                 requested_url: url,
@@ -1144,7 +1151,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
         generation: u64,
         requested_url: &str,
-        outcome: FetchOutcome,
+        mut outcome: FetchOutcome,
+        trigger: RefreshTrigger,
     ) -> Result<ProfileEntry, CoreError> {
         let is_current = self
             .in_flight_profile_refreshes
@@ -1178,6 +1186,25 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             )));
         }
 
+        if matches!(trigger, RefreshTrigger::Scheduled)
+            && let Ok(details) = &outcome.result
+            && !details.not_modified
+        {
+            match self.pause_for_inbound_review(profile_id, &details.subscription.raw_yaml) {
+                Ok(Some(profile)) => {
+                    self.snapshots.publish_profiles(|profiles| {
+                        profiles.refreshing_profile_ids.remove(profile_id);
+                        profiles.refresh_failures.remove(profile_id);
+                        profiles
+                            .paused_subscription_ids
+                            .insert(profile_id.to_owned());
+                    });
+                    return Ok(profile);
+                }
+                Ok(None) => {}
+                Err(error) => outcome.result = Err(error),
+            }
+        }
         self.finish_refresh(profile_id, requested_url, outcome, None)
             .await
     }
@@ -1438,7 +1465,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let mut summary = BatchRefreshResult::default();
         for (id, generation, requested_url, outcome) in results {
             match self
-                .commit_refreshed_profile(&id, generation, &requested_url, outcome)
+                .commit_refreshed_profile(
+                    &id,
+                    generation,
+                    &requested_url,
+                    outcome,
+                    RefreshTrigger::Explicit,
+                )
                 .await
             {
                 Ok(_) => summary.updated.push(id),

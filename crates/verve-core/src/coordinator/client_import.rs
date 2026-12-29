@@ -269,7 +269,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         for id in &needs_refresh {
-            self.spawn_refresh_profile(id.clone(), None);
+            self.spawn_refresh_profile(id.clone(), None, super::profiles::RefreshTrigger::Explicit);
         }
         report.refreshing_profile_ids = needs_refresh;
 

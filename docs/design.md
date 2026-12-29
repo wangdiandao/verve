@@ -267,6 +267,7 @@ A remote profile’s details sheet shows the requested inbound counts and an **A
 
 ### Subscription version history
 
+New or changed unapproved inbounds pause scheduled updates on the profile card. Preview the pending permissions before refreshing manually to resume scheduling.
 The remote profile menu opens a version history sheet ordered newest first. Each revision shows its local date, time and size. Confirm the selected timestamp before restoring. A status chip identifies suspended scheduling. The existing profile refresh action resumes updates.
 
 ### Local backup controls

@@ -62,6 +62,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Fixed
 
+- Pause scheduled updates before replacing a subscription with new or changed unapproved listeners or tunnels.
 - Reject static proxy dialer loops before replacing the active configuration.
 - Read FlClash SQLite profiles and rules with text sort keys, restore hyphenated rule names and identify the source dependencies of custom profiles during import.
 - Disconnecting a connection now preserves the hyphens in its Mihomo ID so the kernel closes the requested connection.

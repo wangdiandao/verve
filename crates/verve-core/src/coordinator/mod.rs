@@ -134,6 +134,7 @@ pub(super) enum InternalEvent {
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     },
     RefreshProfile {
+        trigger: profiles::RefreshTrigger,
         profile_id: String,
         generation: u64,
         requested_url: String,
@@ -1012,6 +1013,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("import_remote_profile", reply, res);
             }
             InternalEvent::RefreshProfile {
+                trigger,
                 profile_id,
                 generation,
                 requested_url,
@@ -1019,7 +1021,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 reply,
             } => {
                 let res = self
-                    .commit_refreshed_profile(&profile_id, generation, &requested_url, outcome)
+                    .commit_refreshed_profile(
+                        &profile_id,
+                        generation,
+                        &requested_url,
+                        outcome,
+                        trigger,
+                    )
                     .await;
                 send_reply("refresh_profile", reply, res);
             }

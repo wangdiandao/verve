@@ -79,6 +79,41 @@ pub(super) fn policy_for_profile(
 }
 
 impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Unchanged declarations can remain deliberately disabled across updates.
+    pub(super) fn pause_for_inbound_review(
+        &self,
+        id: &str,
+        raw: &str,
+    ) -> Result<Option<ProfileEntry>, CoreError> {
+        let Some(scope) = InboundScope::inspect(raw)? else {
+            return Ok(None);
+        };
+        let profile = self
+            .syncable
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| CoreError::ProfileNotFound(id.into()))?;
+        let ProfileSource::Remote { url, .. } = &profile.source else {
+            return Ok(None);
+        };
+        if matches!(self.inbound_policy(profile)?, InboundPolicy::Remote { approved: Some(digest) } if digest == scope.digest)
+        {
+            return Ok(None);
+        }
+        match self.config_manager.read_profile_yaml(&profile.file_name) {
+            Ok(previous) if InboundScope::inspect(&previous)?.as_ref() == Some(&scope) => {
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(verve_config::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        self.state_store
+            .pause_subscription(id, &url_sha256_hex(url))?;
+        Ok(Some(profile.clone()))
+    }
+
     pub(super) fn inbound_policy(
         &self,
         profile: &ProfileEntry,
