@@ -1,5 +1,7 @@
 //! Live read-only group inspector using the proxies view's existing snapshots.
 
+mod chain;
+use chain::Kind;
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
@@ -78,15 +80,10 @@ fn row(label: impl Into<String>, value: impl Into<String>) -> SegmentedRow {
 }
 
 fn route(group: &ProxyGroup, close_connections: bool) -> SegmentedGroup {
-    let mut rows = SegmentedGroup::new()
-        .row(row(
-            rust_i18n::t!("proxies.details.strategy"),
-            localized_group_kind(&group.kind),
-        ))
-        .row(row(
-            rust_i18n::t!("proxies.details.selection"),
-            group.now.as_deref().unwrap_or("—"),
-        ));
+    let mut rows = SegmentedGroup::new().row(row(
+        rust_i18n::t!("proxies.details.strategy"),
+        localized_group_kind(&group.kind),
+    ));
     if is_group_fixed(group) || is_group_pinnable(&group.kind) {
         let pin = group
             .fixed
@@ -107,14 +104,29 @@ fn route(group: &ProxyGroup, close_connections: bool) -> SegmentedGroup {
     rows
 }
 
+fn chain_rows(group: &ProxyGroup, proxies: &ProxiesSlice) -> SegmentedGroup {
+    let mut rows = SegmentedGroup::new();
+    for (index, (kind, name)) in chain::trace(group, proxies).into_iter().enumerate() {
+        let (label, id) = match kind {
+            Kind::Group => (rust_i18n::t!("proxies.details.group"), "chain-group"),
+            Kind::Node => (rust_i18n::t!("proxies.details.node"), "chain-node"),
+            Kind::Dialer => (rust_i18n::t!("proxies.details.relay"), "chain-relay"),
+            Kind::Builtin => (rust_i18n::t!("proxies.details.builtin"), "chain-builtin"),
+            Kind::Unselected => (rust_i18n::t!("proxies.details.empty"), "chain-empty"),
+            Kind::Missing => (rust_i18n::t!("proxies.details.missing"), "chain-missing"),
+            Kind::Cycle => (rust_i18n::t!("proxies.details.cycle"), "chain-cycle"),
+            Kind::Limit => (rust_i18n::t!("proxies.details.limit"), "chain-limit"),
+        };
+        rows = rows.row(row(format!("{:02}  {label}", index + 1), name).id((id, index)));
+    }
+    rows
+}
+
 fn last_test(group: &ProxyGroup, proxies: &ProxiesSlice) -> Option<SegmentedGroup> {
     let selection = group.now.as_deref()?;
     let leaf = resolve_group_leaf(selection, &proxies.groups)?;
     let node = proxies.nodes.get(leaf)?;
     let mut rows = SegmentedGroup::new();
-    if selection != leaf {
-        rows = rows.row(row(rust_i18n::t!("proxies.details.node"), leaf));
-    }
     let status = match node.effective_delay_state() {
         ProxyDelayState::Measured { delay_ms } => format!("{delay_ms} ms"),
         ProxyDelayState::Timeout => rust_i18n::t!("proxies.delay.timeout").into_owned(),
@@ -142,7 +154,9 @@ impl Render for GroupDetails {
             let fallback = resolve_delay_test_url(&settings.default_delay_test_url);
             let target = delay_probe_origin(group.effective_test_url(&fallback))
                 .unwrap_or_else(|| "—".into());
-            body = body.child(route(group, settings.auto_close_connections));
+            body = body
+                .child(route(group, settings.auto_close_connections))
+                .child(chain_rows(group, proxies));
             if let Some(test) = last_test(group, proxies) {
                 body = body.child(test);
             }

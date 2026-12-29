@@ -1002,6 +1002,8 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         group.fixed = Some("hk-01".into());
         group.now = Some("hk-01".into());
         group.test_url = Some("https://user:pass@probe.example.org/private?token=hidden".into());
+        p.nodes.get_mut("hk-01").unwrap().dialer_proxy = Some("jp-01".into());
+        p.nodes.get_mut("jp-01").unwrap().dialer_proxy = Some("Auto".into());
         p.nodes.get_mut("hk-01").unwrap().delay_tested_at_unix_secs = Some(1_700_000_000);
     });
     wait_until(cx, Duration::from_secs(2), "pinned group updated", |cx| {
@@ -1016,6 +1018,12 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     });
     cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &("chain-relay", 1usize).into()).is_some()
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &("chain-cycle", 2usize).into()).is_some()
+        );
         view.update(cx, |v, cx| v.open_group_details("removed", window, cx));
         let _ = window.draw(cx);
     })
