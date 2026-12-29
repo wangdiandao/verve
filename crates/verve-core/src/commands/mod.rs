@@ -20,7 +20,9 @@ pub use activity::{ActivityCommand, ConnectionSelection, DisconnectReport};
 pub use kernel::KernelCommand;
 pub use maintenance::MaintenanceCommand;
 pub use profiles::{ProfileCommand, QuickRuleAction};
-pub use proxies::{ProviderBatchUpdateReport, ProxyCommand};
+pub use proxies::{
+    ProbeTarget, ProviderBatchUpdateReport, ProxyCommand, TargetProbeOutcome, TargetProbeReport,
+};
 pub use settings::SettingsCommand;
 
 /// Filesystem paths for Verve's managed application directories.

@@ -10,6 +10,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - View local traffic history and control recording from the Activity connections dock.
 
+- Check a custom HTTP(S) target through one proxy node without changing the default test URL.
 - Record local hourly and daily traffic totals on request, with pause and clear controls.
 - Preview and export hourly or daily traffic totals and recording gaps as CSV.
 - Manage process and domain recording separately in Activity and browse observed traffic by hour or day.

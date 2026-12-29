@@ -1021,6 +1021,56 @@ pub struct ProxiesSlice {
     pub delay_testing: BTreeSet<String>,
 }
 
+pub(crate) fn is_builtin_proxy_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+/// Ordered routing dependencies of a node, independent of latency and health updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRoute(Vec<(String, Option<String>)>);
+
+impl ProxiesSlice {
+    /// Resolves a concrete node and its dialers, rejecting cycles and unknown selections.
+    pub fn probe_route(&self, node: &str) -> Option<ProbeRoute> {
+        let mut path = Vec::new();
+        let mut current = node;
+        for _ in 0..32 {
+            if current.trim().is_empty() || path.iter().any(|(name, _)| name == current) {
+                return None;
+            }
+            if is_builtin_proxy_name(current) {
+                if path.is_empty() {
+                    return None;
+                }
+                path.push((current.to_owned(), None));
+                return Some(ProbeRoute(path));
+            }
+            if let Some(group) = self.groups.iter().find(|g| g.name == current) {
+                if path.is_empty() {
+                    return None;
+                }
+                path.push((current.to_owned(), None));
+                current = group.now.as_deref()?;
+            } else {
+                let proxy = self.nodes.get(current)?;
+                path.push((current.to_owned(), Some(proxy.protocol.clone())));
+                match proxy
+                    .dialer_proxy
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    Some(next) => current = next,
+                    None => return Some(ProbeRoute(path)),
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Last failed remote subscription refresh attempt for one profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileRefreshFailure {

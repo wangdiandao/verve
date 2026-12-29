@@ -34,6 +34,79 @@ impl ProviderBatchUpdateReport {
     }
 }
 
+/// Outcome of one explicit probe, independent of the regular latency cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetProbeOutcome {
+    /// The kernel measured the target through the selected node.
+    Measured {
+        /// Round-trip time in milliseconds.
+        delay_ms: u16,
+    },
+    /// The kernel or caller deadline expired.
+    Timeout,
+    /// A transport or kernel error occurred. Raw error text may contain the URL.
+    Failed,
+    /// Another probe holds the diagnostic slot or all latency slots are occupied.
+    Busy,
+    /// The kernel is stopped or the requested node is not a known leaf.
+    Unavailable,
+    /// The original kernel, profile or node went away during the request.
+    Stale,
+}
+
+/// Ephemeral reply to a custom target probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetProbeReport {
+    /// Node requested by the caller.
+    pub node: String,
+    /// HTTP(S) origin without credentials, path, query or fragment.
+    pub origin: String,
+    /// Unix time when the result was determined.
+    pub tested_at_unix_secs: i64,
+    /// Result of this single attempt.
+    pub outcome: TargetProbeOutcome,
+}
+
+/// HTTP(S) target whose path and query stay private in command diagnostics.
+pub struct ProbeTarget(pub(crate) reqwest::Url);
+
+impl std::fmt::Debug for ProbeTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProbeTarget(<redacted>)")
+    }
+}
+
+impl ProbeTarget {
+    /// Validates an explicit URL before it enters the command queue.
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let invalid = || CoreError::InvalidInput("invalid HTTP(S) probe target".into());
+        let raw = raw.trim();
+        if raw.len() > 2048
+            || raw.contains(['\\', '#'])
+            || raw.contains(char::is_whitespace)
+            || raw.contains(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let (_, rest) = raw.split_once("://").ok_or_else(invalid)?;
+        let authority = rest.split(['/', '?']).next().ok_or_else(invalid)?;
+        if authority.is_empty() || authority.contains('@') {
+            return Err(invalid());
+        }
+        let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port() == Some(0)
+            || url.as_str().len() > 2048
+        {
+            return Err(invalid());
+        }
+        Ok(Self(url))
+    }
+}
+
 /// Proxy selection, delay probing, and provider commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProxyCommand {
@@ -57,6 +130,17 @@ pub enum ProxyCommand {
         group: String,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Checks an explicit target without publishing a latency measurement.
+    ProbeTarget {
+        /// Leaf proxy name.
+        node: String,
+        /// Validated URL for this attempt.
+        target: ProbeTarget,
+        /// Caller deadline, bounded by the maximum latency timeout.
+        timeout: Duration,
+        /// Dropping the receiver cancels the request.
+        reply: oneshot::Sender<Result<TargetProbeReport, CoreError>>,
     },
     /// Tests round-trip latency of a proxy node, caches it in SQLite, and updates `ProxiesSlice`.
     TestDelay {
@@ -124,6 +208,27 @@ pub enum ProxyCommand {
 }
 
 impl CommandBus {
+    /// Checks a user-specified HTTP(S) target through a leaf proxy without changing
+    /// Verve's regular delay cache. Mihomo may retain its own probe history.
+    /// Invalid targets return [`CoreError::InvalidInput`]. Dropping the future cancels the request.
+    pub async fn probe_target(
+        &self,
+        node: impl Into<String>,
+        url: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<TargetProbeReport, CoreError> {
+        let target = ProbeTarget::parse(&url.into())?;
+        self.call(|reply| {
+            AppCommand::Proxy(ProxyCommand::ProbeTarget {
+                node: node.into(),
+                target,
+                timeout,
+                reply,
+            })
+        })
+        .await
+    }
+
     /// Refreshes proxy group and node topology from the kernel.
     pub async fn refresh_proxies(&self) -> Result<ProxyTopology, CoreError> {
         self.call(|reply| AppCommand::Proxy(ProxyCommand::RefreshProxies { reply: Some(reply) }))
