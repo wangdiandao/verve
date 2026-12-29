@@ -558,6 +558,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_resolve_override_file_path(&target);
                 send_reply("resolve_override_file_path", reply, res);
             }
+            ProfileCommand::ChangeQuickRule { id, change, reply } => {
+                let result = self.handle_change_quick_rule(&id, change).await;
+                send_reply("change_quick_rule", reply, result);
+            }
             ProfileCommand::EditQuickRule {
                 profile_id,
                 rule,

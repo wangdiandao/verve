@@ -54,9 +54,10 @@ fn seed_source_manager(dir: &std::path::Path) -> ConfigManager {
         quick_rules: vec![
             "DOMAIN-SUFFIX,example.com,DIRECT".into(),
             verve_config::QuickRule {
-                rule: "DOMAIN,paused.example,REJECT".into(),
+                note: "work route".into(),
                 profile_id: Some("work".into()),
                 enabled: false,
+                ..verve_config::QuickRule::from("DOMAIN,paused.example,REJECT")
             },
         ],
         theme_mode: "dark".into(),
@@ -201,6 +202,11 @@ fn file_export_and_restore_helpers_work_atomically() {
     let restored = restore_encrypted_archive_from_file(&dst, "s3cr3t!", &export_path)
         .expect("restore from file");
     assert_eq!(restored.mixed_port, 17897);
+    assert_eq!(
+        restored.quick_rules,
+        src.load_syncable().unwrap().quick_rules
+    );
+    assert_eq!(restored.quick_rules[1].note, "work route");
     assert_eq!(dst.load_syncable().unwrap(), restored);
 }
 

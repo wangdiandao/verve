@@ -31,8 +31,8 @@ pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
     ConnectionSelection, DisconnectReport, KernelCommand, MaintenanceCommand,
     OverrideCompileReport, OverrideTarget, ProbeTarget, ProfileCommand, ProviderBatchUpdateReport,
-    ProxyCommand, QuickRuleAction, ServiceControlAction, SettingsCommand, TargetProbeOutcome,
-    TargetProbeReport,
+    ProxyCommand, QuickRuleAction, QuickRuleChange, ServiceControlAction, SettingsCommand,
+    TargetProbeOutcome, TargetProbeReport,
 };
 pub use connection_stats::{
     ConnectionAggregator, ConnectionStatsSnapshot, MAX_DOMAIN_BUCKETS, MAX_PROCESS_BUCKETS,

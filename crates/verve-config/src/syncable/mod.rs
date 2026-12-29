@@ -395,6 +395,9 @@ impl SyncableConfig {
     /// subscription URLs replaced by [`REDACTED_PLACEHOLDER`].
     pub fn sanitized(&self) -> Self {
         let mut copy = self.clone();
+        for entry in &mut copy.quick_rules {
+            entry.note.clear();
+        }
         copy.external_controller = self.external_controller.sanitized();
         copy.dns = self.dns.sanitized();
         copy.default_delay_test_url =
@@ -501,6 +504,7 @@ impl SyncableConfig {
         }
 
         let mut normalized_quick_rules = Vec::with_capacity(self.quick_rules.len());
+        let mut rule_ids = HashSet::new();
         let mut seen_rules = HashSet::new();
         for entry in &self.quick_rules {
             if let Some(id) = &entry.profile_id
@@ -514,10 +518,12 @@ impl SyncableConfig {
             }
             let rule = QuickRule::normalize(&entry.rule)?;
             if seen_rules.insert((entry.profile_id.as_deref(), rule.to_ascii_lowercase())) {
-                normalized_quick_rules.push(QuickRule {
+                let mut entry = QuickRule {
                     rule,
                     ..entry.clone()
-                });
+                };
+                entry.normalize_metadata(&mut rule_ids)?;
+                normalized_quick_rules.push(entry);
             }
         }
         self.quick_rules = normalized_quick_rules;

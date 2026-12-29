@@ -784,10 +784,25 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     bus.edit_quick_rule(local.clone(), second.into(), Add)
         .await
         .unwrap();
-    bus.edit_quick_rule(local.clone(), first.into(), MoveUp)
+    use verve_core::QuickRuleChange::{Action, Note};
+    let first_id = handle
+        .snapshot()
+        .settings
+        .syncable
+        .quick_rules
+        .iter()
+        .find(|entry| entry.rule == first)
+        .unwrap()
+        .id
+        .clone();
+    bus.change_quick_rule(first_id.clone(), Note("  private note  ".into()))
+        .await
+        .unwrap();
+    bus.change_quick_rule(first_id.clone(), Action(MoveUp))
         .await
         .unwrap();
     let yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(!yaml.contains("private note"));
     assert!(yaml.find(first).unwrap() < yaml.find(second).unwrap());
     assert!(yaml.find(second).unwrap() < yaml.find(global).unwrap());
     bus.edit_quick_rule(local.clone(), first.into(), SetEnabled(false))
@@ -837,6 +852,21 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     std::fs::rename(&settings_path, &backup).unwrap();
     std::fs::create_dir(&settings_path).unwrap();
     assert!(
+        bus.change_quick_rule(first_id.clone(), Note("discard".into()))
+            .await
+            .is_err()
+    );
+    let snapshot = handle.snapshot();
+    let paused = snapshot
+        .settings
+        .syncable
+        .quick_rules
+        .iter()
+        .find(|entry| entry.id == first_id)
+        .unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.note, "private note");
+    assert!(
         bus.edit_quick_rule(local.clone(), second.into(), Remove)
             .await
             .is_err()
@@ -866,6 +896,24 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     bus.delete_profile("p1").await.unwrap();
     assert_eq!(handle.snapshot().settings.syncable.quick_rules.len(), 1);
     assert!(bus.edit_quick_rule(local, first.into(), Add).await.is_err());
+    let old = handle.snapshot().settings.syncable.quick_rules[0]
+        .id
+        .clone();
+    bus.change_quick_rule(old.clone(), Action(Remove))
+        .await
+        .unwrap();
+    bus.add_quick_rule(global).await.unwrap();
+    assert!(
+        bus.change_quick_rule(old.clone(), Note("stale".into()))
+            .await
+            .is_err()
+    );
+    assert!(bus.change_quick_rule(old, Action(Remove)).await.is_err());
+    assert!(
+        handle.snapshot().settings.syncable.quick_rules[0]
+            .note
+            .is_empty()
+    );
 
     handle.shutdown().await.unwrap();
 }
