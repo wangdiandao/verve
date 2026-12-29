@@ -162,11 +162,11 @@ impl UpdateStage {
 pub struct UpdateRuntimeState {
     /// Current updater lifecycle stage.
     pub stage: UpdateStage,
-    /// Most recent release check payload, if any check has succeeded.
+    /// Selected release, pinned while its installer is downloading, ready or installing.
     pub latest: Option<UpdateCheckResult>,
     /// Unix timestamp (seconds) of the last completed check attempt.
     pub last_checked_unix_secs: Option<i64>,
-    /// `true` when the latest check was triggered automatically on startup rather than manually.
+    /// `true` when the displayed update was triggered automatically.
     pub triggered_automatically: bool,
 }
 

@@ -1700,13 +1700,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         self.update_check_in_flight = true;
         self.snapshots.publish_runtime(|runtime| {
-            // Never clobber an active download, verification, or ready-to-install prompt with `Checking`.
-            let preserve_stage = runtime.update.stage.is_busy()
-                || matches!(runtime.update.stage, UpdateStage::ReadyToInstall { .. });
-            if !preserve_stage {
+            if !runtime.update.stage.is_busy() {
                 runtime.update.stage = UpdateStage::Checking;
             }
-            runtime.update.triggered_automatically = automatic;
         });
 
         let portable = self.config.portable_mode;
