@@ -1334,6 +1334,30 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         },
     );
 
+    let note_button = cx
+        .update_window(window, |_, window, cx| {
+            let _ = window.draw(cx);
+            let id = &store.read(cx).settings().syncable.quick_rules[0].id;
+            let key = gpui::SharedString::from(format!("quick-rule-note-{id}"));
+            gpui_base::test_support::find(window, &[], &key.into())
+                .expect("note button")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+    {
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.simulate_click(note_button, gpui::Modifiers::default());
+        visual.simulate_input("office");
+        visual.simulate_keystrokes("enter");
+    }
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "note saved from the visible row",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.quick_rules[0].note == "office"),
+    );
+
     // Drain added toast
     let mut saw_added_toast = false;
     while let Ok(toast) = toast_rx.try_recv() {
@@ -1409,7 +1433,9 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
                             .syncable
                             .quick_rules
                             .first()
-                            .is_some_and(|r| r.rule == domain && r.enabled == enabled)
+                            .is_some_and(|r| {
+                                r.rule == domain && r.enabled == enabled && r.note == "office"
+                            })
                 })
             },
         );

@@ -239,6 +239,10 @@ Expand Routing changes in the import preview to compare each selected cached pro
 
 The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references. Eligible compositions show their ID and group and rule counts. Each starts off and requires all its sources to be selected.
 
+### Quick rule notes
+
+Open Activity → Rules → Quick rules and select the edit button on a rule. Enter a single-line note and press Enter or Save. Saving an empty field clears the note. Cancel or change scope to discard the draft. Notes move with their rules and remain editable while disabled. Failed saves preserve the draft. Reordering, toggling, deleting and editing notes target the rule ID.
+
 ### Network check
 
 Open Settings → Data & Maintenance → Diagnostics → Network check. Enter an HTTP(S) URL and press Enter or click Test. The sheet shows DNS, TCP, TLS and HTTP timings in order and distinguishes skipped stages, failures and timeouts. Cancel an active request or edit the URL to clear the results. Closing the sheet drops the input and request. The system route can traverse TUN and works with a stopped kernel.
