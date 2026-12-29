@@ -461,6 +461,35 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
+    pub(super) async fn handle_change_quick_rule(
+        &mut self,
+        id: &str,
+        change: crate::QuickRuleChange,
+    ) -> Result<(), CoreError> {
+        let Some(index) = self
+            .syncable
+            .quick_rules
+            .iter()
+            .position(|entry| entry.id == id)
+        else {
+            return Err(CoreError::InvalidInput(
+                "quick rule no longer exists".into(),
+            ));
+        };
+        match change {
+            crate::QuickRuleChange::Action(action) => {
+                let entry = &self.syncable.quick_rules[index];
+                self.handle_edit_quick_rule(entry.profile_id.clone(), entry.rule.clone(), action)
+                    .await
+            }
+            crate::QuickRuleChange::Note(note) => {
+                let mut next = self.syncable.quick_rules.clone();
+                next[index].note = verve_config::QuickRule::normalize_note(&note)?;
+                self.commit_quick_rules(next).await
+            }
+        }
+    }
+
     pub(super) async fn handle_edit_quick_rule(
         &mut self,
         profile_id: Option<String>,
@@ -482,9 +511,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             (QuickRuleAction::Add, None) => next.insert(
                 0,
                 verve_config::QuickRule {
-                    rule,
                     profile_id,
-                    enabled: true,
+                    ..verve_config::QuickRule::from(rule.as_str())
                 },
             ),
             (QuickRuleAction::Add, Some(i)) => next[i].enabled = true,
@@ -504,6 +532,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             _ => return Ok(()),
         }
+        self.commit_quick_rules(next).await
+    }
+
+    async fn commit_quick_rules(
+        &mut self,
+        next: Vec<verve_config::QuickRule>,
+    ) -> Result<(), CoreError> {
         if next == self.syncable.quick_rules {
             return Ok(());
         }

@@ -1,10 +1,17 @@
 use super::SyncableConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 
 /// A persistent routing override. Order is significant within each scope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickRule {
+    /// Persistent identifier independent of ordering and enabled state.
+    #[serde(default)]
+    pub id: String,
+    /// User annotation, excluded from routing and diagnostics.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     /// Normalized Mihomo rule.
     pub rule: String,
     /// Owning profile, or all profiles when absent.
@@ -13,9 +20,21 @@ pub struct QuickRule {
     pub enabled: bool,
 }
 
+impl std::fmt::Debug for QuickRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickRule")
+            .field("id", &self.id)
+            .field("profile_id", &self.profile_id)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<&str> for QuickRule {
     fn from(rule: &str) -> Self {
         Self {
+            id: format!("{:032x}", rand::random::<u128>()),
+            note: String::new(),
             rule: rule.to_owned(),
             profile_id: None,
             enabled: true,
@@ -27,6 +46,8 @@ impl From<&str> for QuickRule {
 #[serde(default)]
 struct StoredRules {
     quick_rules: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    quick_rule_metadata: BTreeMap<String, GlobalMetadata>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     additional_quick_rules: Vec<PositionedRule>,
 }
@@ -38,6 +59,27 @@ struct PositionedRule {
     entry: QuickRule,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct GlobalMetadata {
+    id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+}
+
+// Key global metadata by rule content so manual list reordering cannot transfer notes.
+fn legacy_id(scope: Option<&str>, rule: &str) -> String {
+    let mut hash = Sha256::new();
+    if let Some(profile) = scope {
+        hash.update((profile.len() as u64).to_be_bytes());
+        hash.update(profile.as_bytes());
+    }
+    hash.update(rule.to_ascii_lowercase());
+    let digest = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    format!("{:032x}", u128::from_be_bytes(bytes))
+}
+
 pub(super) fn serialize<S: serde::Serializer>(
     rules: &[QuickRule],
     serializer: S,
@@ -46,6 +88,13 @@ pub(super) fn serialize<S: serde::Serializer>(
     for (position, entry) in rules.iter().enumerate() {
         if entry.enabled && entry.profile_id.is_none() {
             stored.quick_rules.push(entry.rule.clone());
+            stored.quick_rule_metadata.insert(
+                legacy_id(None, &entry.rule),
+                GlobalMetadata {
+                    id: entry.id.clone(),
+                    note: entry.note.clone(),
+                },
+            );
         } else {
             stored.additional_quick_rules.push(PositionedRule {
                 position,
@@ -61,14 +110,23 @@ pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<QuickRule>, D::Error> {
     let StoredRules {
         quick_rules,
+        mut quick_rule_metadata,
         mut additional_quick_rules,
     } = StoredRules::deserialize(deserializer)?;
     additional_quick_rules.sort_by_key(|entry| entry.position);
     let mut entries = Vec::with_capacity(quick_rules.len() + additional_quick_rules.len());
-    let mut globals = quick_rules.into_iter().map(|rule| QuickRule {
-        rule,
-        profile_id: None,
-        enabled: true,
+    let mut globals = quick_rules.into_iter().map(|rule| {
+        let normalized = QuickRule::normalize(&rule).unwrap_or_else(|_| rule.clone());
+        let metadata = quick_rule_metadata
+            .remove(&legacy_id(None, &normalized))
+            .unwrap_or_default();
+        QuickRule {
+            id: metadata.id,
+            note: metadata.note,
+            rule,
+            profile_id: None,
+            enabled: true,
+        }
     });
     for positioned in additional_quick_rules {
         let gap = positioned.position.saturating_sub(entries.len());
@@ -80,6 +138,45 @@ pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
 }
 
 impl QuickRule {
+    /// Normalize a single-line annotation. Validation errors omit private note text.
+    pub fn normalize_note(note: &str) -> Result<String, crate::ConfigError> {
+        if note.contains(char::is_control)
+            || note.contains(['\u{2028}', '\u{2029}'])
+            || note.trim().chars().count() > 120
+        {
+            return Err(crate::ConfigError::InvalidField {
+                field: "quick_rule_note",
+                value: String::new(),
+                reason: "expected a single line of up to 120 characters".into(),
+            });
+        }
+        Ok(note.trim().to_owned())
+    }
+
+    pub(super) fn normalize_metadata(
+        &mut self,
+        ids: &mut HashSet<String>,
+    ) -> Result<(), crate::ConfigError> {
+        if self.id.is_empty() {
+            self.id = legacy_id(self.profile_id.as_deref(), &self.rule);
+        }
+        if self.id.len() != 32
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !ids.insert(self.id.clone())
+        {
+            return Err(crate::ConfigError::InvalidField {
+                field: "quick_rule_id",
+                value: String::new(),
+                reason: "expected a unique 32-digit lowercase hex identifier".into(),
+            });
+        }
+        self.note = Self::normalize_note(&self.note)?;
+        Ok(())
+    }
+
     /// Validate a persistent rule before compilation or import.
     pub fn normalize(raw_rule: &str) -> Result<String, crate::ConfigError> {
         use crate::ConfigError;

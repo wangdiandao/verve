@@ -26,6 +26,23 @@ pub enum QuickRuleAction {
     MoveDown,
 }
 
+/// A change to one existing quick rule identified by persistent ID.
+pub enum QuickRuleChange {
+    /// Modify order, enabled state or membership.
+    Action(QuickRuleAction),
+    /// Replace the annotation, or clear it with an empty value.
+    Note(String),
+}
+
+impl std::fmt::Debug for QuickRuleChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Action(action) => action.fmt(f),
+            Self::Note(_) => f.write_str("Note(<redacted>)"),
+        }
+    }
+}
+
 /// Profile, subscription, override, and quick-rule commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum ProfileCommand {
@@ -232,6 +249,15 @@ pub enum ProfileCommand {
         target: OverrideTarget,
         /// Optional reply channel receiving the absolute filesystem path.
         reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
+    /// Change an existing rule without re-targeting a replacement with the same text.
+    ChangeQuickRule {
+        /// Stable rule ID.
+        id: String,
+        /// Requested change.
+        change: QuickRuleChange,
+        /// Optional completion channel.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     /// Apply a scoped edit and reload the affected profile.
     EditQuickRule {
@@ -611,6 +637,22 @@ impl CommandBus {
     pub async fn remove_quick_rule(&self, rule: impl Into<String>) -> Result<(), CoreError> {
         self.edit_quick_rule(None, rule.into(), QuickRuleAction::Remove)
             .await
+    }
+
+    /// Modify a rule by ID. Deleted entries return an error even if their text was reused.
+    pub async fn change_quick_rule(
+        &self,
+        id: String,
+        change: QuickRuleChange,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::ChangeQuickRule {
+                id,
+                change,
+                reply: Some(reply),
+            })
+        })
+        .await
     }
 
     /// Apply an edit to one scope without relying on a stale list index.

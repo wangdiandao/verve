@@ -19,7 +19,7 @@ use crate::error::CoreError;
 pub use activity::{ActivityCommand, ConnectionSelection, DisconnectReport};
 pub use kernel::KernelCommand;
 pub use maintenance::MaintenanceCommand;
-pub use profiles::{ProfileCommand, QuickRuleAction};
+pub use profiles::{ProfileCommand, QuickRuleAction, QuickRuleChange};
 pub use proxies::{
     ProbeTarget, ProviderBatchUpdateReport, ProxyCommand, TargetProbeOutcome, TargetProbeReport,
 };

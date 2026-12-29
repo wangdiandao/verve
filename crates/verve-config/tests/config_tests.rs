@@ -1837,3 +1837,50 @@ fn paused_quick_rules_round_trip_without_changing_the_legacy_string_list() {
         cfg.quick_rules
     );
 }
+
+#[test]
+fn legacy_quick_rule_ids_survive_reordering_and_notes_stay_out_of_diagnostics() {
+    let raw = r#"quick_rules = ["domain , a.example , DIRECT", "DOMAIN,b.example,DIRECT"]"#;
+    let mut cfg = SyncableConfig::from_toml_str(raw).unwrap();
+    let first_id = cfg.quick_rules[0].id.clone();
+    assert_eq!(
+        cfg.quick_rules,
+        SyncableConfig::from_toml_str(raw).unwrap().quick_rules
+    );
+    assert_ne!(first_id, cfg.quick_rules[1].id);
+    cfg.quick_rules[0].note = "private comment".into();
+    assert!(
+        !cfg.to_sanitized_toml_string()
+            .unwrap()
+            .contains("private comment")
+    );
+    let mut doc = cfg
+        .to_toml_string()
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    doc.get_mut("quick_rules")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let mut reordered = SyncableConfig::from_toml_str(&toml::to_string(&doc).unwrap()).unwrap();
+    assert_eq!(reordered.quick_rules[1].id, first_id);
+    assert_eq!(reordered.quick_rules[1].note, "private comment");
+    assert!(reordered.quick_rules[0].note.is_empty());
+    reordered.quick_rules[1].enabled = false;
+    let paused = SyncableConfig::from_toml_str(&reordered.to_toml_string().unwrap()).unwrap();
+    assert_eq!(paused.quick_rules, reordered.quick_rules);
+    reordered.quick_rules[0].id = first_id;
+    assert!(reordered.to_toml_string().is_err());
+}
+
+#[test]
+fn quick_rule_notes_are_bounded_single_lines() {
+    use verve_config::QuickRule;
+    assert_eq!(QuickRule::normalize_note("  临时  ").unwrap(), "临时");
+    assert!(QuickRule::normalize_note(&"例".repeat(120)).is_ok());
+    for value in ["a\nb", "a\rb", "a\u{2028}b", &"例".repeat(121)] {
+        assert!(QuickRule::normalize_note(value).is_err());
+    }
+}
