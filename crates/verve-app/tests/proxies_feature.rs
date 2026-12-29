@@ -995,6 +995,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         view.update(cx, |v, cx| v.open_group_details("Auto", window, cx));
         assert!(sheet_host.read(cx).is_open(cx));
         let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &"probe-target".into()).is_some());
     })
     .expect("draw automatic group details");
     snapshots.publish_proxies(|p| {
@@ -1024,6 +1025,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         assert!(
             gpui_base::test_support::find(window, &[], &("chain-cycle", 2usize).into()).is_some()
         );
+        assert!(gpui_base::test_support::find(window, &[], &"probe-target".into()).is_none());
         view.update(cx, |v, cx| v.open_group_details("removed", window, cx));
         let _ = window.draw(cx);
     })

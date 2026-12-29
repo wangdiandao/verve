@@ -7,6 +7,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 ### Added
 
 - Inspect live selections and dialer chains in proxy group details.
+- Run and cancel one-off tests in group details and review latency, node, origin and test time together.
 
 - View local traffic history and control recording from the Activity connections dock.
 

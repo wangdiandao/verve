@@ -1,6 +1,7 @@
-//! Live read-only group inspector using the proxies view's existing snapshots.
+//! Live group inspector with an explicit, single-target test.
 
 mod chain;
+mod probe;
 use chain::Kind;
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -23,6 +24,8 @@ use crate::shell::SideSheetSpec;
 struct GroupDetails {
     store: Entity<UiStore>,
     name: String,
+    commands: crate::bridge::CommandDispatcher,
+    probe: Option<Entity<probe::Panel>>,
     scroll: ScrollHandle,
     _subscription: Subscription,
 }
@@ -43,6 +46,8 @@ impl ProxiesView {
             GroupDetails {
                 store,
                 name: name.into(),
+                commands: self.commands.clone(),
+                probe: None,
                 scroll: ScrollHandle::new(),
                 _subscription: subscription,
             }
@@ -145,7 +150,12 @@ fn last_test(group: &ProxyGroup, proxies: &ProxiesSlice) -> Option<SegmentedGrou
 }
 
 impl Render for GroupDetails {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = probe::Key::current(self.store.read(cx), &self.name);
+        if self.probe.as_ref().map(|panel| &panel.read(cx).key) != key.as_ref() {
+            self.probe = key
+                .map(|key| cx.new(|cx| probe::Panel::new(key, self.commands.clone(), window, cx)));
+        }
         let store = self.store.read(cx);
         let proxies = store.proxies();
         let settings = &store.settings().syncable;
@@ -157,6 +167,9 @@ impl Render for GroupDetails {
             body = body
                 .child(route(group, settings.auto_close_connections))
                 .child(chain_rows(group, proxies));
+            if let Some(panel) = &self.probe {
+                body = body.child(panel.clone());
+            }
             if let Some(test) = last_test(group, proxies) {
                 body = body.child(test);
             }
