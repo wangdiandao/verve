@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Edit notes directly on saved quick rules in Activity.
 - Preserve quick rule IDs and notes across reordering, disabling and backup restore.
 
 - Open Network check from Settings to run, cancel and retry system route diagnostics.

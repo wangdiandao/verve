@@ -12,7 +12,7 @@ use gpui_material::{
     Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
+use verve_core::{DomainKind, QuickRuleChange};
 use verve_ui_kit::{
     MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, ThemeTokens, mono_font_family,
     theme_tokens,
@@ -154,6 +154,9 @@ pub(crate) fn open_quick_rules_manage_sheet(
     sheet
 }
 
+mod note;
+use note::NoteDraft;
+
 /// Scoped `460px` right-hand side sheet listing saved `SettingsSlice::syncable.quick_rules`,
 /// supporting deletion via `remove_quick_rule` and manual rule creation via `request_add_quick_rule`.
 pub struct QuickRulesManageSheet {
@@ -169,6 +172,7 @@ pub struct QuickRulesManageSheet {
     composer_open: bool,
     adding: bool,
     editing_rule: Option<String>,
+    note: Option<NoteDraft>,
     error_message: Option<String>,
     _store_sub: Subscription,
 }
@@ -180,7 +184,19 @@ impl QuickRulesManageSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| {
+            if ev.0 == DomainKind::Settings
+                && let Some(note) = &this.note
+                && !store
+                    .read(cx)
+                    .settings()
+                    .syncable
+                    .quick_rules
+                    .iter()
+                    .any(|entry| entry.id == note.id)
+            {
+                this.note = None;
+            }
             if matches!(ev.0, DomainKind::Settings | DomainKind::Proxies) {
                 cx.notify();
             }
@@ -199,6 +215,7 @@ impl QuickRulesManageSheet {
             composer_open: false,
             adding: false,
             editing_rule: None,
+            note: None,
             error_message: None,
             _store_sub: store_sub,
         }
@@ -378,16 +395,39 @@ impl QuickRulesManageSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let scope = self.scope.clone();
+        let Some(id) = self
+            .entries(cx)
+            .find(|entry| entry.rule == rule)
+            .map(|entry| entry.id.clone())
+        else {
+            return false;
+        };
+        self.change_entry(id, QuickRuleChange::Action(action), window, cx)
+    }
+
+    fn change_entry(
+        &mut self,
+        id: String,
+        change: QuickRuleChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.is_busy() {
             return false;
         }
-
-        if rule.trim().is_empty() {
+        let Some(rule) = self
+            .entries(cx)
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.rule.clone())
+        else {
             return false;
-        }
-
-        self.editing_rule = Some(rule.clone());
+        };
+        let saving_note = matches!(change, QuickRuleChange::Note(_));
+        let removing = matches!(
+            change,
+            QuickRuleChange::Action(verve_core::QuickRuleAction::Remove)
+        );
+        self.editing_rule = Some(id.clone());
         self.error_message = None;
         cx.notify();
 
@@ -395,12 +435,10 @@ impl QuickRulesManageSheet {
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let result = commands
-                    .request_edit_quick_rule(scope, rule.clone(), action)
-                    .await;
+                let result = commands.request_change_quick_rule(id, change).await;
                 let _ = cx.update(|_, cx| match result {
                     Ok(()) => {
-                        if action == verve_core::QuickRuleAction::Remove {
+                        if removing {
                             commands.notify_info(
                                 rust_i18n::t!(
                                     "activity.rules.quick_rules_removed_toast",
@@ -411,6 +449,9 @@ impl QuickRulesManageSheet {
                         }
                         let _ = weak.update(cx, |this, cx| {
                             this.editing_rule = None;
+                            if saving_note {
+                                this.note = None;
+                            }
                             cx.notify();
                         });
                     }
@@ -481,7 +522,12 @@ impl QuickRulesManageSheet {
     ) -> SegmentedRow {
         use verve_core::QuickRuleAction::*;
         let rule = entry.rule.as_str();
-        let mut trailing = div().flex().flex_none().items_center();
+        let editing = self.note.as_ref().filter(|draft| draft.id == entry.id);
+        let mut trailing = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .child(self.note_button(entry, cx));
         let (icon, label) = if entry.enabled {
             (
                 Symbol::PAUSE,
@@ -517,13 +563,17 @@ impl QuickRulesManageSheet {
                 false,
             ),
         ] {
-            let id = format!("quick-rule-{key}-{idx}");
+            let id = format!("quick-rule-{key}-{}", entry.id);
             let label = label.into_owned();
             let weak = cx.weak_entity();
-            let text = rule.to_owned();
+            let rule_id = entry.id.clone();
             let button = IconButton::new(
                 SharedString::from(id.clone()),
-                label.clone(),
+                if action == Remove {
+                    label.clone()
+                } else {
+                    format!("{label} {rule}")
+                },
                 symbol_icon(icon),
             )
             .size(ControlSize::ExtraSmall)
@@ -532,7 +582,7 @@ impl QuickRulesManageSheet {
             .disabled(self.is_busy() || disabled)
             .on_activate(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.edit_rule(text.clone(), action, window, cx);
+                    this.change_entry(rule_id.clone(), QuickRuleChange::Action(action), window, cx);
                 });
             });
             trailing = trailing.child(Tooltip::plain(
@@ -542,7 +592,7 @@ impl QuickRulesManageSheet {
             ));
         }
         SegmentedRow::new()
-            .id(SharedString::from(format!("quick-rule-saved-{idx}")))
+            .id(SharedString::from(format!("quick-rule-saved-{}", entry.id)))
             .padding_x(px(16.0))
             .padding_y(px(10.0))
             .child(
@@ -562,7 +612,19 @@ impl QuickRulesManageSheet {
                                 tokens.on_surface_variant
                             }),
                     )
-                    .child(div().w_full().flex().justify_end().child(trailing)),
+                    .when(editing.is_none() && !entry.note.is_empty(), |row| {
+                        row.child(Text::body_medium(entry.note.clone()).wrap())
+                    })
+                    .child(if let Some(draft) = editing {
+                        self.note_controls(draft, cx).into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(trailing)
+                            .into_any_element()
+                    }),
             )
     }
 }
@@ -861,6 +923,9 @@ impl Render for QuickRulesManageSheet {
             move |scope, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if !this.is_busy() {
+                        if this.scope != scope {
+                            this.note = None;
+                        }
                         this.scope = scope;
                         this.error_message = None;
                         cx.notify();

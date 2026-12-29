@@ -1108,6 +1108,17 @@ impl CommandDispatcher {
             .await
     }
 
+    /// Modify an existing rule without resolving its current list position.
+    pub async fn request_change_quick_rule(
+        &self,
+        id: String,
+        change: verve_core::QuickRuleChange,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.change_quick_rule(id, change).await })
+            .await
+    }
+
     /// Edit one rule in its selected scope.
     pub async fn request_edit_quick_rule(
         &self,
