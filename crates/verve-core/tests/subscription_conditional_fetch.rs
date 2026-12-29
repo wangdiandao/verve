@@ -868,6 +868,7 @@ async fn device_grant_tracks_exact_source_and_only_migrates_active_scope_once() 
 }
 
 struct CountingFetcher {
+    yaml: &'static str,
     calls: Arc<AtomicUsize>,
 }
 
@@ -880,9 +881,7 @@ impl SubscriptionFetcher for CountingFetcher {
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(FetchedSubscription {
-                raw_yaml:
-                    "proxies:\n  - { name: booted, type: direct }\nrules:\n  - MATCH,DIRECT\n"
-                        .into(),
+                raw_yaml: self.yaml.into(),
                 suggested_name: Some("BootSub".into()),
                 usage: None,
             })
@@ -933,6 +932,7 @@ async fn cold_boot_gate_delays_due_profile_auto_update_until_bootstrap_settled()
     let ipc = Arc::new(DelayedBootServiceIpc::new(2));
     let fetch_calls = Arc::new(AtomicUsize::new(0));
     let fetcher = Arc::new(CountingFetcher {
+        yaml: "proxies:\n  - { name: booted, type: direct }\nrules:\n  - MATCH,DIRECT\n",
         calls: Arc::clone(&fetch_calls),
     });
 
@@ -1270,4 +1270,151 @@ async fn composition_rolls_back_source_refresh_and_reloads_on_history_restore() 
     assert!(!active().contains("new-node"));
     requests.await.unwrap();
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_inbound_changes_pause_until_manual_refresh() {
+    const OLD: &str =
+        "listeners: [{name: local, type: http, port: 18001}]\nrules: [\"MATCH,DIRECT\"]\n";
+    const NEW: &str =
+        "listeners: [{name: local, type: http, port: 18002}]\nrules: [\"MATCH,DIRECT\"]\n";
+    const NONE: &str = "rules: [\"MATCH,DIRECT\"]\n";
+    const TUNNEL: &str =
+        "tunnels: [\"tcp,127.0.0.1:8080,example.org:80,DIRECT\"]\nrules: [\"MATCH,DIRECT\"]\n";
+    for (previous, candidate, pause) in [
+        (OLD, NEW, true),
+        (NONE, NEW, true),
+        (NONE, TUNNEL, true),
+        (NEW, NEW, false),
+        (OLD, NONE, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+        let mut config = manager.load_syncable().unwrap();
+        let id = String::from("review");
+        let file = "review.yaml";
+        manager.write_profile_yaml(file, previous).unwrap();
+        let path = manager.profiles_dir().join(file);
+        config.profiles.push(ProfileEntry {
+            id: id.clone(),
+            name: id.clone(),
+            file_name: file.into(),
+            source: ProfileSource::Remote {
+                url: "https://example.com/sub".into(),
+                update_interval_mins: Some(60),
+                use_proxy: false,
+                user_agent: None,
+                timeout_secs: None,
+                accept_invalid_certs: false,
+            },
+            merge_file_name: None,
+            script_file_name: None,
+        });
+        if previous == OLD {
+            config.active_profile_id = Some(id.clone());
+            std::fs::write(manager.active_yaml_path(), OLD).unwrap();
+        }
+        manager.save_syncable(&config).unwrap();
+        let db = manager.open_state_store().unwrap();
+        let validator = format!("{KV_META_SUB_HTTP_PREFIX}{id}");
+        db.set_kv_meta(&validator, "prior", 1).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let spawn = |manager| {
+            AppCoordinator::spawn(
+                manager,
+                CompilerPipeline::default(),
+                KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+                Arc::new(NoopKernel),
+                CoordinatorConfig {
+                    control_endpoint: ControlEndpoint::default_for_session("inbound-schedule"),
+                    initial_profile_update_delay_override: Some(Duration::from_millis(30)),
+                    system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                    subscription_fetcher: Some(Arc::new(CountingFetcher {
+                        calls: calls.clone(),
+                        yaml: candidate,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut handle = spawn(manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let p = handle.snapshot().profiles.clone();
+                if calls.load(Ordering::SeqCst) > 0 && !p.refreshing_profile_ids.contains(&id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let profiles = handle.snapshot().profiles.clone();
+        assert!(
+            profiles.refresh_failures.is_empty(),
+            "{:?}",
+            profiles.refresh_failures
+        );
+        assert_eq!(profiles.paused_subscription_ids.contains(&id), pause);
+
+        if !pause {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), candidate);
+            assert!(profiles.usages.contains_key(&id));
+            handle.shutdown().await.unwrap();
+            continue;
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), previous);
+        assert_eq!(db.get_kv_meta(&validator).unwrap().unwrap().0, "prior");
+        assert!(
+            handle
+                .bus()
+                .subscription_history(id.clone())
+                .await
+                .unwrap()
+                .revisions
+                .is_empty()
+        );
+        if previous == OLD {
+            assert!(
+                handle
+                    .bus()
+                    .review_inbounds(id.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .allowed
+            );
+        }
+        assert!(!profiles.usages.contains_key(&id));
+        handle.shutdown().await.unwrap();
+        drop(handle);
+        let mut restarted = spawn(ConfigManager::open(dir.path()).unwrap());
+        assert!(
+            restarted
+                .snapshot()
+                .profiles
+                .paused_subscription_ids
+                .contains(&id)
+        );
+        restarted.bus().refresh_profile(id.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), candidate);
+        assert!(
+            !restarted
+                .snapshot()
+                .profiles
+                .paused_subscription_ids
+                .contains(&id)
+        );
+        assert!(
+            !restarted
+                .bus()
+                .review_inbounds(id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .allowed
+        );
+        restarted.shutdown().await.unwrap();
+    }
 }

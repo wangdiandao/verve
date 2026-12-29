@@ -1096,7 +1096,7 @@ pub struct ProfilesSlice {
     pub usages: BTreeMap<String, ProfileUsage>,
     /// Identifier of the currently active profile, if selected.
     pub active_profile_id: Option<String>,
-    /// Locally restored subscriptions awaiting a successful manual refresh.
+    /// Subscriptions paused for rollback or inbound review, awaiting a successful manual refresh.
     #[serde(default)]
     pub paused_subscription_ids: BTreeSet<String>,
     /// Profile IDs currently undergoing an in-flight remote subscription refresh.

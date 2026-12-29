@@ -41,7 +41,7 @@ pub struct SubscriptionRevision {
 /// Snapshot returned to the profile history sheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionHistory {
-    /// Whether scheduled updates are paused after a restore.
+    /// Whether scheduled updates are paused for this source.
     pub paused: bool,
     /// Newest first.
     pub revisions: Vec<SubscriptionRevision>,
@@ -123,7 +123,20 @@ impl StateStore {
             .collect::<Result<_, _>>()?)
     }
 
-    /// True until a successful manual update replaces a restored version.
+    /// Pause this URL without changing revisions or HTTP validators.
+    pub fn pause_subscription(&self, id: &str, source: &str) -> Result<(), ConfigError> {
+        if self.conn.execute(
+            "INSERT INTO subscription_heads(profile_id,source,paused) VALUES(?1,?2,1)
+             ON CONFLICT(profile_id) DO UPDATE SET paused=1 WHERE source=excluded.source",
+            params![id, source],
+        )? == 0
+        {
+            return Err(missing());
+        }
+        Ok(())
+    }
+
+    /// True until a successful manual update resumes scheduling.
     pub fn subscription_paused(&self, id: &str) -> Result<bool, ConfigError> {
         Ok(self
             .conn
