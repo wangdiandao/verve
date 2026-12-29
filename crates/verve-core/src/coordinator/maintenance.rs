@@ -459,8 +459,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("cancel_update_download", reply, Ok(()));
             }
             MaintenanceCommand::InstallUpdate { reply } => {
-                let res = self.handle_install_update().await;
-                send_reply("install_update", reply, res);
+                self.spawn_install_verification(reply);
             }
             MaintenanceCommand::BuildDiagnosticPreview { reply } => {
                 let res = self.handle_build_diagnostic_preview().await;
@@ -1772,14 +1771,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         };
 
-        if let Some((_, prev_cancel)) = self.active_update_download.take() {
-            prev_cancel.cancel();
-        }
-        let download_id = self.next_update_download_id;
-        self.next_update_download_id = self.next_update_download_id.wrapping_add(1).max(1);
-        let download_cancel = self.shutdown_token.child_token();
-        self.active_update_download = Some((download_id, download_cancel.clone()));
-
+        self.installer_receipt = None;
+        let (download_id, download_cancel) = self.begin_update_task();
         let total_hint = asset.size_bytes;
         self.snapshots.publish_runtime(|runtime| {
             runtime.update.stage = UpdateStage::Downloading {
@@ -1816,7 +1809,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
 
             let result = downloader
-                .download_installer_with_proxy(
+                .download_for_install(
                     &asset,
                     &dest_dir,
                     download_cancel.clone(),
@@ -1838,6 +1831,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// Cancels any active installer download task and restores the update stage.
     pub(super) fn handle_cancel_update_download(&mut self) {
         if let Some((_, token)) = self.active_update_download.take() {
+            self.installer_receipt = None;
             token.cancel();
         }
         self.snapshots.publish_runtime(|runtime| {
@@ -1855,33 +1849,95 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Gracefully restores OS System Proxy and stops the running kernel BEFORE launching the
-    /// downloaded and SHA-256 verified Windows NSIS installer, so NSIS never has to force-kill
-    /// Mihomo or overwrite the user's pre-Verve WinINET proxy snapshot.
-    pub(super) async fn handle_install_update(&mut self) -> Result<(), CoreError> {
+    fn begin_update_task(&mut self) -> (u64, tokio_util::sync::CancellationToken) {
+        if let Some((_, prev_cancel)) = self.active_update_download.take() {
+            prev_cancel.cancel();
+        }
+        let download_id = self.next_update_download_id;
+        self.next_update_download_id = self.next_update_download_id.wrapping_add(1).max(1);
+        let download_cancel = self.shutdown_token.child_token();
+        self.active_update_download = Some((download_id, download_cancel.clone()));
+
+        (download_id, download_cancel)
+    }
+
+    fn spawn_install_verification(
+        &mut self,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
         let snap = self.snapshots.snapshot();
-        let Some(installer_path) = snap.runtime.update.ready_installer_path() else {
-            return Err(CoreError::UpdateCheck(
-                "no verified installer is ready to launch".into(),
-            ));
+        let Some(receipt) = self.installer_receipt.clone().filter(|receipt| {
+            snap.runtime.update.ready_installer_path() == Some(receipt.path.as_path())
+        }) else {
+            send_reply(
+                "install_update",
+                reply,
+                Err(CoreError::UpdateCheck(
+                    "no verified installer is ready to launch".into(),
+                )),
+            );
+            return;
         };
         if self.service_maintenance.is_some() {
+            send_reply("install_update", reply, Err(Self::installer_busy()));
+            return;
+        }
+        let (id, cancel) = self.begin_update_task();
+        self.snapshots
+            .publish_runtime(|runtime| runtime.update.stage = UpdateStage::Verifying);
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || receipt.verify(&cancel))
+                .await
+                .unwrap_or(Err(CoreError::ChannelClosed));
+            let _ =
+                tx.send(crate::coordinator::InternalEvent::InstallerVerified { id, result, reply });
+        });
+    }
+
+    fn installer_busy() -> CoreError {
+        CoreError::UpdateCheck(
+            "service maintenance in progress; retry installation when it completes".into(),
+        )
+    }
+
+    pub(super) async fn finish_install_verification(
+        &mut self,
+        id: u64,
+        result: Result<std::fs::File, CoreError>,
+    ) -> Result<(), CoreError> {
+        if !self
+            .active_update_download
+            .as_ref()
+            .is_some_and(|(current, token)| *current == id && !token.is_cancelled())
+        {
             return Err(CoreError::UpdateCheck(
-                "service maintenance in progress; retry installation when it completes".into(),
+                "update verification cancelled".into(),
             ));
         }
-        let installer_path = installer_path.to_path_buf();
-        if !installer_path.is_file() {
-            let err = CoreError::UpdateCheck(format!(
-                "downloaded installer not found at `{}`",
-                installer_path.display()
-            ));
-            let msg = err.to_string();
+        self.active_update_download = None;
+        let guard = result.inspect_err(|err| {
+            self.installer_receipt = None;
             self.snapshots.publish_runtime(|runtime| {
-                runtime.update.stage = UpdateStage::Failed { message: msg };
+                runtime.update.stage = UpdateStage::Failed {
+                    message: err.to_string(),
+                };
             });
-            return Err(err);
+        })?;
+        let installer_path = self
+            .installer_receipt
+            .as_ref()
+            .ok_or(CoreError::ChannelClosed)?
+            .path
+            .clone();
+        if self.service_maintenance.is_some() {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.update.stage = UpdateStage::ReadyToInstall { installer_path }
+            });
+            return Err(Self::installer_busy());
         }
+        self.installer_receipt = None;
+        let snap = self.snapshots.snapshot();
 
         // Record pre-install runtime state so a failed installer launch (such as cancelled UAC)
         // can automatically restore the kernel and OS system proxy instead of leaving the user
@@ -1900,9 +1956,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             Ok(())
         };
 
-        if let Err(err) =
-            stopped.and_then(|()| self.update_installer.launch_installer(&installer_path))
-        {
+        let launched =
+            stopped.and_then(|()| self.update_installer.launch_installer(&installer_path));
+        drop(guard);
+        if let Err(err) = launched {
             tracing::warn!(
                 error = %err,
                 was_running,

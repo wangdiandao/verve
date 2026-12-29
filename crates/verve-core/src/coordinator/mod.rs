@@ -218,8 +218,13 @@ pub(super) enum InternalEvent {
     UpdateDownloaded {
         download_id: u64,
         cancelled: bool,
-        result: Result<PathBuf, CoreError>,
+        result: Result<crate::InstallerReceipt, CoreError>,
         reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
+    InstallerVerified {
+        id: u64,
+        result: Result<std::fs::File, CoreError>,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     ExitIpLookupCompleted {
         epoch: u64,
@@ -255,6 +260,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) update_downloader: Arc<dyn UpdateDownloader>,
     pub(super) update_installer: Arc<dyn UpdateInstaller>,
     pub(super) active_update_download: Option<(u64, CancellationToken)>,
+    pub(super) installer_receipt: Option<crate::InstallerReceipt>,
     pub(super) next_update_download_id: u64,
     pub(super) exit_ip_lookup: Arc<dyn ExitIpLookup>,
     /// Single-flight waiters attached to the active on-demand egress IP lookup, if any.
@@ -623,6 +629,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             update_downloader,
             update_installer,
             active_update_download: None,
+            installer_receipt: None,
             next_update_download_id: 1,
             exit_ip_lookup,
             exit_ip_in_flight: false,
@@ -1281,8 +1288,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 if is_current {
                     self.active_update_download = None;
                     match &result {
-                        Ok(path) => {
-                            let installer_path = path.clone();
+                        Ok(receipt) => {
+                            self.installer_receipt = Some(receipt.clone());
+                            let installer_path = receipt.path.clone();
                             self.snapshots.publish_runtime(|runtime| {
                                 runtime.update.stage =
                                     UpdateStage::ReadyToInstall { installer_path };
@@ -1309,7 +1317,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         }
                     }
                 }
-                send_reply("download_update", reply, result);
+                send_reply("download_update", reply, result.map(|receipt| receipt.path));
+            }
+            InternalEvent::InstallerVerified { id, result, reply } => {
+                let result = self.finish_install_verification(id, result).await;
+                send_reply("install_update", reply, result);
             }
             InternalEvent::ExitIpLookupCompleted { epoch, result } => {
                 self.finish_lookup_exit_ip(epoch, result);

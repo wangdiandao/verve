@@ -204,6 +204,74 @@ pub trait UpdateChecker: Send + Sync + 'static {
 /// Callback invoked periodically while downloading an installer asset.
 pub type UpdateDownloadProgressFn = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
 
+/// Download result bound to the bytes verified by the downloader.
+#[derive(Debug, Clone)]
+pub struct InstallerReceipt {
+    pub(crate) path: PathBuf,
+    digest: String,
+}
+
+impl InstallerReceipt {
+    /// Bind a finished download to its expected SHA-256 digest.
+    pub fn new(path: PathBuf, digest: &str) -> Result<Self, CoreError> {
+        let digest = normalize_sha256_hex(digest)
+            .ok_or_else(|| CoreError::UpdateCheck("invalid installer SHA-256".into()))?;
+        Ok(Self { path, digest })
+    }
+
+    pub(crate) fn verify(&self, cancel: &CancellationToken) -> Result<std::fs::File, CoreError> {
+        let (file, actual) = read_installer(&self.path, cancel)?;
+        if self.digest != actual {
+            return Err(CoreError::UpdateCheck(
+                "installer SHA-256 mismatch before launch".into(),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn read_installer(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(std::fs::File, String), CoreError> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ keeps the verified file stable through the Windows handoff.
+        options.share_mode(1);
+    }
+    let io = |err| CoreError::UpdateCheck(format!("cannot read downloaded installer: {err}"));
+    if !std::fs::symlink_metadata(path).map_err(io)?.is_file() {
+        return Err(CoreError::UpdateCheck("invalid installer file".into()));
+    }
+    let mut file = options.open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    if !(1..=MAX_INSTALLER_DOWNLOAD_BYTES).contains(&len) {
+        return Err(CoreError::UpdateCheck("invalid installer size".into()));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 128 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return Err(CoreError::UpdateCheck(
+                "update verification cancelled".into(),
+            ));
+        }
+        let count = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..count]).map_err(io)?;
+        hasher.update(&buf[..count]);
+        remaining -= count as u64;
+    }
+    if file.metadata().map_err(io)?.len() != len {
+        return Err(CoreError::UpdateCheck("installer size changed".into()));
+    }
+    Ok((file, format_sha256_hex(&hasher.finalize())))
+}
+
 /// Pluggable installer binary downloader & SHA-256 verifier.
 pub trait UpdateDownloader: Send + Sync + 'static {
     /// Downloads and verifies `asset` into `dest_dir`, returning the verified local file path.
@@ -228,6 +296,39 @@ pub trait UpdateDownloader: Send + Sync + 'static {
         _direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
         self.download_installer(asset, dest_dir, cancel, on_progress)
+    }
+    /// Preserve the verified digest for handoff. Custom downloaders without release
+    /// metadata pin the output of their own verification before announcing readiness.
+    fn download_for_install<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+        kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        direct_bypass: Option<DirectBypass>,
+    ) -> Pin<Box<dyn Future<Output = Result<InstallerReceipt, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = self
+                .download_installer_with_proxy(
+                    asset,
+                    dest_dir,
+                    cancel.clone(),
+                    on_progress,
+                    kernel_proxy,
+                    direct_bypass,
+                )
+                .await?;
+            if let Some(expected) = &asset.sha256 {
+                return InstallerReceipt::new(path, expected);
+            }
+            tokio::task::spawn_blocking(move || {
+                let (_, digest) = read_installer(&path, &cancel)?;
+                Ok(InstallerReceipt { path, digest })
+            })
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+        })
     }
 }
 
@@ -590,6 +691,30 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
         kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
         direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(self
+                .download_for_install(
+                    asset,
+                    dest_dir,
+                    cancel,
+                    on_progress,
+                    kernel_proxy,
+                    direct_bypass,
+                )
+                .await?
+                .path)
+        })
+    }
+
+    fn download_for_install<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+        kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        direct_bypass: Option<DirectBypass>,
+    ) -> Pin<Box<dyn Future<Output = Result<InstallerReceipt, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             validate_download_url(&asset.download_url)?;
             let safe_name = sanitize_asset_file_name(&asset.name)?;
@@ -1002,7 +1127,10 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                     ))
                 })?;
 
-            Ok(final_path)
+            Ok(InstallerReceipt {
+                path: final_path,
+                digest: actual,
+            })
         })
     }
 }
@@ -1395,6 +1523,42 @@ fn parse_semver(raw: &str) -> Option<semver::Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_verification_releases_the_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.exe");
+        std::fs::write(&path, b"setup").unwrap();
+        let digest = format_sha256_hex(&Sha256::digest(b"setup"));
+        let receipt = InstallerReceipt::new(path.clone(), &digest).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(
+            receipt
+                .verify(&cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_handle_blocks_writes_and_renames_through_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.exe");
+        std::fs::write(&path, b"setup").unwrap();
+        let digest = format_sha256_hex(&Sha256::digest(b"setup"));
+        let receipt = InstallerReceipt::new(path.clone(), &digest).unwrap();
+        let guard = receipt.verify(&CancellationToken::new()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"setup");
+        assert!(std::fs::write(&path, b"other").is_err());
+        assert!(std::fs::rename(&path, dir.path().join("old.exe")).is_err());
+        drop(guard);
+        std::fs::write(&path, b"other").unwrap();
+        assert!(receipt.verify(&CancellationToken::new()).is_err());
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prereleases() {
