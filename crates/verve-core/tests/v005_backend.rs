@@ -569,6 +569,27 @@ async fn stale_cancelled_update_download_cannot_clobber_restarted_download() {
         UpdateAsset, UpdateDownloadProgressFn, UpdateDownloader, UpdateProgress, UpdateStage,
     };
 
+    struct RotatingChecker(UpdateCheckResult, AtomicUsize);
+    impl verve_core::UpdateChecker for RotatingChecker {
+        fn check_latest<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>>
+        {
+            let n = self.1.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.0.clone();
+            release.latest_version = format!("0.1.{n}");
+            release.release_url = release
+                .release_url
+                .replace("0.1.0", &release.latest_version);
+            release.release_notes = Some(format!("notes {n}"));
+            let asset = release.installer_asset.as_mut().unwrap();
+            asset.name = asset.name.replace("0.1.0", &release.latest_version);
+            asset.download_url = asset.download_url.replace("0.1.0", &release.latest_version);
+            Box::pin(async move { Ok(release) })
+        }
+    }
+
     struct GatedUpdateDownloader {
         attempt: AtomicUsize,
         first_started: Arc<Notify>,
@@ -671,7 +692,7 @@ async fn stale_cancelled_update_download_cannot_clobber_restarted_download() {
             control_endpoint: ControlEndpoint::default_for_session("updater-download-race"),
             system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
             auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::new(false))),
-            update_checker: Some(Arc::new(StaticUpdateChecker::new(release))),
+            update_checker: Some(Arc::new(RotatingChecker(release, AtomicUsize::new(0)))),
             update_downloader: Some(downloader),
             ..Default::default()
         },
@@ -679,12 +700,18 @@ async fn stale_cancelled_update_download_cannot_clobber_restarted_download() {
     .unwrap();
     let bus = handle.bus().clone();
 
-    bus.check_for_updates().await.unwrap();
+    let selected = bus.check_for_updates().await.unwrap();
 
     // Start download #1 and wait until it is executing.
     let bus_1 = bus.clone();
     let dl1 = tokio::spawn(async move { bus_1.download_update().await });
     first_started.notified().await;
+    let newer = bus.check_for_updates().await.unwrap();
+    assert_ne!(newer, selected);
+    assert_eq!(
+        handle.snapshot().runtime.update.latest.as_ref(),
+        Some(&selected)
+    );
 
     // Re-enter with download #2 while #1 is still winding down; this cancels #1 and starts #2.
     let bus_2 = bus.clone();
@@ -738,9 +765,22 @@ async fn stale_cancelled_update_download_cannot_clobber_restarted_download() {
         UpdateStage::Available
     );
 
+    let next = bus.check_for_updates().await.unwrap();
+    assert_ne!(next, selected);
+    assert_eq!(
+        handle.snapshot().runtime.update.latest.as_ref(),
+        Some(&next)
+    );
+
     // A third download after cancellation still completes cleanly.
     let path = bus.download_update().await.unwrap();
     assert!(path.is_file());
+    assert!(path.ends_with(&next.installer_asset.as_ref().unwrap().name));
+    assert_ne!(bus.check_for_updates().await.unwrap(), next);
+    assert_eq!(
+        handle.snapshot().runtime.update.latest.as_ref(),
+        Some(&next)
+    );
     assert_eq!(
         handle.snapshot().runtime.update.stage,
         UpdateStage::ReadyToInstall {

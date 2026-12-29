@@ -1225,26 +1225,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let checked_at = now_unix_secs();
                 match &result {
                     Ok(checked) => {
-                        let next_stage = if checked.has_update {
-                            UpdateStage::Available
-                        } else {
-                            UpdateStage::UpToDate
-                        };
-                        let checked_clone = checked.clone();
                         self.snapshots.publish_runtime(|runtime| {
-                            // A background re-check must never interrupt a download or a
-                            // verified installer waiting for the user.
-                            let preserve_stage = runtime.update.stage.is_busy()
-                                || matches!(
-                                    runtime.update.stage,
-                                    UpdateStage::ReadyToInstall { .. }
-                                );
-                            if !preserve_stage {
-                                runtime.update.stage = next_stage;
-                            }
-                            runtime.update.latest = Some(checked_clone);
                             runtime.update.last_checked_unix_secs = Some(checked_at);
-                            runtime.update.triggered_automatically = automatic;
+                            // The selected asset and its metadata must describe the same installer.
+                            if !runtime.update.stage.is_busy() {
+                                runtime.update.stage = if checked.has_update {
+                                    UpdateStage::Available
+                                } else {
+                                    UpdateStage::UpToDate
+                                };
+                                runtime.update.latest = Some(checked.clone());
+                                runtime.update.triggered_automatically = automatic;
+                            }
                         });
                         if !checked.has_update
                             && clear_stale_skipped_update_version(
@@ -1261,12 +1253,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     Err(err) => {
                         let msg = err.to_string();
                         self.snapshots.publish_runtime(|runtime| {
-                            if !automatic && !runtime.update.stage.is_busy() {
+                            runtime.update.last_checked_unix_secs = Some(checked_at);
+                            if runtime.update.stage.is_busy() {
+                                return;
+                            }
+                            if !automatic {
                                 runtime.update.stage = UpdateStage::Failed { message: msg };
                             } else if matches!(runtime.update.stage, UpdateStage::Checking) {
                                 runtime.update.stage = UpdateStage::Idle;
                             }
-                            runtime.update.last_checked_unix_secs = Some(checked_at);
                             runtime.update.triggered_automatically = automatic;
                         });
                     }
