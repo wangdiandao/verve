@@ -100,6 +100,7 @@ fields! {
     Backup, Maintenance, "settings.maintenance.local_backup.title", ["备份", "restore", "还原"];
     WebDav, Maintenance, "settings.maintenance.webdav.title", ["webdav", "云同步"];
     SafetySnapshots, Maintenance, "settings.maintenance.safety_snapshots.title", ["安全快照", "undo"];
+    NetworkCheck, Maintenance, "settings.maintenance.network_check.title", ["系统路径", "system route", "http", "tls", "tcp", "网络检测"];
     Diagnostics, Maintenance, "settings.maintenance.diagnostics.title", ["diagnostics", "排障"];
 }
 

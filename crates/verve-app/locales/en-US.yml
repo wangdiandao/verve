@@ -1358,6 +1358,14 @@ settings:
       open_logs_dir: "Logs Directory"
       open_runtime_dir: "Runtime Directory"
       open_dir_error: "Failed to open directory: %{error}"
+    network_check:
+      title: "Network check"
+      sheet: "System route check"
+      address: "Target URL"
+      dns: "DNS lookup"
+      skipped: "Skipped"
+      failed: "Failed"
+      timeout: "Timeout"
     diagnostics:
       title: "Diagnostics"
       preview_btn: "Preview Diagnostics"

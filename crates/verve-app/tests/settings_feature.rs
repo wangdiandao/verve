@@ -1171,6 +1171,12 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         });
         let _ = window.draw(cx);
 
+        settings_view.update(cx, |v, cx| v.open_network_check_sheet(window, cx));
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &"network-run".into()).is_some());
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        let _ = window.draw(cx);
+
         settings_view.update(cx, |v, cx| {
             v.open_local_backup_sheet(window, cx);
         });

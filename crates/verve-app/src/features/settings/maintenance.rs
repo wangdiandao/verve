@@ -1650,6 +1650,18 @@ impl SettingsView {
             .detach();
     }
 
+    /// Opens a cancellable system route check in the settings sheet host.
+    pub fn open_network_check_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        let sheet = cx.new(|cx| super::network_check::NetworkCheck::new(commands, window, cx));
+        let title = rust_i18n::t!("settings.maintenance.network_check.sheet").into_owned();
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, sheet.into()).width(px(560.0)),
+            window,
+            cx,
+        );
+    }
+
     /// Opens the scoped `640px` [`DiagnosticPreviewSheet`] in the shell's right-hand side sheet host.
     pub fn open_diagnostic_preview_sheet(
         &self,
@@ -2212,6 +2224,18 @@ impl SettingsView {
             });
         });
 
+        let check_view = cx.weak_entity();
+        let check = Button::tonal(
+            "settings-network-check",
+            rust_i18n::t!("settings.maintenance.network_check.title").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::LAN))
+        .on_activate(move |window, cx| {
+            let _ = check_view.update(cx, |this, cx| {
+                this.open_network_check_sheet(window, cx);
+            });
+        });
         let preview_view = cx.weak_entity();
         let preview_btn = Button::tonal(
             "settings-diagnostics-preview",
@@ -2250,6 +2274,7 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
+                .child(self.target(super::Field::NetworkCheck, check))
                 .child(self.target(super::Field::Diagnostics, preview_btn))
                 .child(export_btn),
             &tokens,
