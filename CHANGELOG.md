@@ -64,8 +64,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Reject static proxy dialer loops before replacing the active configuration.
 - Read FlClash SQLite profiles and rules with text sort keys, restore hyphenated rule names and identify the source dependencies of custom profiles during import.
-- Keep the displayed version and release notes paired with the installer during background update checks.
 - Disconnecting a connection now preserves the hyphens in its Mihomo ID so the kernel closes the requested connection.
+- Keep the displayed version and release notes paired with the installer during background update checks.
 - Defer installation during service maintenance. If Mihomo fails to stop, Verve cancels installation and attempts to restore the running kernel and system proxy.
 
 ## 0.8.0 - 2026-12-21
