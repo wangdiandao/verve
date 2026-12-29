@@ -60,6 +60,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_unfix_proxy(&group).await;
                 send_reply("unfix_proxy", reply, res);
             }
+            ProxyCommand::DiagnoseTarget {
+                target,
+                timeout,
+                reply,
+            } => {
+                self.spawn_system_probe(target, timeout, reply);
+            }
             ProxyCommand::ProbeTarget {
                 node,
                 target,
@@ -886,6 +893,13 @@ impl DelayTests {
 
     fn child_token(&self) -> CancellationToken {
         self.generation_token.child_token()
+    }
+
+    fn try_acquire_probe(&self) -> Option<[tokio::sync::OwnedSemaphorePermit; 2]> {
+        Some([
+            Arc::clone(&self.target_slot).try_acquire_owned().ok()?,
+            self.semaphore().try_acquire_owned().ok()?,
+        ])
     }
 
     fn semaphore(&self) -> Arc<Semaphore> {

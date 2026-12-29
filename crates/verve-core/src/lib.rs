@@ -2,6 +2,8 @@
 
 mod client_import;
 mod commands;
+mod system_probe;
+pub use system_probe::{ProbeStage, StageResult, SystemProbeReport};
 mod connection_stats;
 mod coordinator;
 mod diagnostics;
