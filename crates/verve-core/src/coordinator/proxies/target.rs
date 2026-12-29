@@ -39,10 +39,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = reply.send(report(node, Outcome::Unavailable));
             return;
         }
-        let (Ok(slot), Ok(permit)) = (
-            Arc::clone(&self.delay_tests.target_slot).try_acquire_owned(),
-            self.delay_tests.semaphore().try_acquire_owned(),
-        ) else {
+        let Some(permits) = self.delay_tests.try_acquire_probe() else {
             let _ = reply.send(report(node, Outcome::Busy));
             return;
         };
@@ -51,10 +48,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let snapshots = Arc::clone(&self.snapshots);
         let kernel = Arc::clone(&self.kernel);
         let cancel = self.delay_tests.child_token();
-        let timeout = timeout.clamp(
-            Duration::from_millis(1),
-            Duration::from_millis(verve_config::MAX_DELAY_TEST_TIMEOUT_MS),
-        );
+        let timeout = probe_timeout(timeout);
         tokio::spawn(async move {
             let probe = kernel.test_delay(&node, target.0.as_str(), timeout);
             let outcome = tokio::select! {
@@ -74,8 +68,44 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 || current.runtime.kernel_generation != generation
                 || current.runtime.active_profile_id != profile
                 || current.proxies.probe_route(&node) != route;
-            drop((permit, slot));
+            drop(permits);
             let _ = reply.send(report(node, if stale { Outcome::Stale } else { outcome }));
         });
     }
+
+    pub(super) fn spawn_system_probe(
+        &self,
+        target: ProbeTarget,
+        timeout: Duration,
+        mut reply: oneshot::Sender<Result<crate::SystemProbeReport, CoreError>>,
+    ) {
+        use crate::SystemProbeReport;
+        if reply.is_closed() {
+            return;
+        }
+        let Some(permits) = self.delay_tests.try_acquire_probe() else {
+            let _ = reply.send(Ok(SystemProbeReport::Busy));
+            return;
+        };
+        let cancel = self.delay_tests.child_token();
+        let shutdown = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = reply.closed() => return,
+                () = shutdown.cancelled() => return,
+                () = cancel.cancelled() => SystemProbeReport::Cancelled,
+                report = crate::system_probe::diagnose(target, probe_timeout(timeout)) => report,
+            };
+            drop(permits);
+            let _ = reply.send(Ok(result));
+        });
+    }
+}
+
+fn probe_timeout(timeout: Duration) -> Duration {
+    timeout.clamp(
+        Duration::from_millis(1),
+        Duration::from_millis(verve_config::MAX_DELAY_TEST_TIMEOUT_MS),
+    )
 }

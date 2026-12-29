@@ -182,3 +182,169 @@ async fn dropping_the_probe_future_releases_the_slot_and_stops_io() {
     );
     handle.shutdown().await.unwrap();
 }
+
+mod system_route {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use verve_core::{ProbeStage::*, StageResult::*, SystemProbeReport::*};
+
+    #[tokio::test]
+    async fn stopped_kernel_reports_headers_without_following_redirect_or_retaining_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = spawn_truthfulness_coordinator(
+            dir.path(),
+            "system-route",
+            Arc::new(ReliabilityMockKernel::new()),
+            &InMemorySystemProxyBackend::default(),
+        )
+        .await;
+        assert!(!handle.snapshot().runtime.kernel_running);
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let origin = format!("http://localhost:{}", addr.port());
+        let url = format!("{origin}/private?token=hidden");
+        let serve = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let text = String::from_utf8(request).unwrap();
+            assert!(text.starts_with("HEAD /private?token=hidden HTTP/1.1\r\n"));
+            assert!(
+                text.to_lowercase()
+                    .contains(&format!("host: localhost:{}", addr.port()))
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /hidden\r\nContent-Length: 1000\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let bus = handle.bus();
+        let (result, ()) = tokio::time::timeout(LIMIT + LIMIT, async {
+            tokio::join!(bus.diagnose_target(&url, LIMIT), serve)
+        })
+        .await
+        .unwrap();
+        let report = result.unwrap();
+        assert!(!format!("{report:?}").contains("hidden"));
+        let Attempted {
+            origin: actual,
+            stages,
+            status,
+        } = report
+        else {
+            panic!()
+        };
+        assert_eq!(origin, actual);
+        assert_eq!(status, Some(302));
+        assert!(matches!(
+            stages.as_slice(),
+            [
+                (Dns, Completed(_)),
+                (Tcp, Completed(_)),
+                (Http, Completed(_))
+            ]
+        ));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_failure_stops_before_http_and_ip_literal_skips_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = spawn_truthfulness_coordinator(
+            dir.path(),
+            "system-tls",
+            Arc::new(ReliabilityMockKernel::new()),
+            &InMemorySystemProxyBackend::default(),
+        )
+        .await;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let serve = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let bus = handle.bus();
+        let (result, ()) = tokio::time::timeout(LIMIT + LIMIT, async {
+            tokio::join!(bus.diagnose_target(&url, LIMIT), serve)
+        })
+        .await
+        .unwrap();
+        let Attempted {
+            stages,
+            status: None,
+            ..
+        } = result.unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            stages.as_slice(),
+            [(Tcp, Completed(_)), (Tls, Failed(_))]
+        ));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_system_probe_closes_socket_and_releases_shared_slot_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = spawn_truthfulness_coordinator(
+            dir.path(),
+            "system-cancel",
+            Arc::new(ReliabilityMockKernel::new()),
+            &InMemorySystemProxyBackend::default(),
+        )
+        .await;
+        handle.bus().start_kernel().await.unwrap();
+        handle.bus().refresh_proxies().await.unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let bus = handle.bus().clone();
+        let target = url.clone();
+        let pending = tokio::spawn(async move { bus.diagnose_target(&target, LIMIT).await });
+        let (mut socket, _) = tokio::time::timeout(LIMIT, server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let bus = handle.bus();
+        assert_eq!(
+            bus.probe_target("hk-01", URL, LIMIT).await.unwrap().outcome,
+            Outcome::Busy
+        );
+        assert_eq!(bus.diagnose_target(&url, LIMIT).await.unwrap(), Busy);
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let mut buf = Vec::new();
+        tokio::time::timeout(LIMIT, socket.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let report = bus
+            .diagnose_target(&url, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let Attempted {
+            stages,
+            status: None,
+            ..
+        } = report
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            stages.as_slice(),
+            [(Tcp, Completed(_)), (Http, Timeout(_))]
+        ));
+        handle.shutdown().await.unwrap();
+    }
+}

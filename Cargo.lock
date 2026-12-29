@@ -8593,7 +8593,11 @@ name = "verve-core"
 version = "0.8.0"
 dependencies = [
  "arc-swap",
+ "bytes",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "rand 0.10.5",
  "regex 1.13.2",
@@ -8608,6 +8612,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "verve-compiler",
@@ -8617,6 +8622,7 @@ dependencies = [
  "verve-protocol",
  "verve-sync",
  "verve-sys",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zip",
 ]
