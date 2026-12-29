@@ -5,6 +5,11 @@
 //! [`KEEP_LOCAL_SAFETY_SNAPSHOTS_PER_KIND`] newest snapshots per category without ever touching
 //! manual backups, and restore atomically through `archive::apply_restore_files_and_commit`.
 
+mod journal;
+use journal::Intent;
+pub(crate) use journal::JOURNAL;
+pub use journal::recover_interrupted_restore;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -321,10 +326,11 @@ pub fn prune_local_safety_snapshots_for_kind(
     keep: usize,
 ) -> Result<usize, SyncError> {
     let entries = scan_managed_safety_snapshots(&manager.backups_dir())?;
+    let pending = journal::pending_snapshot(manager)?;
     let mut removed = 0usize;
     let mut seen_for_kind = 0usize;
-    for (_, parsed, dir) in entries {
-        if parsed.kind != kind {
+    for (id, parsed, dir) in entries {
+        if parsed.kind != kind || pending.as_deref() == Some(id.as_str()) {
             continue;
         }
         seen_for_kind += 1;
@@ -371,20 +377,7 @@ pub fn restore_local_safety_snapshot(
             "invalid local safety snapshot id `{id}`"
         )));
     }
-    let dir = manager.backups_dir().join(id);
-    let meta = match std::fs::symlink_metadata(&dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SyncError::NotFound(id.to_owned()));
-        }
-        Err(err) => return Err(SyncError::Io(err)),
-    };
-    if !meta.file_type().is_dir() {
-        return Err(SyncError::InvalidArchive(format!(
-            "local safety snapshot `{id}` is not a regular directory"
-        )));
-    }
-    restore_plain_snapshot_dir(manager, &dir)
+    restore_snapshot(manager, &manager.backups_dir().join(id), Intent::Start(id))
 }
 
 /// Validates and atomically restores a plain safety snapshot directory (`settings.toml`,
@@ -396,6 +389,14 @@ pub fn restore_local_safety_snapshot(
 pub fn restore_plain_snapshot_dir(
     manager: &ConfigManager,
     snapshot_dir: &Path,
+) -> Result<SyncableConfig, SyncError> {
+    restore_snapshot(manager, snapshot_dir, Intent::Plain)
+}
+
+fn restore_snapshot(
+    manager: &ConfigManager,
+    snapshot_dir: &Path,
+    intent: Intent<'_>,
 ) -> Result<SyncableConfig, SyncError> {
     if manager.is_read_only(SchemaDomain::Syncable) {
         return Err(SyncError::InvalidConfig(
@@ -459,9 +460,11 @@ pub fn restore_plain_snapshot_dir(
         |name| manager.override_path(name).map(|_| ()),
     )?;
 
-    apply_restore_files_and_commit(manager, &profiles, &overrides, || {
-        manager.save_syncable(&restored)?;
-        Ok(())
+    intent.commit(manager, &settings_toml, &profiles, &overrides, || {
+        apply_restore_files_and_commit(manager, &profiles, &overrides, || {
+            manager.save_syncable(&restored)?;
+            Ok(())
+        })
     })?;
 
     Ok(restored)
@@ -628,6 +631,163 @@ mod tests {
             )
             .expect("write override");
         manager
+    }
+
+    #[test]
+    fn interrupted_snapshot_replay_is_pinned_and_retries_only_the_validated_content() {
+        for (kind, tag) in [
+            (LocalSafetySnapshotKind::Import, Some("flclash")),
+            (LocalSafetySnapshotKind::PreRestore, None),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let manager = seed_manager_with_profile(tmp.path(), 7891, "orig");
+            let snap = create_local_safety_snapshot(&manager, kind, tag).unwrap();
+            let dir = manager.backups_dir().join(&snap.id);
+            let marker = manager.backups_dir().join(JOURNAL);
+            let settings = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+            let profiles = BTreeMap::from([(
+                "orig.yaml".into(),
+                std::fs::read(dir.join("profiles/orig.yaml")).unwrap(),
+            )]);
+            let name = ConfigManager::GLOBAL_MERGE_FILE;
+            let file = dir.join("overrides").join(name);
+            let overrides = BTreeMap::from([(name.to_owned(), std::fs::read(&file).unwrap())]);
+
+            manager
+                .write_profile_yaml("extra.yaml", "proxies: []")
+                .unwrap();
+            manager
+                .write_override_file(name, "mixed-port: 9876")
+                .unwrap();
+            let mut modified = manager.load_syncable().unwrap();
+            modified.mixed_port = 9876;
+            manager.save_syncable(&modified).unwrap();
+            manager
+                .write_profile_yaml("orig.yaml", "mode: direct")
+                .unwrap();
+            // Simulate losing the process between writing files and replacing settings.
+            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Intent::Start(&snap.id).commit(&manager, &settings, &profiles, &overrides, || {
+                    apply_restore_files_and_commit(&manager, &profiles, &overrides, || {
+                        panic!("interrupted before commit");
+                    })
+                })
+            }));
+            assert!(interrupted.is_err());
+            drop(manager);
+            let manager = ConfigManager::open(tmp.path()).unwrap();
+            assert!(marker.is_file());
+            assert_eq!(prune_local_safety_snapshots(&manager, 0).unwrap(), 0);
+            assert!(restore_local_safety_snapshot(&manager, &snap.id).is_err());
+
+            std::fs::write(&file, "mixed-port: 7892\n").unwrap();
+            assert!(recover_interrupted_restore(&manager).is_err());
+            assert!(marker.is_file());
+            assert_eq!(manager.load_syncable().unwrap().mixed_port, 9876);
+            assert_eq!(
+                std::fs::read(manager.profile_path("orig.yaml").unwrap()).unwrap(),
+                profiles["orig.yaml"]
+            );
+            std::fs::write(&file, &overrides[name]).unwrap();
+            assert!(recover_interrupted_restore(&manager).unwrap());
+            assert!(!recover_interrupted_restore(&manager).unwrap());
+            assert_eq!(manager.load_syncable().unwrap().mixed_port, 7891);
+            assert_eq!(
+                manager.read_override_file(name).unwrap(),
+                "mixed-port: 7891\n"
+            );
+            assert_eq!(
+                std::fs::read(manager.profile_path("orig.yaml").unwrap()).unwrap(),
+                profiles["orig.yaml"]
+            );
+            assert!(!manager.profile_path("extra.yaml").unwrap().exists());
+            assert_eq!(prune_local_safety_snapshots(&manager, 0).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn incomplete_rollback_keeps_the_marker_until_the_blocked_file_is_writable() {
+        let tmp = TempDir::new().unwrap();
+        let manager = seed_manager_with_profile(tmp.path(), 7891, "orig");
+        let snap =
+            create_local_safety_snapshot(&manager, LocalSafetySnapshotKind::PreRestore, None)
+                .unwrap();
+        let path = manager.profile_path("orig.yaml").unwrap();
+        let name = ConfigManager::GLOBAL_MERGE_FILE;
+        let profiles = BTreeMap::from([("orig.yaml".into(), std::fs::read(&path).unwrap())]);
+        let overrides = BTreeMap::from([(
+            name.to_owned(),
+            manager.read_override_file(name).unwrap().into_bytes(),
+        )]);
+        let settings =
+            std::fs::read_to_string(manager.backups_dir().join(&snap.id).join("settings.toml"))
+                .unwrap();
+        manager
+            .write_profile_yaml("orig.yaml", "mode: rule")
+            .unwrap();
+        let result =
+            Intent::Start(&snap.id).commit(&manager, &settings, &profiles, &overrides, || {
+                apply_restore_files_and_commit(&manager, &profiles, &overrides, || {
+                    std::fs::remove_file(&path)?;
+                    std::fs::create_dir(&path)?;
+                    Err(SyncError::Backend("injected settings error".into()))
+                })
+            });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("rollback could not be verified")
+        );
+        assert!(recover_interrupted_restore(&manager).is_err());
+        assert!(manager.backups_dir().join(JOURNAL).exists());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(recover_interrupted_restore(&manager).unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), profiles["orig.yaml"]);
+        assert!(!manager.backups_dir().join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn failed_validation_and_ordinary_write_errors_leave_no_replay() {
+        let tmp = TempDir::new().unwrap();
+        let manager = seed_manager_with_profile(tmp.path(), 7891, "orig");
+        let snap = create_local_safety_snapshot(
+            &manager,
+            LocalSafetySnapshotKind::Import,
+            Some("flclash"),
+        )
+        .unwrap();
+        let dir = manager.backups_dir().join(&snap.id);
+        let marker = manager.backups_dir().join(JOURNAL);
+        let settings = dir.join("settings.toml");
+        let valid = std::fs::read(&settings).unwrap();
+        std::fs::write(&settings, "invalid = [").unwrap();
+        assert!(restore_local_safety_snapshot(&manager, &snap.id).is_err());
+        assert!(!marker.exists());
+        std::fs::write(&marker, format!("snapshot:../escape:{}", "0".repeat(64))).unwrap();
+        assert!(matches!(
+            recover_interrupted_restore(&manager),
+            Err(SyncError::InvalidConfig(_))
+        ));
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(settings, valid).unwrap();
+        // A directory cannot be atomically replaced by an override file.
+        let blocked = manager
+            .overrides_dir()
+            .join(ConfigManager::GLOBAL_MERGE_FILE);
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        manager
+            .write_profile_yaml("orig.yaml", "mode: rule")
+            .unwrap();
+        assert!(restore_local_safety_snapshot(&manager, &snap.id).is_err());
+        assert_eq!(
+            manager.read_profile_yaml("orig.yaml").unwrap(),
+            "mode: rule"
+        );
+        assert!(!marker.exists());
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(!recover_interrupted_restore(&manager).unwrap());
     }
 
     #[test]

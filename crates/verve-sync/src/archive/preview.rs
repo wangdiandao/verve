@@ -1,7 +1,7 @@
-//! Read-only restore planning and crash recovery for encrypted backups.
+//! Read-only restore planning for encrypted backups.
 
 use super::*;
-use crate::{LocalSafetySnapshot, LocalSafetySnapshotKind};
+use crate::LocalSafetySnapshot;
 
 /// A profile-level comparison. Only display names and counts are exposed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -220,26 +220,4 @@ impl PreparedRestore {
         }
         commit_with_safety_snapshot(manager, self.archive)
     }
-}
-
-pub(super) const JOURNAL: &str = "restore.pending";
-
-/// Restore the last complete safety snapshot after an interrupted file transaction.
-/// A failed recovery keeps the marker for another attempt on the next startup.
-pub fn recover_interrupted_restore(manager: &ConfigManager) -> Result<bool, SyncError> {
-    let path = manager.backups_dir().join(JOURNAL);
-    let id = match std::fs::read_to_string(&path) {
-        Ok(id) => id,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if !matches!(
-        crate::classify_local_safety_snapshot_id(&id),
-        Some((LocalSafetySnapshotKind::PreRestore, _, _))
-    ) {
-        return Err(SyncError::InvalidConfig("invalid restore marker".into()));
-    }
-    crate::restore_local_safety_snapshot(manager, &id)?;
-    std::fs::remove_file(path)?;
-    Ok(true)
 }
