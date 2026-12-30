@@ -1114,6 +1114,9 @@ pub struct ProfilesSlice {
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.
     pub global_script_enabled: bool,
+    /// Ordered runtime rules for local previews, shared across snapshot revisions.
+    #[serde(skip)]
+    pub compiled_rules: Option<std::sync::Arc<verve_config::rule_preview::CompiledRules>>,
     /// Enabled global quick rules. Settings retain the complete ordered list by scope.
     #[serde(default)]
     pub quick_rules: Vec<String>,

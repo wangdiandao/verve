@@ -108,11 +108,12 @@ fn no_false_positives_for_different_options_networks_and_opaque_rules() {
         assert_eq!(preview.findings.len(), 1);
         assert_eq!(preview.findings[0].relation, Relation::Shadows);
     }
-    assert!(
+    assert_eq!(
         cfg.preview_quick_rule(None, "DOMAIN,x,REJECT")
             .unwrap()
-            .findings
-            .is_empty()
+            .findings[0]
+            .relation,
+        Relation::Shadows
     );
     assert!(cfg.preview_quick_rule(None, "MATCH,Proxy").is_err());
 }
@@ -155,4 +156,106 @@ fn a_policy_conflict_is_visible_even_after_many_covered_rules() {
     assert_eq!(result.remaining, 2);
     assert_eq!(result.findings.last().unwrap().relation, Relation::Conflict);
     assert_eq!(result.findings.last().unwrap().position, Some(6));
+}
+
+use verve_config::rule_preview::CompiledRules;
+
+#[test]
+fn compiled_tail_keeps_base_duplicates_and_stops_at_fallback() {
+    let injected = "DOMAIN,a.example.org,REJECT";
+    let mut cfg = config(&[injected]);
+    cfg.active_profile_id = Some("p".into());
+    let mut active = CompiledRules {
+        profile_id: "p".into(),
+        rules: [injected, injected, "MATCH,DIRECT", injected]
+            .map(String::from)
+            .into(),
+    };
+    let preview = |active: &CompiledRules| {
+        cfg.preview_with_compiled_rules(None, "DOMAIN-SUFFIX,example.org,DIRECT", Some(active))
+            .unwrap()
+    };
+    let result = preview(&active);
+    assert!(result.base_checked);
+    assert_eq!(result.findings.len(), 2);
+    assert_eq!(result.findings[0].source, Source::Global);
+    assert_eq!(result.findings[1].source, Source::Base);
+    assert_eq!(result.findings[1].position, Some(3));
+    active.profile_id = "q".into();
+    assert!(!preview(&active).base_checked);
+    active.profile_id = "p".into();
+    active.rules[0] = "DOMAIN,other.net,DIRECT".into();
+    assert!(!preview(&active).base_checked);
+    assert_eq!(preview(&active).findings.len(), 1);
+}
+
+#[test]
+fn nested_logic_distinguishes_full_and_partial_coverage() {
+    let cfg = config(&[]);
+    let active = CompiledRules {
+        profile_id: "p".into(),
+        rules: [
+            "AND,((OR,((DOMAIN,a.example.org),(DOMAIN,b.example.org))),(NETWORK,TCP)),REJECT",
+            "OR,((DOMAIN,a.example.org),(DOMAIN,other.net)),DIRECT",
+            "NOT,((NOT,((DOMAIN-SUFFIX,example.org)))),REJECT",
+            "DOMAIN,notexample.org,DIRECT",
+        ]
+        .map(String::from)
+        .into(),
+    };
+    let result = cfg
+        .preview_with_compiled_rules(Some("p"), "DOMAIN-SUFFIX,example.org,DIRECT", Some(&active))
+        .unwrap();
+    assert_eq!(
+        result
+            .findings
+            .iter()
+            .map(|h| h.relation)
+            .collect::<Vec<_>>(),
+        [Relation::Shadows, Relation::Partial, Relation::Conflict]
+    );
+    assert_eq!(result.remaining, 0);
+}
+
+#[test]
+fn logical_equivalence_and_negated_coverage_respect_priority() {
+    let cfg = config(&["AND,((DOMAIN,x.org),(NETWORK,TCP)),REJECT"]);
+    let result = cfg
+        .preview_quick_rule(None, "AND,((NETWORK,TCP),(DOMAIN,x.org)),DIRECT")
+        .unwrap();
+    assert_eq!(result.findings[0].relation, Relation::Conflict);
+    let mut cfg = config(&["NOT,((DOMAIN-SUFFIX,x.org)),REJECT"]);
+    cfg.quick_rules[0].profile_id = Some("p".into());
+    cfg.active_profile_id = Some("p".into());
+    assert_eq!(
+        cfg.preview_quick_rule(None, "DOMAIN,other.org,DIRECT")
+            .unwrap()
+            .findings[0]
+            .relation,
+        Relation::Blocked
+    );
+    assert!(
+        cfg.preview_quick_rule(None, "DOMAIN,a.x.org,DIRECT")
+            .unwrap()
+            .findings
+            .is_empty()
+    );
+}
+
+#[test]
+fn malformed_or_excessive_expressions_are_skipped() {
+    use verve_config::rule_preview::supports_logical_rule;
+    for rule in [
+        "AND,((DOMAIN,x)),DIRECT",
+        "NOT,((DOMAIN,x),(NETWORK,TCP)),DIRECT",
+        "OR,((DOMAIN,x),(UNKNOWN,x)),DIRECT",
+        "OR,((DOMAIN,x),(DOMAIN,y),DIRECT",
+    ] {
+        assert!(!supports_logical_rule(rule));
+    }
+    let deep = (0..20).fold("DOMAIN,x".to_owned(), |s, _| format!("NOT,(({s}))"));
+    let wide = format!("OR,({})", vec!["(DOMAIN,x)"; 65].join(","));
+    for expression in [deep, wide, format!("NOT,((DOMAIN,{}))", "x".repeat(8192))] {
+        assert!(!supports_logical_rule(&format!("{expression},DIRECT")));
+    }
 }

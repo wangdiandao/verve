@@ -1,7 +1,14 @@
 //! Static comparisons of a proposed addition against the ordered routing overrides.
 use crate::{ConfigError, QuickRule, SyncableConfig};
-use ipnet::IpNet;
+mod condition;
+use condition::Condition;
 use std::collections::HashSet;
+
+/// Whether a complete logical rule is within the supported preview grammar and limits.
+pub fn supports_logical_rule(rule: &str) -> bool {
+    matches!(rule.split_once(','), Some(("AND" | "OR" | "NOT", _)))
+        && Condition::parse(rule).is_some()
+}
 
 /// Effect of adding the rule in its own scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +24,7 @@ pub enum Source {
     Profile,
     Global,
     Fragment(String),
+    Base,
 }
 
 /// Relationship to the candidate in the proposed order.
@@ -32,6 +40,8 @@ pub enum Relation {
     Shadows,
     /// An earlier rule retains a narrower exception.
     Exception,
+    /// Some logical alternatives are covered and others are disjoint.
+    Partial,
 }
 
 /// One comparison in the preview.
@@ -53,6 +63,23 @@ pub struct Preview {
     pub findings: Vec<Finding>,
     /// Additional matches beyond the displayed examples.
     pub remaining: usize,
+    /// True when the committed rule prefix was verified for this profile.
+    pub base_checked: bool,
+}
+
+/// Ordered rules from the last committed configuration. No YAML credentials are retained.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CompiledRules {
+    pub profile_id: String,
+    pub rules: Vec<String>,
+}
+
+impl std::fmt::Debug for CompiledRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledRules")
+            .field("count", &self.rules.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncableConfig {
@@ -61,6 +88,16 @@ impl SyncableConfig {
         &self,
         scope: Option<&str>,
         raw: &str,
+    ) -> Result<Preview, ConfigError> {
+        self.preview_with_compiled_rules(scope, raw, None)
+    }
+
+    /// Compare against the post-override YAML only if it belongs to the selected profile.
+    pub fn preview_with_compiled_rules(
+        &self,
+        scope: Option<&str>,
+        raw: &str,
+        compiled: Option<&CompiledRules>,
     ) -> Result<Preview, ConfigError> {
         let normalized = QuickRule::normalize(raw)?;
         let profile = scope.or(self.active_profile_id.as_deref());
@@ -81,7 +118,14 @@ impl SyncableConfig {
             .into_iter()
             .flat_map(|id| self.rule_library.fragment_rules(id))
             .map(|(name, text)| (None, Some(name), text));
+        let base = compiled
+            .filter(|active| Some(active.profile_id.as_str()) == profile)
+            .and_then(|active| {
+                let prefix = self.rule_library.resolve(self, &active.profile_id);
+                active.rules.strip_prefix(prefix.as_slice())
+            });
         let mut result = Preview {
+            base_checked: base.is_some(),
             addition,
             position: None,
             findings: vec![],
@@ -90,11 +134,25 @@ impl SyncableConfig {
         let mut seen = HashSet::new();
         let mut before = true;
         let mut blocked = false;
-        for (owner, fragment, text) in quick.chain(fragments) {
-            let same = text.eq_ignore_ascii_case(rule);
-            let first = seen.insert(text.to_ascii_lowercase());
-            let position = first.then_some(seen.len());
-            if same && fragment.is_none() && owner == scope {
+        let overrides = quick.chain(fragments).map(|item| (None, item));
+        let yaml = base
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .take_while(|(_, text)| {
+                let kind = text.split(',').next().unwrap_or_default().trim();
+                !kind.eq_ignore_ascii_case("MATCH") && !kind.eq_ignore_ascii_case("FINAL")
+            })
+            .map(|(index, text)| (Some(index), (None, None, text.as_str())));
+        for (base_index, (owner, fragment, text)) in overrides.chain(yaml) {
+            let same = if base_index.is_some() {
+                text == rule
+            } else {
+                text.eq_ignore_ascii_case(rule)
+            };
+            let first = base_index.is_some() || seen.insert(text.to_ascii_lowercase());
+            let position = first.then_some(seen.len() + base_index.map_or(0, |i| i + 1));
+            if base_index.is_none() && same && fragment.is_none() && owner == scope {
                 result.position = position;
                 before = false;
                 if blocked {
@@ -122,13 +180,15 @@ impl SyncableConfig {
                     Relation::Exception
                 } else if !before && wider {
                     Relation::Shadows
+                } else if a.overlaps_branches(&b) {
+                    Relation::Partial
                 } else {
                     continue;
                 }
             } else {
                 continue;
             };
-            let blocker = before && relation != Relation::Exception;
+            let blocker = before && !matches!(relation, Relation::Exception | Relation::Partial);
             if blocked {
                 continue;
             }
@@ -149,10 +209,14 @@ impl SyncableConfig {
                     continue;
                 }
             }
-            let source = match (owner, fragment) {
-                (_, Some(name)) => Source::Fragment(name.to_owned()),
-                (Some(_), _) => Source::Profile,
-                _ => Source::Global,
+            let source = if base_index.is_some() {
+                Source::Base
+            } else {
+                match (owner, fragment) {
+                    (_, Some(name)) => Source::Fragment(name.to_owned()),
+                    (Some(_), _) => Source::Profile,
+                    _ => Source::Global,
+                }
             };
             result.findings.push(Finding {
                 source,
@@ -162,67 +226,5 @@ impl SyncableConfig {
             });
         }
         Ok(result)
-    }
-}
-
-struct Condition<'a> {
-    kind: &'a str,
-    payload: &'a str,
-    policy: &'a str,
-    no_resolve: bool,
-    network: Option<IpNet>,
-}
-
-impl<'a> Condition<'a> {
-    fn parse(rule: &'a str) -> Option<Self> {
-        let mut fields = rule.split(',');
-        let (kind, payload, policy) = (fields.next()?, fields.next()?, fields.next()?);
-        let no_resolve = match fields.next() {
-            None => false,
-            Some("no-resolve") if fields.next().is_none() => true,
-            _ => return None,
-        };
-        let network = match kind {
-            "IP-CIDR" | "IP-CIDR6" => Some(payload.parse().ok()?),
-            "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD"
-                if payload.is_ascii()
-                    && !payload.contains(['*', '+'])
-                    && !payload.starts_with('.') =>
-            {
-                None
-            }
-            "PROCESS-NAME" | "PROCESS-PATH" | "GEOIP" | "GEOSITE" => None,
-            _ => return None,
-        };
-        Some(Self {
-            kind,
-            payload,
-            policy,
-            no_resolve,
-            network,
-        })
-    }
-
-    fn covers(&self, other: &Self) -> bool {
-        if self.no_resolve != other.no_resolve {
-            return false;
-        }
-        if let (Some(a), Some(b)) = (self.network, other.network) {
-            return a.contains(&b);
-        }
-        let (a, b) = (self.payload, other.payload);
-        match (self.kind, other.kind) {
-            ("DOMAIN-SUFFIX", "DOMAIN" | "DOMAIN-SUFFIX") => {
-                b.eq_ignore_ascii_case(a)
-                    || (b.len() > a.len()
-                        && b.as_bytes()[b.len() - a.len() - 1] == b'.'
-                        && b[b.len() - a.len()..].eq_ignore_ascii_case(a))
-            }
-            ("DOMAIN-KEYWORD", "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") => {
-                b.to_ascii_lowercase().contains(&a.to_ascii_lowercase())
-            }
-            ("DOMAIN", "DOMAIN") => a.eq_ignore_ascii_case(b),
-            _ => self.kind == other.kind && a == b,
-        }
     }
 }

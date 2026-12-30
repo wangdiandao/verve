@@ -761,6 +761,22 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     let active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(active_yaml.contains("DOMAIN-SUFFIX,example.org,DIRECT"));
 
+    let preview = snap
+        .settings
+        .syncable
+        .preview_with_compiled_rules(
+            None,
+            "DOMAIN,base.example,REJECT",
+            snap.profiles.compiled_rules.as_deref(),
+        )
+        .unwrap();
+    assert!(preview.base_checked);
+    assert_eq!(preview.findings[0].position, Some(3));
+    assert_eq!(
+        preview.findings[0].relation,
+        verve_config::rule_preview::Relation::Conflict
+    );
+
     // Remove rule case-insensitively.
     handle
         .bus()
@@ -893,6 +909,19 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     bus.activate_profile("p2").await.unwrap();
     let yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(yaml.contains(global) && !yaml.contains(second) && !yaml.contains(first));
+    let switched = handle.snapshot();
+    let active = switched.profiles.compiled_rules.as_deref().unwrap();
+    assert_eq!(active.profile_id, "p2");
+    assert!(
+        active
+            .rules
+            .iter()
+            .any(|line| line == "DOMAIN,other.example,DIRECT")
+    );
+    assert_eq!(
+        snap.profiles.compiled_rules.as_deref().unwrap().profile_id,
+        "p1"
+    );
     bus.delete_profile("p1").await.unwrap();
     assert_eq!(handle.snapshot().settings.syncable.quick_rules.len(), 1);
     assert!(bus.edit_quick_rule(local, first.into(), Add).await.is_err());

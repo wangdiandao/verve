@@ -1301,6 +1301,18 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
             // Empty payload rejected for DOMAIN-SUFFIX
             assert!(!sheet.update(cx, |s, cx| s.add_rule(window, cx)));
 
+            sheet.update(cx, |s, cx| {
+                s.select_rule_type("OR", cx);
+                s.select_policy("Proxy", cx);
+                s.set_payload("((DOMAIN,example.org))", window, cx);
+                assert!(!s.add_rule(window, cx));
+                s.set_payload("((DOMAIN,example.org),(NETWORK,TCP))", window, cx);
+                assert_eq!(
+                    s.preview_rule().as_deref(),
+                    Ok("OR,((DOMAIN,example.org),(NETWORK,TCP)),Proxy")
+                );
+            });
+
             // Add manual DOMAIN-SUFFIX rule
             sheet.update(cx, |s, cx| {
                 s.select_rule_type("DOMAIN-SUFFIX", cx);

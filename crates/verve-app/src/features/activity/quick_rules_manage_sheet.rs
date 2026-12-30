@@ -82,6 +82,9 @@ pub const MANUAL_QUICK_RULE_TYPES: &[&str] = &[
     "PROCESS-PATH",
     "GEOIP",
     "GEOSITE",
+    "AND",
+    "OR",
+    "NOT",
 ];
 
 /// Validates and formats `(rule_type, payload, policy)` into a canonical Mihomo rule line.
@@ -109,6 +112,13 @@ pub fn format_manual_quick_rule(
     let raw_payload = payload.trim();
     if raw_payload.is_empty() || raw_payload.contains(['\r', '\n']) {
         return Err(rust_i18n::t!("activity.rules.quick_rules_error_payload").into_owned());
+    }
+
+    if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        let line = format!("{kind},{raw_payload},{policy}");
+        return verve_core::config::rule_preview::supports_logical_rule(&line)
+            .then_some(line)
+            .ok_or_else(|| rust_i18n::t!("activity.rules.invalid_expression").into_owned());
     }
 
     // Strip an optional trailing `,no-resolve` option from payload cleanly so users typing
@@ -493,8 +503,11 @@ impl QuickRulesManageSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextFieldState> {
-        let desired_placeholder =
-            rust_i18n::t!("activity.rules.quick_rules_payload_placeholder").into_owned();
+        let desired_placeholder = match self.selected_rule_type.as_str() {
+            "AND" | "OR" => "((DOMAIN,example.org),(NETWORK,TCP))".to_owned(),
+            "NOT" => "((DOMAIN,example.org))".to_owned(),
+            _ => rust_i18n::t!("activity.rules.quick_rules_payload_placeholder").into_owned(),
+        };
         if let Some(state) = &self.payload_state {
             if state.read(cx).presentation().placeholder().as_ref() != desired_placeholder.as_str()
             {
@@ -1033,6 +1046,11 @@ mod tests {
                 .unwrap(),
             r"PROCESS-PATH,C:\Users\Doe, John\app.exe,Proxy"
         );
+        assert_eq!(
+            format_manual_quick_rule("AND", "((DOMAIN,x),(NETWORK,TCP))", "DIRECT").unwrap(),
+            "AND,((DOMAIN,x),(NETWORK,TCP)),DIRECT"
+        );
+        assert!(format_manual_quick_rule("NOT", "((DOMAIN,x),(NETWORK,TCP))", "DIRECT").is_err());
         assert!(!MANUAL_QUICK_RULE_TYPES.contains(&"MATCH"));
         assert!(MANUAL_QUICK_RULE_TYPES.contains(&"PROCESS-PATH"));
         assert!(format_manual_quick_rule("MATCH", "ignored", "DIRECT").is_err());
