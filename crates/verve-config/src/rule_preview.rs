@@ -1,6 +1,9 @@
 //! Static comparisons of a proposed addition against the ordered routing overrides.
 use crate::{ConfigError, QuickRule, SyncableConfig};
 mod condition;
+mod index;
+/// Maximum number of entries indexed from one local or cached rule set.
+pub const MAX_INDEX_ENTRIES: usize = 65_536;
 mod inline;
 use condition::Condition;
 use std::collections::HashSet;
@@ -53,6 +56,10 @@ pub struct Finding {
     /// One-based priority after adding. None for a deduplicated later copy.
     pub position: Option<usize>,
     pub relation: Relation,
+    /// Zero-based offset in the committed list before the proposed addition.
+    pub compiled_index: Option<usize>,
+    /// Stable identifier for an editable quick rule.
+    pub quick_id: Option<String>,
 }
 
 /// A preview never modifies settings or contacts the kernel.
@@ -64,6 +71,8 @@ pub struct Preview {
     pub findings: Vec<Finding>,
     /// Additional matches beyond the displayed examples.
     pub remaining: usize,
+    /// Zero-based page when browsing in rule order, or None for the priority summary.
+    pub page: Option<usize>,
     /// True when the committed rule prefix was verified for this profile.
     pub base_checked: bool,
 }
@@ -73,7 +82,8 @@ pub struct Preview {
 pub struct CompiledRules {
     pub profile_id: String,
     pub rules: Vec<String>,
-    providers: std::collections::BTreeMap<String, Vec<String>>,
+    providers: std::collections::BTreeMap<String, std::sync::Arc<Vec<String>>>,
+    indexes: std::collections::BTreeMap<String, std::sync::Arc<index::Index>>,
 }
 
 impl CompiledRules {
@@ -112,6 +122,18 @@ impl SyncableConfig {
         raw: &str,
         compiled: Option<&CompiledRules>,
     ) -> Result<Preview, ConfigError> {
+        self.preview_rule_page(scope, raw, compiled, None)
+    }
+
+    /// Browse ordered matches without materializing the entire result set.
+    pub fn preview_rule_page(
+        &self,
+        scope: Option<&str>,
+        raw: &str,
+        compiled: Option<&CompiledRules>,
+        page: Option<usize>,
+    ) -> Result<Preview, ConfigError> {
+        let mut skip = page.unwrap_or_default().saturating_mul(3);
         let normalized = QuickRule::normalize(raw)?;
         let profile = scope.or(self.active_profile_id.as_deref());
         let existing = self.quick_rules.iter().find(|entry| {
@@ -145,6 +167,7 @@ impl SyncableConfig {
             position: None,
             findings: vec![],
             remaining: 0,
+            page,
         };
         let mut seen = HashSet::new();
         let mut before = true;
@@ -181,6 +204,13 @@ impl SyncableConfig {
             }
             let relation = if same {
                 Relation::Duplicate
+            } else if let Some(indexed) =
+                compiled.and_then(|s| index::compare(s, rule, text, before))
+            {
+                let Some(relation) = indexed else {
+                    continue;
+                };
+                relation
             } else if let Some(a) = &candidate
                 && let Some(b) = a.comparison(text, compiled)
             {
@@ -211,16 +241,24 @@ impl SyncableConfig {
                 continue;
             }
             blocked = blocker;
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             if result.findings.len() == 3 {
                 result.remaining += 1;
+                if page.is_some() {
+                    continue;
+                }
                 // A large set of covered rules must not bury a conflicting policy.
                 if blocker {
                     result.findings.pop();
-                } else if relation == Relation::Conflict
-                    && let Some(index) = result
-                        .findings
-                        .iter()
-                        .rposition(|hit| hit.relation != Relation::Conflict)
+                } else if matches!(relation, Relation::Conflict | Relation::Duplicate)
+                    && let Some(index) = result.findings.iter().rposition(|hit| {
+                        hit.relation != Relation::Conflict
+                            && (relation == Relation::Conflict
+                                || hit.relation != Relation::Duplicate)
+                    })
                 {
                     result.findings.remove(index);
                 } else {
@@ -236,7 +274,24 @@ impl SyncableConfig {
                     _ => Source::Global,
                 }
             };
+            let compiled_index = base.and_then(|(active, tail)| {
+                let prefix = active.rules.len() - tail.len();
+                match base_index {
+                    Some(index) => Some(prefix + index),
+                    None => active.rules[..prefix].iter().position(|s| s == text),
+                }
+            });
+            let quick_id = matches!(source, Source::Profile | Source::Global)
+                .then(|| {
+                    self.quick_rules
+                        .iter()
+                        .find(|q| q.enabled && q.profile_id.as_deref() == owner && q.rule == text)
+                        .map(|q| q.id.clone())
+                })
+                .flatten();
             result.findings.push(Finding {
+                compiled_index,
+                quick_id,
                 source,
                 rule: text.to_owned(),
                 position,

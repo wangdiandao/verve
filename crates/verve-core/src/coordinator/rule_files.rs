@@ -35,7 +35,7 @@ pub(super) fn sources(root: &Mapping) -> Vec<RuleFile> {
                 None => "yaml",
                 Some(raw) => raw.as_str()?,
             };
-            if !matches!(format, "yaml" | "text") {
+            if !matches!(format, "yaml" | "text" | "mrs") {
                 return None;
             }
             Some(RuleFile {
@@ -51,9 +51,22 @@ pub(super) fn sources(root: &Mapping) -> Vec<RuleFile> {
 
 pub(super) fn update(runtime: &Path, files: &[RuleFile], compiled: &mut CompiledRules) {
     let mut remaining = 2 * 1024 * 1024;
+    let mut entries = 2 * verve_config::rule_preview::MAX_INDEX_ENTRIES;
     for file in files {
-        let items = read(runtime, &file.path, &file.format, &mut remaining).unwrap_or_default();
-        compiled.add_cached_provider(&file.name, &file.behavior, &items);
+        let items = read(
+            runtime,
+            &file.path,
+            &file.format,
+            &file.behavior,
+            &mut remaining,
+        )
+        .unwrap_or_default();
+        if items.len() > entries {
+            compiled.add_cached_provider(&file.name, &file.behavior, &[]);
+        } else {
+            entries -= items.len();
+            compiled.add_cached_provider(&file.name, &file.behavior, &items);
+        }
     }
 }
 
@@ -90,7 +103,13 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn read(runtime: &Path, path: &Path, format: &str, remaining: &mut u64) -> Option<Vec<Value>> {
+fn read(
+    runtime: &Path,
+    path: &Path,
+    format: &str,
+    behavior: &str,
+    remaining: &mut u64,
+) -> Option<Vec<Value>> {
     if *remaining == 0 || linked(&fs::symlink_metadata(runtime).ok()?) {
         return None;
     }
@@ -125,13 +144,16 @@ fn read(runtime: &Path, path: &Path, format: &str, remaining: &mut u64) -> Optio
     if result.ok()? as u64 > limit {
         return None;
     }
+    if format == "mrs" {
+        return super::mrs::decode(&bytes, behavior);
+    }
     let text = std::str::from_utf8(&bytes).ok()?;
     if format == "text" {
         Some(
             text.lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
-                .take(4097)
+                .take(verve_config::rule_preview::MAX_INDEX_ENTRIES + 1)
                 .map(|s| Value::String(s.into()))
                 .collect(),
         )
@@ -210,7 +232,16 @@ mod tests {
         assert_eq!(hits(runtime, provider), [Relation::Partial]);
         fs::write(&path, format!("{text}*.unsupported")).unwrap();
         assert!(hits(runtime, provider).is_empty());
-        fs::write(&path, "example.org\n".repeat(4097)).unwrap();
+        let many = (0..10_000)
+            .map(|n| format!("{n}.example.org\n"))
+            .collect::<String>();
+        fs::write(&path, format!("{many}unrelated.net")).unwrap();
+        assert_eq!(hits(runtime, provider), [Relation::Partial]);
+        fs::write(
+            &path,
+            "a\n".repeat(verve_config::rule_preview::MAX_INDEX_ENTRIES + 1),
+        )
+        .unwrap();
         assert!(hits(runtime, provider).is_empty());
     }
 
@@ -222,17 +253,26 @@ mod tests {
         let outside = dir.path().join("outside");
         fs::write(&outside, "example.org").unwrap();
         let mut left = FILE_LIMIT;
-        assert!(read(&runtime, Path::new("../outside"), "text", &mut left).is_none());
-        assert!(read(&runtime, &outside, "text", &mut left).is_none());
+        assert!(
+            read(
+                &runtime,
+                Path::new("../outside"),
+                "text",
+                "domain",
+                &mut left
+            )
+            .is_none()
+        );
+        assert!(read(&runtime, &outside, "text", "domain", &mut left).is_none());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, runtime.join("link")).unwrap();
-            assert!(read(&runtime, Path::new("link"), "text", &mut left).is_none());
+            assert!(read(&runtime, Path::new("link"), "text", "domain", &mut left).is_none());
         }
         let file = runtime.join("sites");
         fs::write(&file, vec![b'x'; FILE_LIMIT as usize + 1]).unwrap();
-        assert!(read(&runtime, Path::new("sites"), "text", &mut left).is_none());
+        assert!(read(&runtime, Path::new("sites"), "text", "domain", &mut left).is_none());
         fs::write(file, "example.org").unwrap();
-        assert!(read(&runtime, Path::new("sites"), "text", &mut 2).is_none());
+        assert!(read(&runtime, Path::new("sites"), "text", "domain", &mut 2).is_none());
     }
 }

@@ -249,6 +249,27 @@ impl Render for QuickRuleSheet {
             &self.selected_policy,
         );
 
+        let weak = cx.weak_entity();
+        let findings = check.render(
+            self.store.read(cx),
+            &policies,
+            false,
+            move |action, _, cx| {
+                use super::super::rule_preview::Resolution;
+                let _ = weak.update(cx, |this, cx| match action {
+                    Resolution::Page(page) => {
+                        this.analysis.page(page);
+                        cx.notify();
+                    }
+                    Resolution::Locate(index) => {
+                        this.analysis.locate(index);
+                        cx.notify();
+                    }
+                    Resolution::Adopt(policy) => this.select_policy(policy, cx),
+                    Resolution::Disable(_) => {}
+                });
+            },
+        );
         let mut candidates_section = div().flex().flex_col().gap(px(8.0)).child(
             div().px(px(4.0)).child(
                 Text::title_small(rust_i18n::t!("activity.quick_rule.match_section").into_owned())
@@ -430,7 +451,7 @@ impl Render for QuickRuleSheet {
             .child(candidates_section)
             .child(policy_section)
             .child(preview_section)
-            .children(check.render())
+            .children(findings)
             .when_some(self.error_message.clone(), |el, err| {
                 el.child(
                     div()
