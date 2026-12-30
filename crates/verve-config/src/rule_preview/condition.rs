@@ -1,5 +1,17 @@
 //! Bounded structural implication. Never expand logical expressions into normal-form products.
+use super::{
+    CompiledRules,
+    inline::{MAX_BYTES, MAX_NODES},
+};
 use ipnet::IpNet;
+
+#[derive(Clone, Copy)]
+struct Budget<'a> {
+    in_provider: bool,
+    nodes: usize,
+    bytes: usize,
+    sets: Option<&'a CompiledRules>,
+}
 
 pub(super) struct Condition<'a> {
     pub(super) policy: &'a str,
@@ -21,7 +33,11 @@ struct Atom<'a> {
 
 impl<'a> Condition<'a> {
     pub(super) fn parse(rule: &'a str) -> Option<Self> {
-        if rule.len() > 8192 {
+        Self::parse_with_sets(rule, None)
+    }
+
+    pub(super) fn parse_with_sets(rule: &'a str, sets: Option<&'a CompiledRules>) -> Option<Self> {
+        if rule.len() > MAX_BYTES {
             return None;
         }
         let (mut matcher, mut policy) = rule.rsplit_once(',')?;
@@ -33,7 +49,12 @@ impl<'a> Condition<'a> {
         if policy.is_empty() {
             return None;
         }
-        let mut budget = 64;
+        let mut budget = Budget {
+            in_provider: false,
+            nodes: MAX_NODES,
+            bytes: MAX_BYTES - rule.len(),
+            sets,
+        };
         let expression = Expr::parse(matcher, false, no_resolve, 1, &mut budget)?;
         Some(Self { policy, expression })
     }
@@ -53,16 +74,26 @@ impl<'a> Expr<'a> {
         negated: bool,
         no_resolve: bool,
         depth: usize,
-        budget: &mut usize,
+        budget: &mut Budget<'a>,
     ) -> Option<Self> {
-        if depth > 12 || *budget == 0 {
+        if depth > 12 || budget.nodes == 0 {
             return None;
         }
-        *budget -= 1;
+        budget.nodes -= 1;
         let (kind, payload) = input.trim().split_once(',')?;
         let (kind, payload) = (kind.trim(), payload.trim());
         if !matches!(kind, "AND" | "OR" | "NOT") {
-            return Some(Self::Leaf(Atom::parse(kind, payload, no_resolve)?, negated));
+            if budget.in_provider && kind == "RULE-SET" {
+                return None;
+            }
+            let atom = Atom::parse(kind, payload, no_resolve)?;
+            if kind == "RULE-SET"
+                && let Some(items) = budget.sets.and_then(|s| s.inline.get(atom.payload))
+                && let Some(expanded) = Self::expand(items, negated, atom.no_resolve, depth, budget)
+            {
+                return Some(expanded);
+            }
+            return Some(Self::Leaf(atom, negated));
         }
         if no_resolve {
             return None;
@@ -105,6 +136,32 @@ impl<'a> Expr<'a> {
             Self::All(terms)
         } else {
             Self::Any(terms)
+        })
+    }
+
+    fn expand(
+        items: &'a [String],
+        negated: bool,
+        no_resolve: bool,
+        depth: usize,
+        budget: &mut Budget<'a>,
+    ) -> Option<Self> {
+        // Charge failed attempts too. Keep an opaque reference if any member is unsupported.
+        let mut members = Vec::with_capacity(items.len());
+        for item in items {
+            budget.bytes = budget.bytes.checked_sub(item.len())?;
+            let mut inner = Budget {
+                in_provider: true,
+                ..*budget
+            };
+            let member = Self::parse(item, negated, no_resolve, depth + 1, &mut inner);
+            budget.nodes = inner.nodes;
+            members.push(member?);
+        }
+        Some(if negated {
+            Self::All(members)
+        } else {
+            Self::Any(members)
         })
     }
 

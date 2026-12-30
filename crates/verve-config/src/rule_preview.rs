@@ -1,6 +1,7 @@
 //! Static comparisons of a proposed addition against the ordered routing overrides.
 use crate::{ConfigError, QuickRule, SyncableConfig};
 mod condition;
+mod inline;
 use condition::Condition;
 use std::collections::HashSet;
 
@@ -68,10 +69,22 @@ pub struct Preview {
 }
 
 /// Ordered rules from the last committed configuration. No YAML credentials are retained.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct CompiledRules {
     pub profile_id: String,
     pub rules: Vec<String>,
+    inline: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl CompiledRules {
+    /// Construct a snapshot from ordered rules without provider metadata.
+    pub fn new(profile_id: &str, rules: Vec<String>) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            rules,
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for CompiledRules {
@@ -110,7 +123,7 @@ impl SyncableConfig {
             None => Addition::Insert,
         };
         let rule = existing.map_or(normalized.as_str(), |entry| entry.rule.as_str());
-        let candidate = Condition::parse(rule);
+
         let quick = self
             .ordered_quick_rules(profile, Some((scope, rule)))
             .map(|(owner, text)| (owner, None, text));
@@ -122,8 +135,10 @@ impl SyncableConfig {
             .filter(|active| Some(active.profile_id.as_str()) == profile)
             .and_then(|active| {
                 let prefix = self.rule_library.resolve(self, &active.profile_id);
-                active.rules.strip_prefix(prefix.as_slice())
+                Some((active, active.rules.strip_prefix(prefix.as_slice())?))
             });
+        let compiled = base.map(|(active, _)| active);
+        let candidate = Condition::parse_with_sets(rule, compiled);
         let mut result = Preview {
             base_checked: base.is_some(),
             addition,
@@ -136,6 +151,7 @@ impl SyncableConfig {
         let mut blocked = false;
         let overrides = quick.chain(fragments).map(|item| (None, item));
         let yaml = base
+            .map(|(_, tail)| tail)
             .unwrap_or_default()
             .iter()
             .enumerate()
@@ -165,7 +181,9 @@ impl SyncableConfig {
             }
             let relation = if same {
                 Relation::Duplicate
-            } else if let (Some(a), Some(b)) = (&candidate, Condition::parse(text)) {
+            } else if let (Some(a), Some(b)) =
+                (&candidate, Condition::parse_with_sets(text, compiled))
+            {
                 let wider = a.covers(&b);
                 let narrower = b.covers(a);
                 if wider && narrower {
