@@ -903,7 +903,10 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
         [second, global]
     );
 
-    bus.import_local_profile("p2", "Other", minimal_profile_yaml("other.example"), None)
+    let mut other = minimal_profile_yaml("other.example")
+        .replace("MATCH,DIRECT", "RULE-SET,sites,REJECT\n  - MATCH,DIRECT");
+    other.push_str("rule-providers:\n  sites: {type: inline, behavior: domain, payload: [docs.example.org, other.net]}\n");
+    bus.import_local_profile("p2", "Other", other, None)
         .await
         .unwrap();
     bus.activate_profile("p2").await.unwrap();
@@ -912,6 +915,16 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     let switched = handle.snapshot();
     let active = switched.profiles.compiled_rules.as_deref().unwrap();
     assert_eq!(active.profile_id, "p2");
+    let preview = switched
+        .settings
+        .syncable
+        .preview_with_compiled_rules(None, "DOMAIN-SUFFIX,example.org,DIRECT", Some(active))
+        .unwrap();
+    assert_eq!(preview.findings[0].rule, "RULE-SET,sites,REJECT");
+    assert_eq!(
+        preview.findings[0].relation,
+        verve_config::rule_preview::Relation::Partial
+    );
     assert!(
         active
             .rules

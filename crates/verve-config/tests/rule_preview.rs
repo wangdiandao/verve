@@ -165,12 +165,12 @@ fn compiled_tail_keeps_base_duplicates_and_stops_at_fallback() {
     let injected = "DOMAIN,a.example.org,REJECT";
     let mut cfg = config(&[injected]);
     cfg.active_profile_id = Some("p".into());
-    let mut active = CompiledRules {
-        profile_id: "p".into(),
-        rules: [injected, injected, "MATCH,DIRECT", injected]
+    let mut active = CompiledRules::new(
+        "p",
+        [injected, injected, "MATCH,DIRECT", injected]
             .map(String::from)
             .into(),
-    };
+    );
     let preview = |active: &CompiledRules| {
         cfg.preview_with_compiled_rules(None, "DOMAIN-SUFFIX,example.org,DIRECT", Some(active))
             .unwrap()
@@ -192,9 +192,9 @@ fn compiled_tail_keeps_base_duplicates_and_stops_at_fallback() {
 #[test]
 fn nested_logic_distinguishes_full_and_partial_coverage() {
     let cfg = config(&[]);
-    let active = CompiledRules {
-        profile_id: "p".into(),
-        rules: [
+    let active = CompiledRules::new(
+        "p",
+        [
             "AND,((OR,((DOMAIN,a.example.org),(DOMAIN,b.example.org))),(NETWORK,TCP)),REJECT",
             "OR,((DOMAIN,a.example.org),(DOMAIN,other.net)),DIRECT",
             "NOT,((NOT,((DOMAIN-SUFFIX,example.org)))),REJECT",
@@ -202,7 +202,7 @@ fn nested_logic_distinguishes_full_and_partial_coverage() {
         ]
         .map(String::from)
         .into(),
-    };
+    );
     let result = cfg
         .preview_with_compiled_rules(Some("p"), "DOMAIN-SUFFIX,example.org,DIRECT", Some(&active))
         .unwrap();
@@ -257,5 +257,92 @@ fn malformed_or_excessive_expressions_are_skipped() {
     let wide = format!("OR,({})", vec!["(DOMAIN,x)"; 65].join(","));
     for expression in [deep, wide, format!("NOT,((DOMAIN,{}))", "x".repeat(8192))] {
         assert!(!supports_logical_rule(&format!("{expression},DIRECT")));
+    }
+}
+
+fn inline_preview(
+    providers: &str,
+    rule: &str,
+    candidate: &str,
+) -> verve_config::rule_preview::Preview {
+    let yaml = format!("rules:\n  - {rule}\nrule-providers:\n  set: {providers}\n");
+    let root = serde_yaml_ng::from_str(&yaml).unwrap();
+    let compiled = CompiledRules::from_mapping("p", &root).unwrap();
+    config(&[])
+        .preview_with_compiled_rules(Some("p"), candidate, Some(&compiled))
+        .unwrap()
+}
+
+#[test]
+fn inline_domains_retain_the_original_rule_and_priority() {
+    let provider = "{type: inline, behavior: domain, payload: [a.example.org, '+.b.example.org']}";
+    let rule = "RULE-SET,set,REJECT";
+    let preview = inline_preview(provider, rule, "DOMAIN-SUFFIX,example.org,DIRECT");
+    let hit = &preview.findings[0];
+    assert_eq!(hit.source, Source::Base);
+    assert_eq!(hit.position, Some(2));
+    assert_eq!(hit.rule, rule);
+    assert_eq!(hit.relation, Relation::Shadows);
+    let partial = inline_preview(provider, rule, "DOMAIN,a.example.org,DIRECT");
+    assert_eq!(partial.findings[0].relation, Relation::Partial);
+    let nested = inline_preview(
+        provider,
+        "NOT,((RULE-SET,set)),REJECT",
+        "DOMAIN,a.example.org,DIRECT",
+    );
+    assert!(nested.findings.is_empty());
+    let negated = inline_preview(
+        provider,
+        "NOT,((RULE-SET,set)),REJECT",
+        "NOT,((OR,((DOMAIN,a.example.org),(DOMAIN-SUFFIX,b.example.org)))),DIRECT",
+    );
+    assert_eq!(negated.findings[0].relation, Relation::Conflict);
+}
+
+#[test]
+fn inline_networks_and_classical_conditions_respect_flags_and_logic() {
+    let provider = "{type: inline, behavior: ipcidr, payload: [10.1.0.0/16, 10.2.0.0/16]}";
+    let rule = "RULE-SET,set,REJECT,no-resolve";
+    assert_eq!(
+        inline_preview(provider, rule, "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve").findings[0].relation,
+        Relation::Shadows
+    );
+    assert!(
+        inline_preview(provider, rule, "IP-CIDR,10.0.0.0/8,DIRECT")
+            .findings
+            .is_empty()
+    );
+    let classical = "{type: inline, behavior: classical, payload: ['DOMAIN,x.org','DOMAIN,y.org']}";
+    let preview = inline_preview(
+        classical,
+        "AND,((RULE-SET,set),(NETWORK,TCP)),REJECT",
+        "DOMAIN-SUFFIX,org,DIRECT",
+    );
+    assert_eq!(preview.findings[0].relation, Relation::Shadows);
+    let proposed = inline_preview(classical, "DOMAIN,x.org,REJECT", "RULE-SET,set,DIRECT");
+    assert_eq!(proposed.findings[0].relation, Relation::Shadows);
+}
+
+#[test]
+fn unavailable_or_incomplete_sets_never_expand_a_subset() {
+    let wide = vec!["x.org"; 64].join(",");
+    for provider in [
+        "{type: http, behavior: domain, payload: [x.org]}",
+        "{type: file, behavior: domain, payload: [x.org]}",
+        "{type: inline, behavior: domain, payload: [x.org, '*.org']}",
+        "{type: inline, behavior: domain, payload: [x.org, 2]}",
+        "{type: inline, behavior: classical, payload: ['DOMAIN,x.org','RULE-SET,set']}",
+        &format!("{{type: inline, behavior: domain, payload: [{wide}]}}"),
+    ] {
+        let rule = "RULE-SET,set,REJECT";
+        assert!(
+            inline_preview(provider, rule, "DOMAIN,x.org,DIRECT")
+                .findings
+                .is_empty()
+        );
+        assert_eq!(
+            inline_preview(provider, rule, "RULE-SET,set,DIRECT").findings[0].relation,
+            Relation::Conflict
+        );
     }
 }

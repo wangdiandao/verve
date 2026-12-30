@@ -158,20 +158,9 @@ pub(super) fn compiled_metadata(
     let Ok(Value::Mapping(root)) = serde_yaml_ng::from_str::<Value>(yaml) else {
         return (map, None);
     };
-    let rules = profile.and_then(|id| {
-        let rules = root
-            .get("rules")?
-            .as_sequence()?
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()?;
-        Some(std::sync::Arc::new(
-            verve_config::rule_preview::CompiledRules {
-                profile_id: id.to_owned(),
-                rules,
-            },
-        ))
-    });
+    let rules = profile
+        .and_then(|id| verve_config::rule_preview::CompiledRules::from_mapping(id, &root))
+        .map(std::sync::Arc::new);
 
     if let Some(Value::Sequence(proxies)) = root.get(Value::String("proxies".into())) {
         for entry in proxies {
