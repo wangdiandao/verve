@@ -157,8 +157,8 @@ jobs:
               args=(--exclude verve-app --exclude verve-editor --exclude verve-ui-kit)
             fi
             cargo tree --locked --workspace --target "$target" --all-features "${args[@]}" --prefix none > "$RUNNER_TEMP/deps.txt"
-            if grep -F 'zbus v5.19.0' "$RUNNER_TEMP/deps.txt"; then
-              echo "::error::RUSTSEC-2026-0724 affects $target"
+            if grep -F 'zbus v5.' "$RUNNER_TEMP/deps.txt"; then
+              echo "::error::Unexpected zbus 5 dependency on $target"
               exit 1
             fi
           done
