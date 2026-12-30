@@ -5,6 +5,7 @@ mod builder;
 mod client_import;
 mod composition;
 mod fragments;
+mod mrs;
 mod rule_files;
 pub use fragments::FragmentPreview;
 mod geodata;

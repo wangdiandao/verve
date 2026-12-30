@@ -82,6 +82,7 @@ pub const MANUAL_QUICK_RULE_TYPES: &[&str] = &[
     "PROCESS-PATH",
     "GEOIP",
     "GEOSITE",
+    "RULE-SET",
     "AND",
     "OR",
     "NOT",
@@ -443,8 +444,20 @@ impl QuickRulesManageSheet {
             return false;
         }
         let Some(rule) = self
-            .entries(cx)
-            .find(|entry| entry.id == id)
+            .store
+            .read(cx)
+            .settings()
+            .syncable
+            .quick_rules
+            .iter()
+            .find(|entry| {
+                entry.id == id
+                    && (entry.profile_id == self.scope
+                        || matches!(
+                            change,
+                            QuickRuleChange::Action(verve_core::QuickRuleAction::SetEnabled(false))
+                        ))
+            })
             .map(|entry| entry.rule.clone())
         else {
             return false;
@@ -506,6 +519,7 @@ impl QuickRulesManageSheet {
         let desired_placeholder = match self.selected_rule_type.as_str() {
             "AND" | "OR" => "((DOMAIN,example.org),(NETWORK,TCP))".to_owned(),
             "NOT" => "((DOMAIN,example.org))".to_owned(),
+            "RULE-SET" => rust_i18n::t!("activity.rules.provider_name").into_owned(),
             _ => rust_i18n::t!("activity.rules.quick_rules_payload_placeholder").into_owned(),
         };
         if let Some(state) = &self.payload_state {
@@ -666,6 +680,7 @@ impl Render for QuickRulesManageSheet {
         let mono_font = mono_font_family(cx);
         let policies = self.policy_options(cx);
         let preview = self.preview_rule();
+        let editable = !self.is_busy();
         let check = self.analysis.check(
             self.store.read(cx),
             self.scope.as_deref(),
@@ -673,7 +688,34 @@ impl Render for QuickRulesManageSheet {
             &self.selected_policy,
         );
         let can_add = check.can_add();
-        let findings = check.render();
+        let weak = cx.weak_entity();
+        let findings = check.render(
+            self.store.read(cx),
+            &policies,
+            editable,
+            move |action, window, cx| {
+                use super::rule_preview::Resolution;
+                let _ = weak.update(cx, |this, cx| match action {
+                    Resolution::Page(page) => {
+                        this.analysis.page(page);
+                        cx.notify();
+                    }
+                    Resolution::Locate(index) => {
+                        this.analysis.locate(index);
+                        cx.notify();
+                    }
+                    Resolution::Adopt(policy) => this.select_policy(policy, cx),
+                    Resolution::Disable(id) => {
+                        this.change_entry(
+                            id,
+                            QuickRuleChange::Action(verve_core::QuickRuleAction::SetEnabled(false)),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            },
+        );
         let saved_rules: Vec<_> = self.entries(cx).collect();
         let is_busy = self.is_busy();
 

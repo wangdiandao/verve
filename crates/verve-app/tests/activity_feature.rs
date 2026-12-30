@@ -1302,6 +1302,10 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
             assert!(!sheet.update(cx, |s, cx| s.add_rule(window, cx)));
 
             sheet.update(cx, |s, cx| {
+                s.select_rule_type("RULE-SET", cx);
+                s.set_payload("work", window, cx);
+                s.select_policy("DIRECT", cx);
+                assert_eq!(s.preview_rule().as_deref(), Ok("RULE-SET,work,DIRECT"));
                 s.select_rule_type("OR", cx);
                 s.select_policy("Proxy", cx);
                 s.set_payload("((DOMAIN,example.org))", window, cx);

@@ -14,6 +14,7 @@ impl CompiledRules {
             .iter()
             .map(|v| v.as_str().map(str::to_owned))
             .collect::<Option<_>>()?;
+        let mut compiled = Self::new(profile_id, rules);
         let providers = root
             .get("rule-providers")
             .and_then(Value::as_mapping)
@@ -22,13 +23,11 @@ impl CompiledRules {
             .filter_map(|(name, provider)| {
                 let name = name.as_str()?;
                 Some((name.to_owned(), matchers(provider)?))
-            })
-            .collect();
-        Some(Self {
-            profile_id: profile_id.to_owned(),
-            rules,
-            providers,
-        })
+            });
+        for (name, entries) in providers {
+            compiled.install(&name, entries);
+        }
+        Some(compiled)
     }
 }
 
@@ -46,11 +45,22 @@ fn matchers(provider: &Value) -> Option<Vec<String>> {
 }
 
 impl CompiledRules {
+    fn install(&mut self, name: &str, entries: Vec<String>) {
+        if let Some(index) = super::index::Index::build(&entries) {
+            self.indexes.insert(name.into(), std::sync::Arc::new(index));
+        }
+        if entries.len() <= 4096 {
+            self.providers
+                .insert(name.to_owned(), std::sync::Arc::new(entries));
+        }
+    }
     /// Attach a complete file or HTTP cache payload. Invalid members leave the reference opaque.
     pub fn add_cached_provider(&mut self, name: &str, behavior: &str, items: &[Value]) {
         self.providers.remove(name);
-        if let Some(entries) = normalize(behavior, items, 4096, 320 * 1024) {
-            self.providers.insert(name.to_owned(), entries);
+        self.indexes.remove(name);
+        if let Some(entries) = normalize(behavior, items, super::MAX_INDEX_ENTRIES, 4 * 1024 * 1024)
+        {
+            self.install(name, entries);
         }
     }
 }

@@ -346,3 +346,90 @@ fn unavailable_or_incomplete_sets_never_expand_a_subset() {
         );
     }
 }
+
+#[test]
+fn indexed_sets_compare_unions_boundaries_and_intersections() {
+    let mut active = CompiledRules::new("p", vec!["RULE-SET,b,REJECT".into()]);
+    let cfg = config(&[]);
+    let preview = |a: &CompiledRules| {
+        cfg.preview_with_compiled_rules(Some("p"), "RULE-SET,a,DIRECT", Some(a))
+            .unwrap()
+            .findings
+    };
+    for (behavior, a, b, expected) in [
+        (
+            "domain",
+            vec!["+.example.org"],
+            vec!["a.example.org", "other.net"],
+            Some(Relation::Partial),
+        ),
+        (
+            "domain",
+            vec!["+.example.org"],
+            vec!["notexample.org"],
+            None,
+        ),
+        (
+            "domain",
+            vec!["+.example.org"],
+            vec!["EXAMPLE.ORG", "a.example.org"],
+            Some(Relation::Shadows),
+        ),
+        (
+            "ipcidr",
+            vec!["10.0.0.0/9", "10.128.0.0/9"],
+            vec!["10.0.0.0/8"],
+            Some(Relation::Conflict),
+        ),
+        (
+            "ipcidr",
+            vec!["2001:db8::/32"],
+            vec!["2001:db8::/64", "10.0.0.0/8"],
+            Some(Relation::Partial),
+        ),
+    ] {
+        for (name, entries) in [("a", a), ("b", b)] {
+            active.add_cached_provider(
+                name,
+                behavior,
+                &entries
+                    .into_iter()
+                    .map(serde_yaml_ng::Value::from)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(preview(&active).first().map(|h| h.relation), expected);
+    }
+    active.add_cached_provider("a", "domain", &[]);
+    assert!(preview(&active).is_empty());
+}
+
+#[test]
+fn ordered_pages_reveal_all_matches_and_committed_offsets() {
+    let active = CompiledRules::new(
+        "p",
+        vec![
+            "DOMAIN,a.org,DIRECT",
+            "DOMAIN,b.org,DIRECT",
+            "DOMAIN,c.org,DIRECT",
+            "DOMAIN,d.org,DIRECT",
+            "DOMAIN-SUFFIX,org,REJECT",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
+    let cfg = config(&[]);
+    let page = |p| {
+        cfg.preview_rule_page(Some("p"), "DOMAIN-SUFFIX,org,DIRECT", Some(&active), p)
+            .unwrap()
+    };
+    assert_eq!(page(None).findings[2].relation, Relation::Conflict);
+    assert_eq!(page(Some(0)).remaining, 2);
+    let hits = [page(Some(0)), page(Some(1))]
+        .into_iter()
+        .flat_map(|p| p.findings)
+        .map(|h| h.compiled_index.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(hits, [0, 1, 2, 3, 4]);
+}
