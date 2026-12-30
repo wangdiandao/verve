@@ -74,21 +74,31 @@ impl RuleLibrary {
 
     /// Resolve a profile against this library, retaining quick-rule precedence.
     pub fn resolve(&self, config: &SyncableConfig, profile: &str) -> Vec<String> {
-        let mut result = config.effective_quick_rules(Some(profile));
-        if let Some(links) = self.profiles.get(profile) {
-            let mut seen: HashSet<_> = result.iter().map(|r| r.to_ascii_lowercase()).collect();
-            for link in links.iter().filter(|r| r.enabled) {
-                if let Some(fragment) = self.fragments.get(&link.id) {
-                    result.extend(
-                        fragment
-                            .rules
-                            .iter()
-                            .filter(|r| seen.insert(r.to_ascii_lowercase()))
-                            .cloned(),
-                    );
-                }
-            }
-        }
-        result
+        let mut seen = HashSet::new();
+        config
+            .ordered_quick_rules(Some(profile), None)
+            .map(|(_, rule)| rule)
+            .chain(self.fragment_rules(profile).map(|(_, rule)| rule))
+            .filter(|rule| seen.insert(rule.to_ascii_lowercase()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(crate) fn fragment_rules<'a>(
+        &'a self,
+        profile: &str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.profiles
+            .get(profile)
+            .into_iter()
+            .flatten()
+            .filter(|link| link.enabled)
+            .filter_map(|link| self.fragments.get(&link.id))
+            .flat_map(|fragment| {
+                fragment
+                    .rules
+                    .iter()
+                    .map(|rule| (fragment.name.as_str(), rule.as_str()))
+            })
     }
 }

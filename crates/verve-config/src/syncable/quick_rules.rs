@@ -224,17 +224,48 @@ impl SyncableConfig {
     /// Enabled profile overrides precede global ones, with first match winning.
     pub fn effective_quick_rules(&self, profile_id: Option<&str>) -> Vec<String> {
         let mut seen = HashSet::new();
-        profile_id
+        self.ordered_quick_rules(profile_id, None)
+            .map(|(_, rule)| rule)
+            .filter(|rule| seen.insert(rule.to_ascii_lowercase()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    // An add prepends a new rule, but re-enables an existing entry in place.
+    pub(crate) fn ordered_quick_rules<'a>(
+        &'a self,
+        profile: Option<&'a str>,
+        proposal: Option<(Option<&'a str>, &'a str)>,
+    ) -> impl Iterator<Item = (Option<&'a str>, &'a str)> {
+        profile
             .map(Some)
             .into_iter()
             .chain([None])
-            .flat_map(|scope| {
-                self.quick_rules
+            .flat_map(move |scope| {
+                let entries = self
+                    .quick_rules
                     .iter()
-                    .filter(move |entry| entry.enabled && entry.profile_id.as_deref() == scope)
+                    .filter(move |entry| entry.profile_id.as_deref() == scope);
+                let candidate = proposal
+                    .filter(|(target, _)| *target == scope)
+                    .map(|(_, rule)| rule);
+                let insert = candidate.filter(|rule| {
+                    !entries
+                        .clone()
+                        .any(|entry| entry.rule.eq_ignore_ascii_case(rule))
+                });
+                insert
+                    .into_iter()
+                    .chain(
+                        entries
+                            .filter(move |entry| {
+                                entry.enabled
+                                    || candidate
+                                        .is_some_and(|rule| entry.rule.eq_ignore_ascii_case(rule))
+                            })
+                            .map(|entry| entry.rule.as_str()),
+                    )
+                    .map(move |rule| (scope, rule))
             })
-            .filter(|entry| seen.insert(entry.rule.to_ascii_lowercase()))
-            .map(|entry| entry.rule.clone())
-            .collect()
     }
 }

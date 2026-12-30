@@ -239,6 +239,10 @@ Expand Routing changes in the import preview to compare each selected cached pro
 
 The scan and import report use the same grouped rows. A skipped composition has its own heading. Each reference keeps its original position and a localized status label. The view uses numeric identifiers and omits raw references. Eligible compositions show their ID and group and rule counts. Each starts off and requires all its sources to be selected.
 
+### Quick rule conflict preview
+
+Manual and connection-based additions show priority, duplicates, policy conflicts and shadowing for the selected profile. Global additions use the active profile for comparison. An enabled duplicate in the same scope cannot be submitted again. Disabled entries resume in place. An unavailable policy must be reselected. Other conflicts remain actionable for deliberate overrides.
+
 ### Quick rule notes
 
 Open Activity → Rules → Quick rules and select the edit button on a rule. Enter a single-line note and press Enter or Save. Saving an empty field clears the note. Cancel or change scope to discard the draft. Notes move with their rules and remain editable while disabled. Failed saves preserve the draft. Reordering, toggling, deleting and editing notes target the rule ID.

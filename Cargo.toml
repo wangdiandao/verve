@@ -56,6 +56,7 @@ gpui-material-symbols = { version = "0.3.0", default-features = false, features 
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 http = "1.5"
 http-body-util = "0.1"
+ipnet = "2"
 hyper = { version = "1.13", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
 ksni = "0.4"

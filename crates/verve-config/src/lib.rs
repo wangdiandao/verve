@@ -7,6 +7,7 @@ mod local;
 mod manager;
 mod recovery;
 pub mod rule_library;
+pub mod rule_preview;
 mod sanitize;
 mod schema;
 mod state;
