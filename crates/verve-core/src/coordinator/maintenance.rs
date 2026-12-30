@@ -486,7 +486,30 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         false
     }
+    async fn refresh_rule_files(&mut self) {
+        let Some(previous) = self.snapshots.snapshot().profiles.compiled_rules.clone() else {
+            return;
+        };
+        let runtime = self.config_manager.runtime_dir();
+        if self.rule_files.is_empty() {
+            return;
+        }
+        let files = self.rule_files.clone();
+        let active = previous.clone();
+        if let Ok(Some(updated)) = tokio::task::spawn_blocking(move || {
+            let mut next = (*active).clone();
+            super::rule_files::update(&runtime, &files, &mut next);
+            (next != *active).then_some(next)
+        })
+        .await
+        {
+            self.snapshots
+                .publish_profiles(|p| p.compiled_rules = Some(Arc::new(updated)));
+        }
+    }
+
     pub(super) async fn handle_refresh_rules(&mut self) -> Result<RuleSnapshot, CoreError> {
+        self.refresh_rule_files().await;
         let snapshot = self.kernel.fetch_rules().await?;
         self.snapshots.publish_activity(|activity| {
             activity.rules = Arc::new(snapshot.rules.clone());

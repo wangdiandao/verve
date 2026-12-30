@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Include local and cached HTTP rule sets in quick rule previews without downloading them.
 - Detect conflicts, shadowing and partial overlap inside inline rule sets.
 - Compare quick rules with committed base YAML and distinguish nested logical conflicts, shadowing and partial overlap.
 - Preview quick rule priority, duplicates, conflicting policies and shadowing before adding a rule manually or from a connection.

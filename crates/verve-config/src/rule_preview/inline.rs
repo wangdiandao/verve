@@ -1,4 +1,4 @@
-//! Keep only bounded inline matchers, never the rest of a provider's configuration.
+//! Keep only bounded rule set matchers, never the rest of a provider's configuration.
 use super::CompiledRules;
 use serde_yaml_ng::{Mapping, Value};
 
@@ -14,7 +14,7 @@ impl CompiledRules {
             .iter()
             .map(|v| v.as_str().map(str::to_owned))
             .collect::<Option<_>>()?;
-        let inline = root
+        let providers = root
             .get("rule-providers")
             .and_then(Value::as_mapping)
             .into_iter()
@@ -27,7 +27,7 @@ impl CompiledRules {
         Some(Self {
             profile_id: profile_id.to_owned(),
             rules,
-            inline,
+            providers,
         })
     }
 }
@@ -37,16 +37,42 @@ fn matchers(provider: &Value) -> Option<Vec<String>> {
         return None;
     }
     let behavior = provider.get("behavior")?.as_str()?;
-    let items = provider.get("payload")?.as_sequence()?;
-    if items.is_empty() || items.len() >= MAX_NODES {
+    normalize(
+        behavior,
+        provider.get("payload")?.as_sequence()?,
+        MAX_NODES - 1,
+        MAX_BYTES,
+    )
+}
+
+impl CompiledRules {
+    /// Attach a complete file or HTTP cache payload. Invalid members leave the reference opaque.
+    pub fn add_cached_provider(&mut self, name: &str, behavior: &str, items: &[Value]) {
+        self.providers.remove(name);
+        if let Some(entries) = normalize(behavior, items, 4096, 320 * 1024) {
+            self.providers.insert(name.to_owned(), entries);
+        }
+    }
+}
+
+fn normalize(
+    behavior: &str,
+    items: &[Value],
+    limit: usize,
+    mut bytes: usize,
+) -> Option<Vec<String>> {
+    if items.is_empty() || items.len() > limit {
         return None;
     }
-    let mut bytes = MAX_BYTES;
     items
         .iter()
         .map(|v| {
             let raw = v.as_str()?.trim();
-            if raw.is_empty() || raw.len() > bytes || raw.contains(['\r', '\n']) {
+            if raw.is_empty()
+                || raw.len() > MAX_BYTES
+                || raw.len() > bytes
+                || raw.contains(['\r', '\n'])
+            {
                 return None;
             }
             let matcher = match behavior {

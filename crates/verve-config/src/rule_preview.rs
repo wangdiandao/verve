@@ -73,7 +73,7 @@ pub struct Preview {
 pub struct CompiledRules {
     pub profile_id: String,
     pub rules: Vec<String>,
-    inline: std::collections::BTreeMap<String, Vec<String>>,
+    providers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl CompiledRules {
@@ -181,8 +181,8 @@ impl SyncableConfig {
             }
             let relation = if same {
                 Relation::Duplicate
-            } else if let (Some(a), Some(b)) =
-                (&candidate, Condition::parse_with_sets(text, compiled))
+            } else if let Some(a) = &candidate
+                && let Some(b) = a.comparison(text, compiled)
             {
                 let wider = a.covers(&b);
                 let narrower = b.covers(a);

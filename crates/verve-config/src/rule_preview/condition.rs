@@ -59,6 +59,38 @@ impl<'a> Condition<'a> {
         Some(Self { policy, expression })
     }
 
+    /// Compare a single predicate to a flat provider in linear time. Each member
+    /// has its own expression budget, and members cannot reference other sets.
+    pub(super) fn comparison(
+        &self,
+        rule: &'a str,
+        sets: Option<&'a CompiledRules>,
+    ) -> Option<Self> {
+        let mut other = Self::parse_with_sets(rule, sets)?;
+        if matches!(&self.expression, Expr::Leaf(candidate, false) if candidate.kind!="RULE-SET")
+            && let Expr::Leaf(atom, false) = &other.expression
+            && atom.kind == "RULE-SET"
+            && let Some(items) = sets.and_then(|s| s.providers.get(atom.payload))
+        {
+            let members = items
+                .iter()
+                .map(|item| {
+                    let mut budget = Budget {
+                        bytes: MAX_BYTES,
+                        nodes: MAX_NODES,
+                        in_provider: true,
+                        sets: None,
+                    };
+                    Expr::parse(item, false, atom.no_resolve, 1, &mut budget)
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(members) = members {
+                other.expression = Expr::Any(members);
+            }
+        }
+        Some(other)
+    }
+
     pub(super) fn covers(&self, other: &Self) -> bool {
         self.expression.covers(&other.expression)
     }
@@ -88,7 +120,7 @@ impl<'a> Expr<'a> {
             }
             let atom = Atom::parse(kind, payload, no_resolve)?;
             if kind == "RULE-SET"
-                && let Some(items) = budget.sets.and_then(|s| s.inline.get(atom.payload))
+                && let Some(items) = budget.sets.and_then(|s| s.providers.get(atom.payload))
                 && let Some(expanded) = Self::expand(items, negated, atom.no_resolve, depth, budget)
             {
                 return Some(expanded);
@@ -147,6 +179,9 @@ impl<'a> Expr<'a> {
         budget: &mut Budget<'a>,
     ) -> Option<Self> {
         // Charge failed attempts too. Keep an opaque reference if any member is unsupported.
+        if items.len() > budget.nodes {
+            return None;
+        }
         let mut members = Vec::with_capacity(items.len());
         for item in items {
             budget.bytes = budget.bytes.checked_sub(item.len())?;

@@ -1287,8 +1287,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) fn publish_compiled_metadata(&mut self, yaml: &str, profile: Option<&str>) {
-        let (relays, rules) = super::apply::compiled_metadata(yaml, profile);
+        let (relays, rules, files) =
+            super::apply::compiled_metadata(&self.config_manager.runtime_dir(), yaml, profile);
         self.compiled_dialer_proxies = relays;
+        self.rule_files = files;
         self.snapshots
             .publish_profiles(|p| p.compiled_rules = rules);
     }

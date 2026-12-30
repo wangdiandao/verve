@@ -906,6 +906,13 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
     let mut other = minimal_profile_yaml("other.example")
         .replace("MATCH,DIRECT", "RULE-SET,sites,REJECT\n  - MATCH,DIRECT");
     other.push_str("rule-providers:\n  sites: {type: inline, behavior: domain, payload: [docs.example.org, other.net]}\n");
+    other = other.replace(
+        "  - MATCH,DIRECT",
+        "  - RULE-SET,local,REJECT\n  - MATCH,DIRECT",
+    );
+    other.push_str("  local: {type: file, behavior: domain, format: text, path: ./sites.txt}\n");
+    let sites = runtime_dir.join("sites.txt");
+    std::fs::write(&sites, "first.local.test").unwrap();
     bus.import_local_profile("p2", "Other", other, None)
         .await
         .unwrap();
@@ -921,6 +928,31 @@ async fn quick_rules_add_dedup_remove_and_compile_injection() {
         .preview_with_compiled_rules(None, "DOMAIN-SUFFIX,example.org,DIRECT", Some(active))
         .unwrap();
     assert_eq!(preview.findings[0].rule, "RULE-SET,sites,REJECT");
+    let local_hits = || {
+        let snap = handle.snapshot();
+        snap.settings
+            .syncable
+            .preview_with_compiled_rules(
+                None,
+                "DOMAIN-SUFFIX,local.test,DIRECT",
+                snap.profiles.compiled_rules.as_deref(),
+            )
+            .unwrap()
+            .findings
+    };
+    assert_eq!(
+        local_hits()[0].relation,
+        verve_config::rule_preview::Relation::Shadows
+    );
+    std::fs::write(&sites, "first.local.test\nother.org").unwrap();
+    bus.refresh_rules().await.unwrap();
+    assert_eq!(
+        local_hits()[0].relation,
+        verve_config::rule_preview::Relation::Partial
+    );
+    std::fs::remove_file(&sites).unwrap();
+    bus.refresh_rules().await.unwrap();
+    assert!(local_hits().is_empty());
     assert_eq!(
         preview.findings[0].relation,
         verve_config::rule_preview::Relation::Partial
