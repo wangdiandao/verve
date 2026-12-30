@@ -8600,6 +8600,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "md-5",
  "percent-encoding",
  "rand 0.10.5",
  "regex 1.13.2",

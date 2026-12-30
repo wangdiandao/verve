@@ -241,7 +241,7 @@ The scan and import report use the same grouped rows. A skipped composition has 
 
 ### Quick rule conflict preview
 
-Manual and connection-based additions show priority, duplicates, policy conflicts and shadowing for the selected profile. Global additions use the active profile for comparison. An enabled duplicate in the same scope cannot be submitted again. Disabled entries resume in place. An unavailable policy must be reselected. Other conflicts remain actionable for deliberate overrides. The manual composer accepts AND, OR and NOT conditions. Inline rule sets show the original reference and its priority for both full and partial coverage. Base rules carry the Base YAML label. When the current configuration cannot be verified, the preview shows Overrides only. Partial overlap identifies compound rules where only some branches are covered.
+Manual and connection-based additions show priority, duplicates, policy conflicts and shadowing for the selected profile. Global additions use the active profile for comparison. An enabled duplicate in the same scope cannot be submitted again. Disabled entries resume in place. An unavailable policy must be reselected. Other conflicts remain actionable for deliberate overrides. The manual composer accepts AND, OR and NOT conditions. Inline, local and cached rule sets show the original reference and its priority for both full and partial coverage. Base rules carry the Base YAML label. When the current configuration cannot be verified, the preview shows Overrides only. Partial overlap identifies compound rules where only some branches are covered.
 
 ### Quick rule notes
 

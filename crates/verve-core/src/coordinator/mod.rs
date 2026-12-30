@@ -5,6 +5,7 @@ mod builder;
 mod client_import;
 mod composition;
 mod fragments;
+mod rule_files;
 pub use fragments::FragmentPreview;
 mod geodata;
 pub use composition::CompositionPreview;
@@ -320,6 +321,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     session_delay_states: HashMap<String, (verve_kernel::ProxyDelayState, i64)>,
     /// Read-only `dialer-proxy` relay metadata extracted from the compiled `active.yaml`.
     compiled_dialer_proxies: apply::CompiledDialerProxyMap,
+    rule_files: Vec<rule_files::RuleFile>,
     /// Remote profile IDs currently being refreshed mapped to their monotonic generation.
     pub(super) in_flight_profile_refreshes: BTreeMap<String, u64>,
     pub(super) next_profile_refresh_gen: u64,
@@ -503,11 +505,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
-        let (compiled_dialer_proxies, compiled_rules) = config_manager
+        let (compiled_dialer_proxies, compiled_rules, rule_files) = config_manager
             .read_active_yaml()
             .ok()
             .flatten()
-            .map(|yaml| apply::compiled_metadata(&yaml, syncable.active_profile_id.as_deref()))
+            .map(|yaml| {
+                apply::compiled_metadata(
+                    &config_manager.runtime_dir(),
+                    &yaml,
+                    syncable.active_profile_id.as_deref(),
+                )
+            })
             .unwrap_or_default();
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
@@ -664,6 +672,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             delay_tests,
             session_delay_states: HashMap::new(),
             compiled_dialer_proxies,
+            rule_files,
             in_flight_profile_refreshes: BTreeMap::new(),
             next_profile_refresh_gen: 1,
             webdav_backup_in_flight: false,

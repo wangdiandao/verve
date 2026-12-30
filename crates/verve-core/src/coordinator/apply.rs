@@ -148,19 +148,24 @@ pub(super) struct CompiledDialerProxyMap {
 
 /// Reads relay metadata and ordered rules in a single pass over the committed YAML.
 pub(super) fn compiled_metadata(
+    runtime: &std::path::Path,
     yaml: &str,
     profile: Option<&str>,
 ) -> (
     CompiledDialerProxyMap,
     Option<std::sync::Arc<verve_config::rule_preview::CompiledRules>>,
+    Vec<super::rule_files::RuleFile>,
 ) {
     let mut map = CompiledDialerProxyMap::default();
     let Ok(Value::Mapping(root)) = serde_yaml_ng::from_str::<Value>(yaml) else {
-        return (map, None);
+        return (map, None, vec![]);
     };
-    let rules = profile
-        .and_then(|id| verve_config::rule_preview::CompiledRules::from_mapping(id, &root))
-        .map(std::sync::Arc::new);
+    let files = super::rule_files::sources(&root);
+    let rules = profile.and_then(|id| {
+        let mut compiled = verve_config::rule_preview::CompiledRules::from_mapping(id, &root)?;
+        super::rule_files::update(runtime, &files, &mut compiled);
+        Some(std::sync::Arc::new(compiled))
+    });
 
     if let Some(Value::Sequence(proxies)) = root.get(Value::String("proxies".into())) {
         for entry in proxies {
@@ -209,7 +214,7 @@ pub(super) fn compiled_metadata(
         }
     }
 
-    (map, rules)
+    (map, rules, files)
 }
 
 #[cfg(test)]
@@ -331,7 +336,7 @@ proxy-providers:
   airport-plain:
     type: http
 "#;
-        let (map, _) = compiled_metadata(yaml, None);
+        let (map, _, _) = compiled_metadata(std::path::Path::new("."), yaml, None);
         assert_eq!(map.by_node.len(), 1);
         assert_eq!(
             map.by_node.get("exit-jp").map(String::as_str),
