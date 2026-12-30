@@ -14,6 +14,8 @@ pub(super) struct RulePreview(Option<Cached>);
 
 struct Cached {
     revision: Revision,
+    profiles_revision: Revision,
+    stale: bool,
     scope: Option<String>,
     rule: String,
     preview: Preview,
@@ -57,14 +59,26 @@ impl RulePreview {
         if scope.is_some() && name.is_none() {
             return Check::MissingProfile;
         }
+        let profiles = store.profiles();
+        let stale = store.runtime().running_previous_revision.is_some();
         if self.0.as_ref().is_none_or(|old| {
-            old.revision != settings.revision || old.rule != rule || old.scope.as_deref() != scope
+            old.profiles_revision != profiles.revision
+                || old.stale != stale
+                || old.revision != settings.revision
+                || old.rule != rule
+                || old.scope.as_deref() != scope
         }) {
-            let Ok(preview) = config.preview_quick_rule(scope, rule) else {
+            let Ok(preview) = config.preview_with_compiled_rules(
+                scope,
+                rule,
+                profiles.compiled_rules.as_deref().filter(|_| !stale),
+            ) else {
                 return Check::Invalid;
             };
             self.0 = Some(Cached {
                 revision: settings.revision,
+                profiles_revision: profiles.revision,
+                stale,
                 scope: scope.map(str::to_owned),
                 rule: rule.to_owned(),
                 preview,
@@ -105,6 +119,11 @@ impl Check<'_> {
         if let Some(position) = preview.position {
             header = header.child(TonalPill::new(format!("#{position}")).tone(Tone::Primary));
         }
+        if profile.is_some() && !preview.base_checked {
+            header = header.child(
+                TonalPill::new(t!("activity.rules.overrides_only").into_owned()).tone(Tone::Info),
+            );
+        }
         match preview.addition {
             Addition::Existing => {
                 header = header.child(
@@ -134,9 +153,11 @@ impl Check<'_> {
                 Relation::Duplicate => (t!("activity.rules.rule_duplicate"), Tone::Warning),
                 Relation::Blocked => (t!("activity.rules.rule_blocked"), Tone::Error),
                 Relation::Shadows => (t!("activity.rules.rule_shadows"), Tone::Warning),
+                Relation::Partial => (t!("activity.rules.partial_overlap"), Tone::Info),
                 Relation::Exception => (t!("activity.rules.rule_exception"), Tone::Info),
             };
             let origin = match &hit.source {
+                Source::Base => t!("activity.rules.base_yaml").into_owned(),
                 Source::Profile => t!("activity.rules.profile_rule").into_owned(),
                 Source::Global => t!("activity.rules.quick_rule_global").into_owned(),
                 Source::Fragment(name) => {

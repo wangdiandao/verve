@@ -503,6 +503,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
+        let (compiled_dialer_proxies, compiled_rules) = config_manager
+            .read_active_yaml()
+            .ok()
+            .flatten()
+            .map(|yaml| apply::compiled_metadata(&yaml, syncable.active_profile_id.as_deref()))
+            .unwrap_or_default();
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
                 revision: 0,
@@ -562,6 +568,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 last_fetch_diagnostics: std::collections::BTreeMap::new(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
+                compiled_rules,
                 quick_rules: syncable.effective_quick_rules(None),
                 last_compile_diagnostic: None,
                 last_compile_diagnostics: Vec::new(),
@@ -595,12 +602,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let shutdown_token = CancellationToken::new();
         let delay_tests = proxies::DelayTests::new(shutdown_token.clone());
-        let compiled_dialer_proxies = config_manager
-            .read_active_yaml()
-            .ok()
-            .flatten()
-            .map(|yaml| apply::extract_dialer_proxies_from_yaml(&yaml))
-            .unwrap_or_default();
 
         let mut coordinator = Self {
             local_backup: local_backup::Schedule::load(&state_store),

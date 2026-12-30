@@ -215,6 +215,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .await
             {
                 Ok(committed) => {
+                    self.publish_compiled_metadata(&committed.yaml, Some(&compile_profile_id));
                     self.publish_compile_report_to_profiles(
                         &[],
                         &outcome.warnings,
@@ -894,8 +895,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .await
         {
             Ok(committed) => {
-                self.compiled_dialer_proxies =
-                    super::apply::extract_dialer_proxies_from_yaml(&committed.yaml);
+                self.publish_compiled_metadata(&committed.yaml, Some(&profile.id));
                 self.publish_compile_report_to_profiles(
                     &[],
                     &report.skipped,

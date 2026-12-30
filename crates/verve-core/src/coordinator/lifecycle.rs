@@ -1081,9 +1081,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         committed: &CommittedConfig,
         post_reload_secret: Option<Option<String>>,
     ) -> Result<(), CoreError> {
-        // Refresh read-only `dialer-proxy` relay metadata from the committed runtime config.
-        self.compiled_dialer_proxies =
-            super::apply::extract_dialer_proxies_from_yaml(&committed.yaml);
         // A configuration change gives a crashing kernel a fresh automatic-restart budget.
         self.crash_tracker.reset();
         if self.supervisor.is_running() {
@@ -1289,6 +1286,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(pid)
     }
 
+    pub(super) fn publish_compiled_metadata(&mut self, yaml: &str, profile: Option<&str>) {
+        let (relays, rules) = super::apply::compiled_metadata(yaml, profile);
+        self.compiled_dialer_proxies = relays;
+        self.snapshots
+            .publish_profiles(|p| p.compiled_rules = rules);
+    }
+
     async fn restore_and_reapply_last_known_good(
         &mut self,
         committed: &CommittedConfig,
@@ -1311,6 +1315,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             None
         };
 
+        let previous = match &restored_path {
+            Some(path) => tokio::fs::read_to_string(path).await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let profile = self.syncable.active_profile_id.clone();
+        self.publish_compiled_metadata(&previous, profile.as_deref());
         let still_running = self.supervisor.refresh_running().await.unwrap_or(false);
         let mut recovered = false;
 

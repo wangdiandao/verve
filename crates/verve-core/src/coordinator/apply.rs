@@ -146,12 +146,32 @@ pub(super) struct CompiledDialerProxyMap {
     pub(super) by_provider: BTreeMap<String, String>,
 }
 
-/// Extracts `proxies[].dialer-proxy` and `proxy-providers.*.override.dialer-proxy` from `yaml`.
-pub(super) fn extract_dialer_proxies_from_yaml(yaml: &str) -> CompiledDialerProxyMap {
+/// Reads relay metadata and ordered rules in a single pass over the committed YAML.
+pub(super) fn compiled_metadata(
+    yaml: &str,
+    profile: Option<&str>,
+) -> (
+    CompiledDialerProxyMap,
+    Option<std::sync::Arc<verve_config::rule_preview::CompiledRules>>,
+) {
     let mut map = CompiledDialerProxyMap::default();
     let Ok(Value::Mapping(root)) = serde_yaml_ng::from_str::<Value>(yaml) else {
-        return map;
+        return (map, None);
     };
+    let rules = profile.and_then(|id| {
+        let rules = root
+            .get("rules")?
+            .as_sequence()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        Some(std::sync::Arc::new(
+            verve_config::rule_preview::CompiledRules {
+                profile_id: id.to_owned(),
+                rules,
+            },
+        ))
+    });
 
     if let Some(Value::Sequence(proxies)) = root.get(Value::String("proxies".into())) {
         for entry in proxies {
@@ -200,7 +220,7 @@ pub(super) fn extract_dialer_proxies_from_yaml(yaml: &str) -> CompiledDialerProx
         }
     }
 
-    map
+    (map, rules)
 }
 
 #[cfg(test)]
@@ -322,7 +342,7 @@ proxy-providers:
   airport-plain:
     type: http
 "#;
-        let map = extract_dialer_proxies_from_yaml(yaml);
+        let (map, _) = compiled_metadata(yaml, None);
         assert_eq!(map.by_node.len(), 1);
         assert_eq!(
             map.by_node.get("exit-jp").map(String::as_str),

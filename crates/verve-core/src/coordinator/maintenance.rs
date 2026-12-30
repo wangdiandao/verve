@@ -2112,6 +2112,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
         self.snapshots.publish_profiles(|profiles| {
+            profiles.compiled_rules = None;
             profiles.paused_subscription_ids = paused;
             profiles.profiles = self.syncable.profiles.clone();
             profiles.active_profile_id = self.syncable.active_profile_id.clone();

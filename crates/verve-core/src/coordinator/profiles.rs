@@ -1673,6 +1673,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.last_fetch_diagnostics.remove(profile_id);
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             if was_active {
+                profiles.compiled_rules = None;
                 profiles.last_compile_diagnostic = None;
                 profiles.last_compile_diagnostics.clear();
                 profiles.last_compile_skipped.clear();
