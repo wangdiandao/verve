@@ -69,6 +69,7 @@ pub(crate) fn open_quick_rule_sheet_from_candidates(
 /// directly from an observed [`ConnectionInfo`].
 pub struct QuickRuleSheet {
     scope: Option<String>,
+    analysis: crate::features::activity::rule_preview::RulePreview,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
@@ -109,13 +110,17 @@ impl QuickRuleSheet {
         cx: &mut Context<Self>,
     ) -> Self {
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
-            if matches!(ev.0, DomainKind::Proxies | DomainKind::Settings) {
+            if matches!(
+                ev.0,
+                DomainKind::Proxies | DomainKind::Profiles | DomainKind::Settings
+            ) {
                 cx.notify();
             }
         });
 
         Self {
             scope: None,
+            analysis: Default::default(),
             store,
             commands,
             shell,
@@ -181,6 +186,18 @@ impl QuickRuleSheet {
             return false;
         };
 
+        if !self
+            .analysis
+            .check(
+                self.store.read(cx),
+                self.scope.as_deref(),
+                Some(&rule),
+                &self.selected_policy,
+            )
+            .can_add()
+        {
+            return false;
+        }
         self.submitting = true;
         self.error_message = None;
         cx.notify();
@@ -225,6 +242,12 @@ impl Render for QuickRuleSheet {
         let mono_font = mono_font_family(cx);
         let policies = self.policy_options(cx);
         let preview = self.preview_rule();
+        let check = self.analysis.check(
+            self.store.read(cx),
+            self.scope.as_deref(),
+            preview.as_deref(),
+            &self.selected_policy,
+        );
 
         let mut candidates_section = div().flex().flex_col().gap(px(8.0)).child(
             div().px(px(4.0)).child(
@@ -380,7 +403,7 @@ impl Render for QuickRuleSheet {
         } else {
             symbol_icon(Symbol::ADD_CIRCLE).into_any_element()
         })
-        .disabled(preview.is_none() || self.submitting)
+        .disabled(!check.can_add() || self.submitting)
         .on_activate(move |window, cx| {
             let _ = weak_submit.update(cx, |this, cx| {
                 this.submit(window, cx);
@@ -407,6 +430,7 @@ impl Render for QuickRuleSheet {
             .child(candidates_section)
             .child(policy_section)
             .child(preview_section)
+            .children(check.render())
             .when_some(self.error_message.clone(), |el, err| {
                 el.child(
                     div()

@@ -869,6 +869,8 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
             qr.update(cx, |s, cx| {
                 s.select_candidate(1, cx); // DOMAIN-SUFFIX, github.com
+                s.select_policy("Removed group", cx);
+                assert!(!s.submit(window, cx));
                 s.select_policy("Proxy", cx);
             });
             assert_eq!(
@@ -1358,6 +1360,19 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         |cx| cx.read(|cx| store.read(cx).settings().syncable.quick_rules[0].note == "office"),
     );
 
+    cx.update_window(window, |_, window, cx| {
+        assert!(manage_sheet.read(cx).payload().is_empty());
+        manage_sheet.update(cx, |s, cx| {
+            s.set_payload("EXAMPLE.com", window, cx);
+            s.select_policy("Proxy", cx);
+            assert!(!s.add_rule(window, cx), "same-scope duplicate");
+            s.select_policy("Removed group", cx);
+            assert!(!s.add_rule(window, cx), "missing policy");
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
     // Drain added toast
     let mut saw_added_toast = false;
     while let Ok(toast) = toast_rx.try_recv() {
@@ -1369,7 +1384,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
 
     // MATCH is rejected so quick rules cannot shadow all subsequent rules; IP-CIDR auto-appends `,no-resolve`
     cx.update_window(window, |_, window, cx| {
-        assert!(manage_sheet.read(cx).payload().is_empty());
+        assert_eq!(manage_sheet.read(cx).payload(), "EXAMPLE.com");
         manage_sheet.update(cx, |s, cx| {
             s.select_rule_type("MATCH", cx);
             s.select_policy("DIRECT", cx);

@@ -6,6 +6,7 @@ pub mod connections;
 mod fragments;
 pub mod logs;
 pub mod quick_rules_manage_sheet;
+mod rule_preview;
 pub mod rules;
 mod usage;
 

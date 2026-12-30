@@ -161,6 +161,7 @@ use note::NoteDraft;
 /// supporting deletion via `remove_quick_rule` and manual rule creation via `request_add_quick_rule`.
 pub struct QuickRulesManageSheet {
     scope: Option<String>,
+    analysis: crate::features::activity::rule_preview::RulePreview,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     scroll: ScrollHandle,
@@ -197,13 +198,17 @@ impl QuickRulesManageSheet {
             {
                 this.note = None;
             }
-            if matches!(ev.0, DomainKind::Settings | DomainKind::Proxies) {
+            if matches!(
+                ev.0,
+                DomainKind::Settings | DomainKind::Profiles | DomainKind::Proxies
+            ) {
                 cx.notify();
             }
         });
 
         Self {
             scope: None,
+            analysis: Default::default(),
             store,
             commands,
             scroll: ScrollHandle::new(),
@@ -330,6 +335,18 @@ impl QuickRulesManageSheet {
             }
         };
 
+        if !self
+            .analysis
+            .check(
+                self.store.read(cx),
+                self.scope.as_deref(),
+                Some(&rule),
+                &self.selected_policy,
+            )
+            .can_add()
+        {
+            return false;
+        }
         self.adding = true;
         self.error_message = None;
         cx.notify();
@@ -634,9 +651,17 @@ impl Render for QuickRulesManageSheet {
         let payload_state = self.ensure_payload_state(window, cx);
         let tokens = theme_tokens(cx);
         let mono_font = mono_font_family(cx);
-        let saved_rules: Vec<_> = self.entries(cx).collect();
         let policies = self.policy_options(cx);
         let preview = self.preview_rule();
+        let check = self.analysis.check(
+            self.store.read(cx),
+            self.scope.as_deref(),
+            preview.as_deref().ok(),
+            &self.selected_policy,
+        );
+        let can_add = check.can_add();
+        let findings = check.render();
+        let saved_rules: Vec<_> = self.entries(cx).collect();
         let is_busy = self.is_busy();
 
         let mut type_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -696,7 +721,7 @@ impl Render for QuickRulesManageSheet {
         } else {
             symbol_icon(Symbol::ADD_CIRCLE).into_any_element()
         })
-        .disabled(preview.is_err() || is_busy)
+        .disabled(!can_add || is_busy)
         .on_activate(move |window, cx| {
             let _ = weak_add.update(cx, |this, cx| {
                 this.add_rule(window, cx);
@@ -824,23 +849,20 @@ impl Render for QuickRulesManageSheet {
                         div()
                             .w_full()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
                                     .px(px(12.0))
                                     .py(px(8.0))
                                     .rounded(px(12.0))
                                     .bg(tokens.surface_container_lowest)
                                     .child(
-                                        Text::body_small(preview_text)
+                                        Text::body_medium(preview_text)
                                             .emphasized(true)
                                             .font_family(mono_font.clone())
-                                            .truncate_to_container()
+                                            .wrap()
                                             .color_override(if preview.is_ok() {
                                                 tokens.on_surface
                                             } else {
@@ -848,7 +870,8 @@ impl Render for QuickRulesManageSheet {
                                             }),
                                     ),
                             )
-                            .child(div().flex_none().child(add_btn)),
+                            .children(findings)
+                            .child(div().flex().justify_end().child(add_btn)),
                     ),
             );
 

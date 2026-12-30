@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Preview quick rule priority, duplicates, conflicting policies and shadowing before adding a rule manually or from a connection.
 - Edit notes directly on saved quick rules in Activity.
 - Preserve quick rule IDs and notes across reordering, disabling and backup restore.
 
