@@ -2,7 +2,11 @@ use super::*;
 use std::collections::BTreeMap;
 
 fn namespace(section: Section) -> Section {
-    if section == Groups { Nodes } else { section }
+    if matches!(section, Groups | Chains) {
+        Nodes
+    } else {
+        section
+    }
 }
 type Visit<'a> = dyn FnMut(Section, &str, Section, &mut String) + 'a;
 
@@ -70,6 +74,15 @@ fn visit_all(root: &mut Mapping, mut visit: impl FnMut(Section, &str, Section, &
                 };
                 if let Some(Value::String(target)) = row.get_mut("dialer-proxy") {
                     visit(s, &owner, Nodes, target);
+                }
+                if s == Chains
+                    && let Some(seq) = row.get_mut("hops").and_then(Value::as_sequence_mut)
+                {
+                    for item in seq {
+                        if let Value::String(target) = item {
+                            visit(s, &owner, Nodes, target);
+                        }
+                    }
                 }
                 if s == Groups {
                     for (key, kind) in [("proxies", Nodes), ("use", ProxyProviders)] {
@@ -153,6 +166,23 @@ pub(super) fn check(root: &Mapping) -> Result<BTreeSet<String>, Error> {
     let mut edges = BTreeMap::<_, Vec<_>>::new();
     let mut incoming = BTreeMap::new();
     let mut issues = BTreeSet::new();
+    if let Some(chains) = root.get(crate::chains::KEY).and_then(Value::as_sequence) {
+        let sources = rows(root, Nodes)?
+            .into_iter()
+            .filter(|row| eligible_source(&row.value))
+            .map(|row| row.name)
+            .collect::<BTreeSet<_>>();
+        if chains.len() > crate::chains::MAX_CHAINS {
+            return Err(Error::Invalid(crate::chains::KEY.into()));
+        }
+        for value in chains {
+            let chain: crate::chains::Chain = serde_yaml_ng::from_value(value.clone())
+                .map_err(|_| Error::Invalid("hops".into()))?;
+            if let Err(problem) = chain.validate(|node| sources.contains(node)) {
+                issues.insert(problem);
+            }
+        }
+    }
     visit_all(&mut root.clone(), |owner_kind, owner, kind, target| {
         let key = (kind, target.trim().to_string());
         if !names.contains(&key) {

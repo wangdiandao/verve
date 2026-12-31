@@ -11,10 +11,11 @@ pub enum Section {
     Rules,
     ProxyProviders,
     RuleProviders,
+    Chains,
 }
 use Section::*;
 /// Display order in the editor.
-pub const SECTIONS: [Section; 5] = [Nodes, Groups, Rules, ProxyProviders, RuleProviders];
+pub const SECTIONS: [Section; 6] = [Nodes, Groups, Rules, ProxyProviders, RuleProviders, Chains];
 pub(crate) const BUILTINS: [&str; 6] = [
     "DIRECT",
     "REJECT",
@@ -28,6 +29,7 @@ impl Section {
     /// Canonical YAML key.
     pub fn key(self) -> &'static str {
         match self {
+            Chains => crate::chains::KEY,
             Nodes => "proxies",
             Groups => "proxy-groups",
             Rules => "rules",
@@ -41,6 +43,7 @@ impl Section {
     }
     fn fields(self) -> &'static [&'static str] {
         match self {
+            Chains => &["name", "hops"],
             Nodes => &[
                 "name",
                 "type",
@@ -96,7 +99,7 @@ struct Item {
 pub struct Document {
     raw: String,
     root: Mapping,
-    rows: [Vec<Item>; 5],
+    rows: [Vec<Item>; SECTIONS.len()],
     issues: BTreeSet<String>,
 }
 
@@ -181,7 +184,22 @@ fn display(value: &Value) -> Option<String> {
     }
 }
 
+fn eligible_source(v: &Value) -> bool {
+    crate::chains::eligible(
+        v.get("type").and_then(Value::as_str),
+        v.get("dialer-proxy").is_some(),
+    )
+}
+
 impl Document {
+    /// Sources offered by the route picker.
+    pub fn chain_sources(&self) -> impl Iterator<Item = &str> {
+        self.rows[Nodes as usize]
+            .iter()
+            .filter(|row| eligible_source(&row.value) && !row.name.contains(','))
+            .map(|r| r.name.as_str())
+    }
+
     /// Parse without touching disk. Keep unrelated raw sections byte-for-byte.
     pub fn parse(raw: &str) -> Result<Self, Error> {
         if raw.len() > 8 * 1024 * 1024 {
@@ -378,7 +396,12 @@ fn make_item(
             return Err(invalid(key));
         }
     }
-    let ty = required("type")?;
+    let ty = if s == Chains {
+        required("hops")?;
+        "chain"
+    } else {
+        required("type")?
+    };
     if ty.contains(',') {
         return Err(invalid("type"));
     }
@@ -434,7 +457,7 @@ fn make_item(
                     .filter(|n| *n > 0 && (key != "port" || *n <= 65535))
                     .ok_or_else(|| invalid(key))?,
             ),
-            "proxies" | "use" | "payload" => {
+            "proxies" | "use" | "payload" | "hops" => {
                 let list = v
                     .split(if key == "payload" { '|' } else { ',' })
                     .map(str::trim)

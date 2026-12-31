@@ -555,6 +555,13 @@ profiles:
     last_updated: "Last Updated"
     recorded_usage: "Recorded traffic: %{down} down / %{up} up"
   workbench:
+    chain_title: "Chains"
+    chain_entry: "Entry"
+    chain_relay: "Relay"
+    chain_exit: "Exit"
+    chain_search: "Search nodes"
+    chain_empty: "No available nodes"
+    chain_hops: "Hops (2–8)"
     visual_used: "In use"
     visual_fields:
       name: "Name"

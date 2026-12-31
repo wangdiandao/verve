@@ -356,6 +356,35 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         click("visual-undo");
         click("visual-back");
         cx.read(|cx| assert_eq!(sheet.read(cx).editor_text(cx), original));
+
+        let source = "proxies:\n- {name: A, type: socks5, server: localhost, port: 1081}\n- {name: B, type: socks5, server: localhost, port: 1082}\n- {name: C, type: socks5, server: localhost, port: 1083}\nx-verve-chains:\n- {name: Path, hops: [A,B]}\n";
+        cx.update_window(window, |_, window, cx| {
+            sheet.update(cx, |s, cx| s.set_editor_text(source, window, cx));
+        })
+        .unwrap();
+        for id in [
+            "workbench-visual",
+            "x-verve-chains",
+            "visual-edit-0",
+            "hop-up-1",
+            "hop-add-2",
+            "visual-apply",
+            "visual-back",
+        ] {
+            click(id);
+        }
+        cx.update_window(window, |_, window, cx| {
+            sheet.update(cx, |s, cx| {
+                use verve_core::config::visual::{Document, Section};
+                let draft = Document::parse(&s.editor_text(cx)).unwrap();
+                assert_eq!(
+                    draft.form(Section::Chains, Some(0)).unwrap()[1].1,
+                    "B, A, C"
+                );
+                s.set_editor_text(original, window, cx);
+            });
+        })
+        .unwrap();
     }
 
     // 3. Switch to Merge tab, insert starter template, validate valid YAML, then broken YAML.

@@ -2589,3 +2589,109 @@ fn static_dialer_checks_stop_at_groups_and_reject_self_references() {
         &ctx,
     ).unwrap();
 }
+
+const CHAIN_PROFILE: &str = r#"
+proxies:
+  - {name: A, type: socks5, server: localhost, port: 1001}
+  - {name: B, type: socks5, server: localhost, port: 1002}
+  - {name: C, type: socks5, server: localhost, port: 1003, udp: true}
+proxy-groups:
+  - {name: Auto, type: select, include-all: true, exclude-filter: old}
+  - {name: Explicit, type: select, proxies: ['Path+'], include-all-proxies: true}
+x-verve-chains:
+  - {name: 'Path+', hops: [A,B,C]}
+rules:
+  - MATCH,Path+
+"#;
+
+#[test]
+fn compiled_chains_use_post_override_nodes_without_changing_membership() {
+    let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+    let mut ctx = base_context();
+    let doc = pipeline
+        .compile_to_yaml(CHAIN_PROFILE, &ctx)
+        .unwrap()
+        .document;
+    assert!(doc.get("x-verve-chains").is_none());
+    let nodes = doc["proxies"].as_array().unwrap();
+    assert_eq!(nodes.len(), 6);
+    assert!(nodes[..3].iter().all(|n| n.get("dialer-proxy").is_none()));
+    assert_eq!(nodes[5]["name"], "Path+");
+    assert_eq!(nodes[5]["udp"], true);
+    assert_eq!(nodes[5]["dialer-proxy"], nodes[4]["name"]);
+    assert_eq!(nodes[4]["dialer-proxy"], nodes[3]["name"]);
+    assert!(nodes[3].get("dialer-proxy").is_none());
+    let groups = &doc["proxy-groups"];
+    let auto = groups[0]["exclude-filter"].as_str().unwrap();
+    assert!(auto.starts_with("old\u{60}^(?:") && auto.contains("Path\\+"));
+    assert!(auto.contains(nodes[3]["name"].as_str().unwrap()));
+    assert!(
+        !groups[1]["exclude-filter"]
+            .as_str()
+            .unwrap()
+            .contains("Path")
+    );
+    assert_eq!(groups[1]["proxies"][0], "Path+");
+    assert_eq!(groups[2]["name"], "GLOBAL");
+    assert!(!groups[2]["proxies"].to_string().contains("__verve_"));
+    assert_eq!(doc["rules"][0], "MATCH,Path+");
+    ctx.profile_script =
+        Some("function main(config) { config.proxies[1].port=2222; return config; }".into());
+    let updated = pipeline
+        .compile_to_yaml(CHAIN_PROFILE, &ctx)
+        .unwrap()
+        .document;
+    assert_eq!(updated["proxies"][4]["name"], nodes[4]["name"]);
+    assert_eq!(updated["proxies"][4]["port"], 2222);
+}
+
+#[test]
+fn chain_sources_must_be_unambiguous_static_and_independent() {
+    let pipeline = CompilerPipeline::default();
+    for yaml in [
+        "[A]",
+        "[A,A]",
+        "[A,Unknown]",
+        "[A,Auto]",
+        "[B,Path+]",
+        "[A,B,C,A,B,C,A,B,C]",
+    ] {
+        let err = pipeline
+            .compile_to_yaml(&CHAIN_PROFILE.replace("[A,B,C]", yaml), &base_context())
+            .unwrap_err();
+        assert_eq!(err.stage, "normalize");
+    }
+    for yaml in [
+        CHAIN_PROFILE.replace("1001}", "1001, dialer-proxy: B}"),
+        CHAIN_PROFILE.replace("name: B", "name: A"),
+        CHAIN_PROFILE.replace("name: 'Path+'", "name: Auto"),
+    ] {
+        assert!(pipeline.compile_to_yaml(&yaml, &base_context()).is_err());
+    }
+}
+
+#[test]
+fn bounded_chains_keep_user_global_and_reject_excess_routes() {
+    let pipeline = CompilerPipeline::default();
+    let custom = CHAIN_PROFILE.replace("name: Explicit", "name: GLOBAL");
+    let doc = pipeline
+        .compile_to_yaml(&custom, &base_context())
+        .unwrap()
+        .document;
+    assert_eq!(doc["proxy-groups"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["proxy-groups"][1]["proxies"][0], "Path+");
+    let mut many = CHAIN_PROFILE
+        .split("x-verve-chains:")
+        .next()
+        .unwrap()
+        .to_string();
+    many.push_str("x-verve-chains:\n");
+    for i in 0..=verve_config::chains::MAX_CHAINS {
+        use std::fmt::Write as _;
+        writeln!(many, "  - {{name: Path{i}, hops: [A,B]}}").unwrap();
+    }
+    let err = pipeline
+        .compile_to_yaml(&many, &base_context())
+        .unwrap_err();
+    assert!(err.message.contains("maximum"));
+}

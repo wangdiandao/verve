@@ -84,6 +84,12 @@ impl CompilerStage for NormalizeStage {
         })?;
 
         let mut warnings = Vec::new();
+        crate::chains::expand(root_map).map_err(|message| CompileDiagnostic {
+            stage: self.name().into(),
+            line: None,
+            column: None,
+            message,
+        })?;
         fix_bind_address(root_map, &mut warnings);
         clean_proxies_and_groups_definitions(root_map, &mut warnings);
         normalize_hysteria_alpn(root_map, &mut warnings);

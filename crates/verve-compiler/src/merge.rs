@@ -95,7 +95,7 @@ pub(crate) struct MergeOutcome {
     pub warnings: Vec<String>,
 }
 
-struct YamlBudget {
+pub(crate) struct YamlBudget {
     nodes: usize,
     bytes: usize,
     depth: usize,
@@ -105,7 +105,7 @@ struct YamlBudget {
 }
 
 impl YamlBudget {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             nodes: 0,
             bytes: 0,
@@ -116,7 +116,29 @@ impl YamlBudget {
         }
     }
 
-    fn charge(&mut self, extra_bytes: usize) -> Result<(), String> {
+    /// Account for a generated copy before allocating another expanded subtree.
+    pub(crate) fn charge_copy(&mut self, value: &Value) -> Result<(), String> {
+        self.enter_depth()?;
+        self.charge(value.as_str().map_or(0, str::len))?;
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.charge_copy(item)?;
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    self.charge(key.len())?;
+                    self.charge_copy(item)?;
+                }
+            }
+            _ => {}
+        }
+        self.leave_depth();
+        Ok(())
+    }
+
+    pub(crate) fn charge(&mut self, extra_bytes: usize) -> Result<(), String> {
         self.nodes = self.nodes.saturating_add(1);
         self.bytes = self.bytes.saturating_add(extra_bytes);
         if self.nodes > MAX_YAML_NODES {
