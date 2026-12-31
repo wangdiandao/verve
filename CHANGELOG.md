@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Verify new connections after saving a quick rule, inspect the matched route, close the original connection or undo the edit.
+
 - Compare indexed domain and IP sets including MRS and resolve conflicts from the quick rule preview.
 - Include local and cached HTTP rule sets in quick rule previews without downloading them.
 - Detect conflicts, shadowing and partial overlap inside inline rule sets.

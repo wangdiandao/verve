@@ -34,14 +34,16 @@ pub(crate) fn open_quick_rule_sheet(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<QuickRuleSheet> {
-    open_quick_rule_sheet_from_candidates(
+    let sheet = open_quick_rule_sheet_from_candidates(
         build_quick_rule_candidates(&conn),
         store,
         commands,
         shell,
         window,
         cx,
-    )
+    );
+    sheet.update(cx, |this, _| this.origin = Some(conn));
+    sheet
 }
 
 /// Opens the scoped [`QuickRuleSheet`] (`420px`) pre-filled with explicit `candidates` in `shell`.
@@ -68,6 +70,8 @@ pub(crate) fn open_quick_rule_sheet_from_candidates(
 /// Scoped `420px` right-hand side sheet for constructing and saving a declarative quick rule
 /// directly from an observed [`ConnectionInfo`].
 pub struct QuickRuleSheet {
+    origin: Option<ConnectionInfo>,
+    verification: Option<verification::Session>,
     scope: Option<String>,
     analysis: crate::features::activity::rule_preview::RulePreview,
     store: Entity<UiStore>,
@@ -82,6 +86,7 @@ pub struct QuickRuleSheet {
     _store_sub: Subscription,
 }
 
+mod verification;
 impl QuickRuleSheet {
     /// Creates a new [`QuickRuleSheet`] pre-populated with match candidates derived from `conn`.
     pub fn new(
@@ -91,13 +96,15 @@ impl QuickRuleSheet {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::from_candidates(
+        let mut sheet = Self::from_candidates(
             build_quick_rule_candidates(&conn),
             store,
             commands,
             shell,
             cx,
-        )
+        );
+        sheet.origin = Some(conn);
+        sheet
     }
 
     /// Creates a new [`QuickRuleSheet`] pre-populated with explicit `candidates` (for example from
@@ -109,7 +116,20 @@ impl QuickRuleSheet {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| {
+            if let Some(session) = &mut this.verification
+                && matches!(
+                    ev.0,
+                    DomainKind::Runtime
+                        | DomainKind::Activity
+                        | DomainKind::Profiles
+                        | DomainKind::Settings
+                )
+            {
+                session.observe(&store.read(cx).committed_snapshot());
+                cx.notify();
+                return;
+            }
             if matches!(
                 ev.0,
                 DomainKind::Proxies | DomainKind::Profiles | DomainKind::Settings
@@ -119,6 +139,8 @@ impl QuickRuleSheet {
         });
 
         Self {
+            origin: None,
+            verification: None,
             scope: None,
             analysis: Default::default(),
             store,
@@ -177,9 +199,9 @@ impl QuickRuleSheet {
     }
 
     /// Submits the currently previewed quick rule via [`CommandDispatcher::request_edit_quick_rule`],
-    /// showing a toast and closing the side sheet upon completion.
+    /// retaining the sheet for verification when a source connection is available.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.submitting {
+        if self.submitting || self.verification.is_some() {
             return false;
         }
         let Some(rule) = self.preview_rule() else {
@@ -203,13 +225,25 @@ impl QuickRuleSheet {
         cx.notify();
 
         let scope = self.scope.clone();
+        let resumed = self
+            .store
+            .read(cx)
+            .settings()
+            .syncable
+            .quick_rules
+            .iter()
+            .any(|q| q.profile_id == scope && !q.enabled && q.rule.eq_ignore_ascii_case(&rule));
         let commands = self.commands.clone();
         let shell = self.shell.clone();
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
                 let result = commands
-                    .request_edit_quick_rule(scope, rule.clone(), verve_core::QuickRuleAction::Add)
+                    .request_edit_quick_rule(
+                        scope.clone(),
+                        rule.clone(),
+                        verve_core::QuickRuleAction::Add,
+                    )
                     .await;
                 let _ = cx.update(|window, cx| match result {
                     Ok(()) => {
@@ -217,7 +251,24 @@ impl QuickRuleSheet {
                             rust_i18n::t!("activity.quick_rule.added_toast", rule = rule.as_str())
                                 .into_owned(),
                         );
-                        shell.close_sheet(window, cx);
+                        let _ = weak.update(cx, |this, cx| {
+                            this.submitting = false;
+                            if let Some(origin) = this.origin.clone() {
+                                this.verification = verification::Session::begin(
+                                    origin,
+                                    scope,
+                                    &rule,
+                                    resumed,
+                                    this.store.read(cx),
+                                );
+                            }
+                            if this.verification.is_some() {
+                                this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                                cx.notify();
+                            } else {
+                                shell.close_sheet(window, cx);
+                            }
+                        });
                     }
                     Err(err) => {
                         let msg = crate::i18n::localize_core_error(&err);
@@ -238,6 +289,9 @@ impl QuickRuleSheet {
 
 impl Render for QuickRuleSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(session) = &self.verification {
+            return self.render_verification(session, cx).into_any_element();
+        }
         let tokens = theme_tokens(cx);
         let mono_font = mono_font_family(cx);
         let policies = self.policy_options(cx);
@@ -490,5 +544,6 @@ impl Render for QuickRuleSheet {
                     .child(Scrollbar::vertical("quick-rule-scrollbar", &self.scroll)),
             )
             .child(SheetFooter::new().child(cancel_btn).child(submit_btn))
+            .into_any_element()
     }
 }
