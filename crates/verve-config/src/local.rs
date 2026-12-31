@@ -183,6 +183,48 @@ impl WebDavConfig {
     }
 }
 
+/// A validated, machine-local external PAC location.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PacUrl(String);
+
+impl PacUrl {
+    /// Absolute HTTP(S) URL handed directly to Windows.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PacUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PacUrl([redacted])")
+    }
+}
+
+impl TryFrom<String> for PacUrl {
+    type Error = &'static str;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        const INVALID: &str = "invalid external PAC URL";
+        let text = raw.trim();
+        let url = url::Url::parse(text).map_err(|_| INVALID)?;
+        let (_, authority) = text.split_once("://").ok_or(INVALID)?;
+        let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
+        if host.is_empty()
+            || host.contains('@')
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || url.port() == Some(0)
+            || url.fragment().is_some()
+            || text.contains(['\\', '"'])
+            || text.chars().any(|c| c.is_control() || c.is_whitespace())
+            || url.as_str().len() > 2048
+        {
+            return Err(INVALID);
+        }
+        Ok(Self(url.into()))
+    }
+}
+
 /// Machine-local configuration domain persisted to `local.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -191,6 +233,8 @@ pub struct LocalMachineConfig {
     pub schema_version: u32,
     /// Optional explicit path override to the Mihomo kernel executable.
     pub mihomo_binary_path: Option<PathBuf>,
+    /// External Windows PAC location. Absence selects fixed proxy takeover.
+    pub system_proxy_pac_url: Option<PacUrl>,
     /// Whether privileged `verve-service` supervision is enabled.
     pub service_mode_enabled: bool,
     /// Optional custom TUN network interface name.
@@ -221,6 +265,7 @@ impl Default for LocalMachineConfig {
         Self {
             schema_version: CURRENT_LOCAL_SCHEMA_VERSION,
             mihomo_binary_path: None,
+            system_proxy_pac_url: None,
             service_mode_enabled: false,
             tun_interface_name: None,
             auto_launch: false,
@@ -275,6 +320,7 @@ impl LocalMachineConfig {
     /// replaced by [`REDACTED_PLACEHOLDER`].
     pub fn sanitized(&self) -> Self {
         let mut copy = self.clone();
+        copy.system_proxy_pac_url = None;
         copy.webdav = self.webdav.sanitized();
         copy
     }
@@ -709,5 +755,50 @@ backup_passphrase = "dpapi:AAAA"
         assert!(!sanitized.contains("dpapi:"));
         assert!(!sanitized.contains("super-secret-password"));
         assert!(!sanitized.contains("vault-master-passphrase"));
+    }
+}
+
+#[cfg(test)]
+mod pac_tests {
+    use super::*;
+    #[test]
+    fn pac_addresses_are_validated_local_and_redacted() {
+        for raw in [
+            "",
+            "file:///C:/test",
+            "data:text/plain,foo",
+            "https:///test",
+            "http://user:pw@host/script",
+            "http://host/a b",
+            "https://host/#bad",
+            "https://host:0",
+            "http://host/\nabc",
+        ] {
+            assert!(PacUrl::try_from(raw.to_owned()).is_err(), "{raw}");
+        }
+        let url =
+            PacUrl::try_from(" https://Example.com/secret.pac?token=abc ".to_owned()).unwrap();
+        assert_eq!(url.as_str(), "https://example.com/secret.pac?token=abc");
+        let local = LocalMachineConfig {
+            system_proxy_pac_url: Some(url),
+            ..Default::default()
+        };
+        assert_eq!(
+            LocalMachineConfig::from_toml_str(&local.to_toml_string().unwrap()).unwrap(),
+            local
+        );
+        assert!(!format!("{local:?}").contains("secret.pac"));
+        assert!(
+            !local
+                .to_sanitized_toml_string()
+                .unwrap()
+                .contains("secret.pac")
+        );
+        assert!(
+            LocalMachineConfig::from_toml_str("")
+                .unwrap()
+                .system_proxy_pac_url
+                .is_none()
+        );
     }
 }

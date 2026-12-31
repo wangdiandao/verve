@@ -731,6 +731,24 @@ impl SystemProxyState {
         self.drift_reason(host, port, bypass).is_none()
     }
 
+    /// PAC takeover ignores dormant manual fields and requires both competing flags off.
+    pub fn matches_pac(&self, url: &str) -> bool {
+        !self.enable && !self.auto_detect && self.auto_config_url.as_deref() == Some(url)
+    }
+
+    /// Identify drift without exposing script URLs or query parameters.
+    pub fn pac_drift_reason(&self, url: &str) -> Option<String> {
+        if !self.matches_pac(url) {
+            return Some("lan:pac".into());
+        }
+        self.connections
+            .iter()
+            .find(|(_, conn)| {
+                conn.enable || conn.auto_detect || conn.auto_config_url.as_deref() != Some(url)
+            })
+            .map(|(name, _)| format!("ras({name}):pac"))
+    }
+
     /// Returns a concise diagnostic string describing which field or connection drifted from
     /// Verve's takeover target, or `None` when LAN and all active RAS connections match.
     pub fn drift_reason(&self, host: &str, port: u16, bypass: &[String]) -> Option<String> {
@@ -763,13 +781,30 @@ pub struct TakeoverMarker {
     /// Joined bypass string applied during takeover.
     #[serde(default)]
     pub takeover_bypass: Option<String>,
+    /// Expected external PAC. Older markers describe fixed endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_pac_url: Option<String>,
+    /// Owned LAN state before an interrupted switch between targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching_from: Option<SystemProxyConnectionState>,
 }
 
 impl TakeoverMarker {
     /// Returns `true` when the live OS proxy `current` still points at this marker's takeover
-    /// endpoint (manual proxy enabled on the recorded host and port).
+    /// endpoint or the previous owned state during an interrupted switch.
     pub fn is_live_takeover(&self, current: &SystemProxyState) -> bool {
+        if self
+            .switching_from
+            .as_ref()
+            .is_some_and(|old| *old == SystemProxyConnectionState::from_state(current))
+        {
+            return true;
+        }
+        if let Some(url) = &self.takeover_pac_url {
+            return current.matches_pac(url);
+        }
         current.enable
+            && !current.has_active_pac()
             && normalize_host_for_compare(&current.host)
                 == normalize_host_for_compare(&self.takeover_host)
             && current.port == self.takeover_port
@@ -997,31 +1032,74 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             .entries
             .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR);
 
-        let before = self.backend.get_detailed()?;
-        let previous_marker = self.read_marker_lenient()?;
-        let original = previous_marker
-            .as_ref()
-            .map_or_else(|| before.clone(), TakeoverMarker::original_state);
-        let marker = TakeoverMarker {
-            original: original.to_snapshot(),
-            takeover_host: host.to_owned(),
-            takeover_port: port,
-            original_detailed: Some(original),
-            takeover_bypass: Some(bypass_joined.clone()),
-        };
-        self.write_marker_atomic(&marker)?;
-
-        let desired = SystemProxyState {
+        self.take_over(SystemProxyState {
             enable: true,
-            host: host.to_owned(),
+            host: host.into(),
             port,
             bypass: bypass_joined,
-            raw_server: None,
-            auto_config_url: None,
-            auto_detect: false,
-            connections: BTreeMap::new(),
+            ..Default::default()
+        })
+    }
+
+    /// Install an external PAC instead of a fixed endpoint.
+    pub fn enable_pac(&self, url: &str) -> Result<(), SysError> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(SysError::Proxy("invalid PAC URL".into()));
+        }
+        self.take_over(SystemProxyState {
+            auto_config_url: Some(url.into()),
+            ..Default::default()
+        })
+    }
+
+    fn take_over(&self, desired: SystemProxyState) -> Result<(), SysError> {
+        let before = self.backend.get_detailed()?;
+        let previous_marker = self.read_marker_lenient()?;
+        let mut original = previous_marker
+            .as_ref()
+            .map_or_else(|| before.clone(), TakeoverMarker::original_state);
+        // Capture VPNs that appeared after the initial takeover before touching them.
+        for (name, conn) in &before.connections {
+            if !previous_marker
+                .as_ref()
+                .is_some_and(|m| m.is_live_takeover(&conn.to_state()))
+            {
+                original
+                    .connections
+                    .entry(name.clone())
+                    .or_insert_with(|| conn.clone());
+            }
+        }
+        let mut marker = TakeoverMarker {
+            original: original.to_snapshot(),
+            takeover_host: desired.host.clone(),
+            takeover_port: desired.port,
+            original_detailed: Some(original),
+            takeover_bypass: desired.enable.then(|| desired.bypass.clone()),
+            takeover_pac_url: desired.auto_config_url.clone(),
+            switching_from: None,
         };
-        if let Err(err) = self.backend.apply_detailed(&desired) {
+        if previous_marker
+            .as_ref()
+            .is_some_and(|old| old.is_live_takeover(&before))
+            && !marker.is_live_takeover(&before)
+        {
+            marker.switching_from = Some(SystemProxyConnectionState::from_state(&before));
+        }
+        self.write_marker_atomic(&marker)?;
+        let mut apply = || {
+            self.backend.apply_detailed(&desired)?;
+            if let Some(url) = &desired.auto_config_url
+                && !self.backend.get_detailed()?.matches_pac(url)
+            {
+                return Err(SysError::Proxy("PAC readback mismatch".into()));
+            }
+            if marker.switching_from.take().is_some() {
+                self.write_marker_atomic(&marker)?;
+            }
+            Ok(())
+        };
+        if let Err(err) = apply() {
             self.roll_back_failed_enable(&before, previous_marker.as_ref());
             return Err(err);
         }
@@ -1120,14 +1198,34 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             return Ok(());
         };
 
+        self.restore_owned(&marker)
+    }
+
+    fn restore_owned(&self, marker: &TakeoverMarker) -> Result<(), SysError> {
         let current = self.backend.get_detailed()?;
-        if marker.is_live_takeover(&current) {
-            let original = marker.original_state();
-            self.backend.apply_detailed(&original)?;
-        } else {
-            tracing::info!(
-                "OS system proxy no longer points at Verve's takeover; keeping it and dropping the marker"
-            );
+        let own_lan = marker.is_live_takeover(&current);
+        let mut restore = marker.original_state();
+        let mut changed = own_lan;
+        if marker.takeover_pac_url.is_some() {
+            if !own_lan {
+                restore = SystemProxyState {
+                    connections: restore.connections,
+                    ..current.clone()
+                };
+            }
+            for (name, conn) in current.connections {
+                if marker.is_live_takeover(&conn.to_state()) {
+                    changed = true;
+                    restore.connections.entry(name).or_insert_with(|| {
+                        SystemProxyConnectionState::from_state(&marker.original_state())
+                    });
+                } else {
+                    restore.connections.insert(name, conn);
+                }
+            }
+        }
+        if changed {
+            self.backend.apply_detailed(&restore)?;
         }
         remove_file_if_exists(&self.marker_path)?;
         Ok(())
@@ -1145,13 +1243,7 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             return Ok(true);
         };
 
-        let current = self.backend.get_detailed()?;
-        if marker.is_live_takeover(&current) {
-            let original = marker.original_state();
-            self.backend.apply_detailed(&original)?;
-        }
-
-        remove_file_if_exists(&self.marker_path)?;
+        self.restore_owned(&marker)?;
         Ok(true)
     }
 
@@ -1291,6 +1383,68 @@ mod tests {
 
     fn read_marker(manager: &SystemProxyManager<ScriptedBackend>) -> TakeoverMarker {
         serde_json::from_slice(&std::fs::read(manager.marker_path()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pac_heal_preserves_foreign_lan_and_restores_owned_vpn() {
+        let dir = TempDir::new().unwrap();
+        let mut original = corp_original();
+        let vpn = SystemProxyConnectionState {
+            auto_detect: true,
+            ..Default::default()
+        };
+        original.connections.insert("vpn".into(), vpn.clone());
+        let backend = InMemorySystemProxyBackend::new_detailed(original);
+        let manager = SystemProxyManager::with_backend(dir.path(), backend.clone());
+        manager.enable_pac("https://example.org/pac").unwrap();
+        let owned = SystemProxyConnectionState::from_state(&backend.detailed_snapshot());
+        let mut foreign = SystemProxyState {
+            auto_config_url: Some("https://other.example/pac".into()),
+            ..Default::default()
+        };
+        foreign.connections.insert("vpn".into(), owned);
+        backend.apply_detailed(&foreign).unwrap();
+        assert!(manager.heal_if_crashed().unwrap());
+        foreign.connections.insert("vpn".into(), vpn);
+        assert_eq!(backend.detailed_snapshot(), foreign);
+    }
+
+    #[test]
+    fn pac_switch_rollback_crash_and_foreign_ownership() {
+        let dir = TempDir::new().unwrap();
+        let backend = ScriptedBackend::new(corp_original());
+        let manager = SystemProxyManager::with_backend(dir.path(), backend.clone());
+        let url = "https://proxy.example/rules.pac";
+        manager.enable("127.0.0.1", 7897, &[]).unwrap();
+        let fixed = backend.inner.detailed_snapshot();
+        let old = read_marker(&manager);
+        backend.fail_next(&[ApplyFailure::Partial]);
+        assert!(manager.enable_pac(url).is_err());
+        assert_eq!(backend.inner.detailed_snapshot(), fixed);
+        assert_eq!(read_marker(&manager), old);
+        manager.enable_pac(url).unwrap();
+        let mut active = backend.inner.detailed_snapshot();
+        assert!(active.matches_pac(url));
+        assert!(!active.enable && !active.auto_detect);
+        assert!(active.pac_drift_reason(url).is_none());
+        active
+            .connections
+            .insert("vpn".into(), SystemProxyConnectionState::from_state(&fixed));
+        assert_eq!(
+            active.pac_drift_reason(url).as_deref(),
+            Some("ras(vpn):pac")
+        );
+        assert!(manager.heal_if_crashed().unwrap());
+        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
+        manager.enable_pac(url).unwrap();
+        let newer = SystemProxyState {
+            auto_config_url: Some("https://new.example/pac".into()),
+            ..Default::default()
+        };
+        backend.apply_detailed(&newer).unwrap();
+        manager.disable().unwrap();
+        assert_eq!(backend.inner.detailed_snapshot(), newer);
+        assert!(!manager.marker_path().exists());
     }
 
     #[test]

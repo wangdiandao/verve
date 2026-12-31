@@ -2132,6 +2132,23 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
             "sysproxy guard collapsible content must match initial sysproxy_guard_enabled state"
         );
 
+        #[cfg(windows)]
+        {
+            let pac = ElementId::from((
+                ElementId::from("settings-proxy-target"),
+                SharedString::from("pac"),
+            ));
+            click_observed_element(window, pac, cx);
+            let _ = window.draw(cx);
+            settings_view.update(cx, |view, cx| {
+                assert!(view.has_active_dirty_changes());
+                assert!(!view.apply_network_form(window, cx));
+                view.discard_network_drafts(window, cx);
+                assert!(!view.has_active_dirty_changes());
+            });
+            let _ = window.draw(cx);
+        }
+
         // Full-row SwitchTile click toggles allow_lan.
         click_observed_element(window, "settings-allow-lan", cx);
         let _ = window.draw(cx);

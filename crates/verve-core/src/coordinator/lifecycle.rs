@@ -1982,17 +1982,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    pub(super) async fn apply_proxy_target(
+        &mut self,
+        pac: Option<verve_config::PacUrl>,
+    ) -> Result<(), CoreError> {
+        let bypass = self.effective_bypass_list();
+        let port = self.syncable.mixed_port;
+        let manager = self.sysproxy_manager.clone();
+        tokio::task::spawn_blocking(move || match pac {
+            Some(url) => manager.enable_pac(url.as_str()),
+            None => manager.enable("127.0.0.1", port, &bypass),
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)?
+        .map_err(CoreError::from)
+    }
+
     /// Runs WinINET / OS system proxy enable on a blocking thread so `run_loop` never stalls.
     ///
     /// On failure the live OS proxy is read back and published so the switch reflects reality.
     pub(super) async fn apply_os_sysproxy_enabled(&mut self) -> Result<(), CoreError> {
-        let bypass = self.effective_bypass_list();
-        let port = self.syncable.mixed_port;
-        let manager = self.sysproxy_manager.clone();
-        let res = tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass))
-            .await
-            .map_err(|_| CoreError::ChannelClosed)
-            .and_then(|res| res.map_err(CoreError::from));
+        let res = self
+            .apply_proxy_target(self.local.system_proxy_pac_url.clone())
+            .await;
         if let Err(err) = res {
             if let Some(live) = self.read_os_sysproxy_routes_to_verve().await {
                 self.publish_sysproxy_truth(live);

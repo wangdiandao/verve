@@ -2306,3 +2306,55 @@ async fn network_binding_checks_identity_restores_and_respects_manual_activation
     assert_eq!(bus.review_network().await.unwrap().profile_id(), None);
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pac_guard_switch_shutdown_and_local_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = verve_sys::SystemProxyState {
+        auto_detect: true,
+        auto_config_url: Some("http://corp/original.pac".into()),
+        ..Default::default()
+    };
+    let backend = InMemorySystemProxyBackend::new_detailed(original.clone());
+    let mut handle = spawn_truthfulness_coordinator(
+        dir.path(),
+        "pac-switch",
+        Arc::new(ReliabilityMockKernel::new()),
+        &backend,
+    )
+    .await;
+    let url = verve_config::PacUrl::try_from("https://example.org/proxy.pac".to_owned()).unwrap();
+    handle
+        .bus()
+        .set_system_proxy_pac(Some(url.clone()))
+        .await
+        .unwrap();
+    assert_eq!(backend.detailed_snapshot(), original);
+    assert_eq!(
+        ConfigManager::open(dir.path())
+            .unwrap()
+            .load_local()
+            .unwrap()
+            .system_proxy_pac_url
+            .as_ref(),
+        Some(&url)
+    );
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(backend.detailed_snapshot().matches_pac(url.as_str()));
+    assert!(handle.snapshot().runtime.system_proxy_enabled);
+    backend.apply_detailed(&original).unwrap();
+    assert!(wait_until(|| backend.detailed_snapshot().matches_pac(url.as_str())).await);
+    handle.bus().set_system_proxy_pac(None).await.unwrap();
+    assert!(backend.snapshot().enable && !backend.detailed_snapshot().has_active_pac());
+    handle
+        .bus()
+        .set_system_proxy_pac(Some(url.clone()))
+        .await
+        .unwrap();
+    handle.bus().set_system_proxy(false).await.unwrap();
+    assert_eq!(backend.detailed_snapshot(), original);
+    handle.bus().set_system_proxy(true).await.unwrap();
+    handle.shutdown().await.unwrap();
+    assert_eq!(backend.detailed_snapshot(), original);
+}

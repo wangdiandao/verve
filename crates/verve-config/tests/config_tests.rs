@@ -303,6 +303,9 @@ fn syncable_and_local_configs_round_trip() {
     let local = LocalMachineConfig {
         schema_version: CURRENT_SCHEMA_VERSION,
         mihomo_binary_path: Some(PathBuf::from("/usr/local/bin/mihomo")),
+        system_proxy_pac_url: Some(
+            verve_config::PacUrl::try_from("https://proxy.example/pac".to_owned()).unwrap(),
+        ),
         service_mode_enabled: true,
         tun_interface_name: Some("verve-tun0".into()),
         auto_launch: true,
