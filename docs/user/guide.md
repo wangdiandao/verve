@@ -50,6 +50,12 @@ In **Settings → Network & takeover → System proxy mode**, select Fixed or PA
 
 <a id="overrides"></a>
 
+### Windows UWP apps
+
+In **Settings → Network & Takeover → UWP apps**, search by app or package name. If browsers work but one app cannot reach the fixed local proxy, check the listener and that app’s loopback permission. Adding an exemption requires a fixed proxy pointing to a running Verve listener. Compare package names for apps with identical names. For a trusted app that needs local access, select **Allow loopback**, confirm the Windows prompt and reopen the app to test. Use **Revoke exemption** in the same view to undo it. The permission persists and includes other local services.
+
+TUN handles routing and PAC selects a proxy by script. Neither setting establishes whether a particular app needs loopback. Check actual requests to determine whether the app uses the proxy.
+
 ## Overrides
 
 Overrides change a profile without editing the downloaded file, so they survive subscription updates. Each profile, and the global scope (**Profiles → Global Overrides**), can have a YAML Merge file and a JavaScript script. Edit them in the built-in editor, which offers highlighting and completion and shows compile diagnostics when you save; the kernel only reloads a configuration that compiled and validated.

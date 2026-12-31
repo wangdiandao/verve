@@ -9,6 +9,7 @@ pub(crate) mod power_net;
 pub(crate) mod shell_open;
 pub(crate) mod sysproxy;
 pub(crate) mod tray;
+pub mod uwp;
 
 use crate::capabilities::{DefaultShellKind, PlatformCapabilities, PlatformKind};
 

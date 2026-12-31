@@ -12,6 +12,14 @@ use crate::error::CoreError;
 /// Kernel lifecycle and networking configuration commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
 pub enum KernelCommand {
+    /// Query Windows isolation, optionally changing one confirmed entry.
+    #[cfg(windows)]
+    UwpDiagnostics {
+        /// The exact previously inspected container.
+        change: Option<crate::uwp::Container>,
+        /// On-demand result returned to the requesting sheet.
+        reply: oneshot::Sender<Result<crate::uwp::Report, CoreError>>,
+    },
     /// Probes privileged service status, auto-starts kernel if an active profile exists, and
     /// re-applies desired OS system proxy intent once ready.
     BootstrapRuntime {

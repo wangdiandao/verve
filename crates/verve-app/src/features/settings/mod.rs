@@ -7,6 +7,8 @@ mod diagnostics_sheet;
 mod dns_query_sheet;
 mod network_check;
 mod search;
+#[cfg(windows)]
+mod uwp;
 pub(crate) use search::{Field, SettingsTarget};
 mod dns_sheet;
 mod general;
