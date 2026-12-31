@@ -37,6 +37,12 @@ Previous source files stay on this device in `state.db`. Verve retains up to fiv
 
 <a id="system-proxy-and-tun"></a>
 
+### Subscription QR codes
+
+In **Profiles**, select **Import from QR code** in the subscription bar. Choose a local PNG or JPEG with one code, up to 8 MiB and 4096 pixels per side. The code can contain an HTTP(S) subscription URL or a supported subscription deep link up to 2048 bytes. Verve reads the image locally and contacts the subscription provider only after you check the origin and select **Import**.
+
+In remote profile details, select **Share QR code** and confirm to display it. The code contains the full subscription URL and may include access credentials. Show it only to a trusted recipient and close the sheet when done.
+
 ## System proxy and TUN
 
 In **Settings → Network & takeover → System proxy mode**, select Fixed or PAC. For PAC, enter a trusted HTTP(S) script URL and apply. Windows uses the script to route requests. The bypass list applies to fixed mode only. Changes take effect immediately while system proxy is on and are saved locally for the next takeover while off.

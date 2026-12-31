@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Import a subscription from a local QR image after reviewing its origin, or show a remote subscription as a QR code after confirmation.
+
 - Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.
 
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.
