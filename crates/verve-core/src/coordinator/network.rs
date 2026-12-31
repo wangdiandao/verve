@@ -115,6 +115,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 send_reply("set_system_proxy", reply, res);
             }
+            #[cfg(windows)]
+            KernelCommand::UwpDiagnostics { change, reply } => {
+                let manager = self.sysproxy_manager.clone();
+                let snapshot = self.snapshots.snapshot();
+                let runtime = &snapshot.runtime;
+                let (port, running, tun) = (
+                    runtime.mixed_port,
+                    runtime.kernel_running,
+                    runtime.tun_enabled,
+                );
+                tokio::task::spawn_blocking(move || {
+                    if !reply.is_closed() {
+                        let report = crate::uwp::diagnose(
+                            || manager.backend().get_detailed(),
+                            port,
+                            running,
+                            tun,
+                            change,
+                        );
+                        let _ = reply.send(report);
+                    }
+                });
+            }
             KernelCommand::SetSystemProxyPac { url, reply } => {
                 let res = self.handle_system_proxy_pac(url).await;
                 send_reply("set_system_proxy_pac", reply, res);

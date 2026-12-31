@@ -82,9 +82,15 @@ fn token_user_sid(token: HANDLE) -> io::Result<String> {
     }
     // SAFETY: `GetTokenInformation(TokenUser)` wrote a valid `TOKEN_USER` at the buffer start.
     let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    // SAFETY: The token's SID remains live in buf.
+    unsafe { sid_string(user.User.Sid) }
+}
+
+/// The SID must be valid for the duration of this call.
+pub(super) unsafe fn sid_string(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     let mut wide: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `user.User.Sid` points into `buf`, which outlives this call.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &raw mut wide) } == 0 || wide.is_null() {
+    // SAFETY: The caller retains the owning Windows buffer.
+    if unsafe { ConvertSidToStringSidW(sid, &raw mut wide) } == 0 || wide.is_null() {
         return Err(io::Error::last_os_error());
     }
     let mut len = 0usize;

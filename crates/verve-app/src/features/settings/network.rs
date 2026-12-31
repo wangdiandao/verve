@@ -1766,6 +1766,24 @@ impl SettingsView {
                 .item(bypass_row);
         }
         let bypass_list = proxy.item(action_row);
+        #[cfg(windows)]
+        let bypass_list = {
+            let weak = cx.weak_entity();
+            let check = Button::tonal(
+                "settings-uwp",
+                rust_i18n::t!("settings.network.uwp.check").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .on_activate(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_uwp(window, cx));
+            });
+            bypass_list.item(setting_control_item(
+                "settings-uwp-row",
+                rust_i18n::t!("settings.network.uwp.title").into_owned(),
+                self.target(super::Field::Uwp, check),
+                &tokens,
+            ))
+        };
 
         div()
             .w_full()

@@ -2149,6 +2149,15 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
             let _ = window.draw(cx);
         }
 
+        #[cfg(windows)]
+        {
+            click_observed_element(window, "settings-uwp", cx);
+            let _ = window.draw(cx);
+            assert!(gpui_base::test_support::find(window, &[], &"uwp-refresh".into()).is_some());
+            sheet_host.update(cx, |h, cx| h.close(window, cx));
+            let _ = window.draw(cx);
+        }
+
         // Full-row SwitchTile click toggles allow_lan.
         click_observed_element(window, "settings-allow-lan", cx);
         let _ = window.draw(cx);

@@ -23,6 +23,8 @@ pub mod power_net;
 pub mod shell_open;
 pub mod sysproxy;
 pub mod tray;
+#[cfg(windows)]
+pub use platform::windows::uwp;
 
 use thiserror::Error;
 

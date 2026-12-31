@@ -65,6 +65,7 @@ fields! {
     AutoUpdate, Maintenance, "settings.maintenance.about.auto_check_updates", ["更新检测"];
     MixedPort, Network, "common.mixed_port", ["mixed-port", "入站端口"];
     Bypass, Network, "settings.network.bypass", ["no_proxy", "白名单"];
+    Uwp, Network, "settings.network.uwp.title", ["AppContainer", "回环", "loopback"];
     ProxyTarget, Network, "settings.network.proxy_mode", ["PAC","固定代理","脚本地址"];
     Guard, Network, "settings.network.sysproxy_guard", ["sysproxy", "守护"];
     GuardInterval, Network, "settings.network.sysproxy_guard_interval", ["guard", "interval"];

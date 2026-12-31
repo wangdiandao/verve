@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.
+
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.
 
 - Build named multi-hop routes from static nodes, reorder hops and select the routes in groups or rules without changing source nodes.

@@ -3,6 +3,8 @@
 mod client_import;
 mod commands;
 mod system_probe;
+#[cfg(windows)]
+pub mod uwp;
 pub use system_probe::{ProbeStage, StageResult, SystemProbeReport};
 mod connection_stats;
 mod coordinator;
