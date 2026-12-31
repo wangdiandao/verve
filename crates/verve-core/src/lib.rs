@@ -13,6 +13,8 @@ mod error;
 mod exit_ip;
 mod geo;
 mod http;
+/// Verification against newly observed kernel connections.
+pub mod route_verification;
 mod service_ipc;
 mod snapshot;
 mod subscription;

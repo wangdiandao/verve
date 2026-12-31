@@ -883,12 +883,11 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
             qr
         })
         .expect("detail sheet & quick rule sheet workflow");
-    drop(quick_sheet);
 
     wait_until(
         cx,
         Duration::from_secs(3),
-        "AddQuickRule persists quick rule and closes side sheet",
+        "AddQuickRule persists the rule and keeps verification open",
         |cx| {
             cx.read(|cx| {
                 store
@@ -896,7 +895,8 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                     .profiles()
                     .quick_rules
                     .contains(&"DOMAIN-SUFFIX,github.com,Proxy".to_owned())
-                    && !sheet_host.read(cx).is_open(cx)
+                    && sheet_host.read(cx).is_open(cx)
+                    && quick_sheet.read(cx).verification().is_some()
             })
         },
     );
@@ -910,6 +910,24 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
             .message
             .contains("DOMAIN-SUFFIX,github.com,Proxy")
     );
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(quick_sheet.read(cx).verification().unwrap().stale());
+        assert!(quick_sheet.update(cx, |s, cx| s.undo_submission(window, cx)));
+    })
+    .expect("undo from verification");
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "undo restores prior quick rules",
+        |cx| {
+            cx.read(|cx| {
+                !sheet_host.read(cx).is_open(cx) && store.read(cx).profiles().quick_rules.is_empty()
+            })
+        },
+    );
+    drop(quick_sheet);
 
     // Verify ConnectionDetailSheet::close_connection closes both connection and sheet.
     cx.update_window(window, |_, window, cx| {

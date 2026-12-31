@@ -71,6 +71,11 @@ impl UiStore {
         }
     }
 
+    /// Read one coherent post-command snapshot before queued UI events are delivered.
+    pub(crate) fn committed_snapshot(&self) -> Arc<verve_core::AppSnapshot> {
+        self.snapshots.snapshot()
+    }
+
     /// Returns the latest [`RuntimeSlice`].
     pub fn runtime(&self) -> &Arc<RuntimeSlice> {
         &self.runtime

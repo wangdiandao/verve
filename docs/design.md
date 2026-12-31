@@ -101,7 +101,7 @@ Priority tiers:
 
 #### Connection routing and scoped disconnect
 
-Connection details show the rule, rule source and proxy chain reported for that connection. Only an explicit rule-set match identifies a source. Other sources appear as “Unknown”. “View same destination” returns to live connections and uses `host:` to match the displayed destination exactly across protocols (sniffed host, original host, then destination IP) so users can compare new connections.
+Connection details show the rule, rule source and proxy chain reported for that connection. Only an explicit rule-set match identifies a source. Historical sources without evidence appear as “Unknown”. After submitting a connection rule, the sheet compares the original rule and chain to a new connection to the same destination. Users can close only the original connection or undo the insertion or reactivation. Profile changes and stale kernel revisions suspend attribution. “View same destination” returns to live connections and uses `host:` to match the displayed destination exactly across protocols (sniffed host, original host, then destination IP) so users can compare new connections.
 
 During search, protocol filtering or pause, the active list offers “Disconnect matching” and confirms the count. Results distinguish closed, gone, failed and skipped after a kernel change. The unfiltered live list retains “Close All”.
 

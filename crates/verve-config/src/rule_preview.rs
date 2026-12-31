@@ -301,3 +301,78 @@ impl SyncableConfig {
         Ok(result)
     }
 }
+
+/// Evidence for a unique kernel-reported predicate in the committed rule list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleOrigin {
+    /// One-based position in active.yaml.
+    pub position: usize,
+    /// Verified source of the rule.
+    pub source: Source,
+    /// Configured target, independent of the live outbound chain.
+    pub policy: String,
+}
+
+fn predicate(line: &str) -> Option<(&str, &str, &str)> {
+    let (kind, rest) = line.split_once(',')?;
+    if matches!(kind, "MATCH" | "FINAL") {
+        return Some(("MATCH", "", rest));
+    }
+    let (payload, policy) = rest
+        .strip_suffix(",no-resolve")
+        .unwrap_or(rest)
+        .rsplit_once(',')?;
+    Some((kind, payload, policy))
+}
+
+impl CompiledRules {
+    /// Match kernel type and payload only when the committed prefix and predicate are unambiguous.
+    pub fn origin(&self, config: &SyncableConfig, kind: &str, payload: &str) -> Option<RuleOrigin> {
+        let kind = kind.trim().replace('-', "").to_ascii_uppercase();
+        let mut hits = self.rules.iter().enumerate().filter_map(|(i, line)| {
+            let (ty, value, policy) = predicate(line)?;
+            let same_kind = ty
+                .bytes()
+                .filter(|b| *b != b'-')
+                .map(|b| b.to_ascii_uppercase())
+                .eq(kind.bytes());
+            let same_value = if matches!(ty, "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") {
+                value.eq_ignore_ascii_case(payload.trim())
+            } else {
+                value == payload.trim()
+            };
+            (same_kind && same_value).then_some((i, line, policy))
+        });
+        let (i, line, policy) = hits.next()?;
+        if hits.next().is_some() || policy.is_empty() {
+            return None;
+        }
+        let prefix = config.rule_library.resolve(config, &self.profile_id);
+        if !self.rules.starts_with(&prefix) {
+            return None;
+        }
+        let source = if i >= prefix.len() {
+            Source::Base
+        } else if let Some((scope, _)) = config
+            .ordered_quick_rules(Some(&self.profile_id), None)
+            .find(|(_, s)| s == line)
+        {
+            if scope.is_some() {
+                Source::Profile
+            } else {
+                Source::Global
+            }
+        } else {
+            let (name, _) = config
+                .rule_library
+                .fragment_rules(&self.profile_id)
+                .find(|(_, s)| s == line)?;
+            Source::Fragment(name.into())
+        };
+        Some(RuleOrigin {
+            position: i + 1,
+            source,
+            policy: policy.into(),
+        })
+    }
+}
