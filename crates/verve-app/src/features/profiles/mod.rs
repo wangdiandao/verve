@@ -11,6 +11,7 @@ pub mod import_sheet;
 pub mod meta_sheet;
 mod network_sheet;
 mod preview_sheet;
+mod qr;
 pub mod qr_codec;
 mod source_sheet;
 
@@ -211,6 +212,7 @@ pub struct ProfilesView {
     url_error: Option<String>,
     share_link_retry_url: Option<String>,
     importing_url: bool,
+    scanning_qr: bool,
     refreshing_all: bool,
     pending_refresh_ids: HashSet<String>,
     pub(super) highlighted_profile_id: Option<String>,
@@ -248,6 +250,7 @@ impl ProfilesView {
             url_error: None,
             share_link_retry_url: None,
             importing_url: false,
+            scanning_qr: false,
             refreshing_all: false,
             pending_refresh_ids: HashSet::new(),
             highlighted_profile_id: None,
@@ -448,11 +451,21 @@ impl ProfilesView {
     /// Validates and submits the current remote subscription URL or `clash://` / `clash-verge://`
     /// deep-link input asynchronously.
     pub fn submit_remote_url(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let input = self.ensure_url_input(window, cx);
+        let raw = input.read(cx).value().to_string();
+        self.submit_subscription(&raw, true, window, cx)
+    }
+
+    fn submit_subscription(
+        &mut self,
+        raw: &str,
+        from_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.importing_url {
             return false;
         }
-        let input = self.ensure_url_input(window, cx);
-        let raw = input.read(cx).value().to_string();
         let trimmed = raw.trim();
         let parsed_deep_link = parse_deep_link_import_url(trimmed).ok();
         let is_deep_link = parsed_deep_link.is_some();
@@ -510,12 +523,14 @@ impl ProfilesView {
                     let _ = weak.update(cx, |this, cx| {
                         this.importing_url = false;
                         if succeeded || is_duplicate {
-                            if let Some(url_input) = this.url_input.as_ref() {
+                            if from_input && let Some(url_input) = this.url_input.as_ref() {
                                 url_input.update(cx, |state, cx| {
                                     state.set_value("", window, cx);
                                 });
                             }
-                            this.url_has_text = false;
+                            if from_input {
+                                this.url_has_text = false;
+                            }
                             this.url_error = None;
                             this.share_link_retry_url = None;
                         } else if let Some((msg, retry_url)) = share_link_error {
@@ -535,7 +550,7 @@ impl ProfilesView {
                                     } else {
                                         "import_remote_profile"
                                     },
-                                    error = %err,
+                                    error_kind = ?std::mem::discriminant(err),
                                     "coordinator command failed"
                                 );
                             }
@@ -926,7 +941,8 @@ impl ProfilesView {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let sheet_title = rust_i18n::t!("profiles.sheet.title", name = entry.name).into_owned();
-        let detail_view = cx.new(|cx| ProfileDetailSheet::new(entry, store, commands, cx));
+        let detail_view =
+            cx.new(|cx| ProfileDetailSheet::new(entry, store, commands, self.shell.clone(), cx));
         self.shell.open_sheet(
             SideSheetSpec::new(sheet_title, detail_view.into()).width(px(DETAIL_SHEET_WIDTH_PX)),
             window,
@@ -1146,6 +1162,7 @@ impl Render for ProfilesView {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
+                        .child(self.qr_picker(cx))
                         .child(paste_btn)
                         .child(import_btn),
                 ),

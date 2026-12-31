@@ -389,6 +389,19 @@ proxies:
     show_more_nodes: "加载更多（剩余 %{remaining} 个）"
 
 profiles:
+  qr:
+    scan: "从二维码导入"
+    share: "分享二维码"
+    show: "显示二维码"
+    title: "订阅二维码"
+    warning: "二维码包含完整订阅链接，扫码者可能获得订阅访问权限。"
+    preview: "导入此订阅？"
+    image: "无法读取图片，请选择本地 PNG 或 JPEG"
+    large: "图片或二维码内容过大"
+    missing: "未识别到二维码"
+    multiple: "请选择只含一个二维码的图片"
+    invalid: "二维码内容不是有效的订阅链接"
+    failed: "无法生成订阅二维码"
   sources:
     all_nodes: "全部节点"
     provider: "内联提供方"

@@ -27,6 +27,7 @@ use super::{
 
 pub(super) struct ProfileDetailSheet {
     profile_id: String,
+    shell: crate::shell::ShellHandle,
     fallback_entry: ProfileEntry,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
@@ -41,6 +42,7 @@ impl ProfileDetailSheet {
         entry: ProfileEntry,
         store: Entity<UiStore>,
         commands: CommandDispatcher,
+        shell: crate::shell::ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
         let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
@@ -53,6 +55,7 @@ impl ProfileDetailSheet {
         });
         let mut sheet = Self {
             profile_id: entry.id.clone(),
+            shell,
             fallback_entry: entry,
             store,
             commands,
@@ -269,6 +272,11 @@ impl Render for ProfileDetailSheet {
                             .color(ColorRole::OnSurface),
                     ),
                 )
+                .child(super::qr::share_button(
+                    self.shell.clone(),
+                    self.commands.clone(),
+                    remote_url.clone(),
+                ))
                 .child(Tooltip::plain(
                     "profile-detail-copy-url-tip",
                     IconButton::new(

@@ -389,6 +389,19 @@ proxies:
     show_more_nodes: "Show more (%{remaining} remaining)"
 
 profiles:
+  qr:
+    scan: "Import from QR code"
+    share: "Share QR code"
+    show: "Show QR code"
+    title: "Subscription QR code"
+    warning: "The code contains the full subscription URL. Anyone who scans it may gain access to your subscription."
+    preview: "Import this subscription?"
+    image: "Cannot read image. Choose a local PNG or JPEG."
+    large: "Image or QR content is too large"
+    missing: "No QR code found"
+    multiple: "Choose an image with a single QR code"
+    invalid: "The QR code does not contain a valid subscription URL"
+    failed: "Cannot generate a subscription QR code"
   sources:
     all_nodes: "All nodes"
     provider: "Inline provider"

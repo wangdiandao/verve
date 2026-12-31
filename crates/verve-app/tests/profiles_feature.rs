@@ -301,6 +301,43 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
         .expect("empty state draw must succeed");
     }
 
+    // Selecting an image must not contact the subscription provider before confirmation.
+    let qr_path = dir.path().join("subscription.png");
+    let matrix = verve_app::features::profiles::qr_codec::encode(sub_url).unwrap();
+    let side = ((matrix.width + 8) * 6) as u32;
+    image::GrayImage::from_fn(side, side, |x, y| {
+        let x = (x / 6) as usize;
+        let y = (y / 6) as usize;
+        let black = (4..matrix.width + 4).contains(&x)
+            && (4..matrix.width + 4).contains(&y)
+            && matrix.dark[(y - 4) * matrix.width + x - 4];
+        image::Luma([if black { 0 } else { 255 }])
+    })
+    .save(&qr_path)
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        click_observed_element(window, "profiles-qr-import", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![qr_path])
+    });
+    wait_until(cx, Duration::from_secs(5), "QR origin confirmation", |cx| {
+        cx.read(|cx| root.read(cx).confirm_host.read(cx).is_open(cx))
+    });
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(store.read(cx).profiles().profiles.is_empty());
+        assert!(!view.read(cx).is_importing_url());
+        click_observed_element(window, "cancel", cx);
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(3), "QR preview cancelled", |cx| {
+        cx.read(|cx| !root.read(cx).confirm_host.read(cx).is_open(cx))
+    });
+
     // 2. Reject invalid subscription URL with inline error.
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
@@ -384,6 +421,33 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
             cx.read(|cx| !root.read(cx).sheet_host.read(cx).is_open(cx))
         });
     }
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| assert!(v.open_profile_detail(&id, window, cx)));
+        let _ = window.draw(cx);
+        click_observed_element(window, "profile-qr-share", cx);
+        let _ = window.draw(cx);
+        assert!(root.read(cx).confirm_host.read(cx).is_open(cx));
+        click_observed_element(window, "confirm", cx);
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(4), "QR share sheet", |cx| {
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.draw(cx);
+            root.read(cx).sheet_host.read(cx).is_open(cx)
+                && !root.read(cx).confirm_host.read(cx).is_open(cx)
+                && gpui_base::test_support::find(window, &[], &"profile-qr-share".into()).is_none()
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        root.read(cx)
+            .sheet_host
+            .clone()
+            .update(cx, |host, cx| host.close(window, cx));
+    })
+    .unwrap();
 
     // 4. Submit a clash:// deep-link via the pill URL bar and wait for import completion.
     wait_until(

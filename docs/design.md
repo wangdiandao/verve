@@ -85,7 +85,7 @@ Priority tiers:
 | Copy subscription URL & reorder profiles | **P2** | Lightweight card overflow actions. |
 | Visual profile editing | **P1** | Switch between forms and YAML on the raw profile tab. Nodes, groups, rules and both provider kinds share one draft with creation, editing, deletion, list ordering, reference checks and undo. Return to YAML to validate and save. |
 | Batch multi-select & batch delete modal | **Drop** | Personal setups typically hold 1–5 profiles; single-card delete suffices. |
-| Subscription QR code share modal (`ProfileQr`) | **Drop** | Low desktop utility and risks leaking credentialed subscription URLs. |
+| Subscription QR codes | **P2** | Choose a local image and confirm the decoded origin before importing. Remote profile details require confirmation before displaying a code. Closing the sheet releases it. |
 
 ### 5. Connections
 
