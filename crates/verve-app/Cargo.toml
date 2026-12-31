@@ -21,14 +21,21 @@ gpui-base.workspace = true
 gpui-material.workspace = true
 gpui-material-symbols.workspace = true
 gpui_platform.workspace = true
+image.workspace = true
+qrcode.workspace = true
+rqrr.workspace = true
 rust-i18n.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 verve-core.workspace = true
 verve-editor.workspace = true
 verve-ui-kit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
