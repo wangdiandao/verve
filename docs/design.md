@@ -83,7 +83,7 @@ Priority tiers:
 | Script console log viewer | **P1** | Embedded bottom panel inside the script editor sheet—no separate global modal. |
 | Merge / Script **Test run** with per-key change summary | **P1** | Runs an unsaved draft against the configuration just before that override (`ProfileCommand::TrialOverride`); nothing is saved. |
 | Copy subscription URL & reorder profiles | **P2** | Lightweight card overflow actions. |
-| Visual Rules / Proxies / Proxy Groups form editors (3 massive AST builders) | **Drop** | **Major legacy bloat**; replaced cleanly by `verve-editor`, Merge/Script, and Connections' one-click Add Rule. |
+| Visual profile editing | **P1** | Switch between forms and YAML on the raw profile tab. Nodes, groups, rules and both provider kinds share one draft with creation, editing, deletion, list ordering, reference checks and undo. Return to YAML to validate and save. |
 | Batch multi-select & batch delete modal | **Drop** | Personal setups typically hold 1–5 profiles; single-card delete suffices. |
 | Subscription QR code share modal (`ProfileQr`) | **Drop** | Low desktop utility and risks leaking credentialed subscription URLs. |
 

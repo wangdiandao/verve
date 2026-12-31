@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Edit nodes, groups, rules and both provider types in the raw profile workbench with reference checks and undo.
+
 - Verify new connections after saving a quick rule, inspect the matched route, close the original connection or undo the edit.
 
 - Compare indexed domain and IP sets including MRS and resolve conflicts from the quick rule preview.
