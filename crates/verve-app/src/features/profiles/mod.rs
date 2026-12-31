@@ -11,6 +11,7 @@ pub mod import_sheet;
 pub mod meta_sheet;
 mod network_sheet;
 mod preview_sheet;
+pub mod qr_codec;
 mod source_sheet;
 
 use std::collections::HashSet;

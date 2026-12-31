@@ -213,6 +213,8 @@ crates/verve-app/src/
 3. **Hosted overlays (no `ActiveModal` enum)**: `AppShell` exposes two generic slots—`SideSheetHost` (details, forms, code editor) and `ConfirmDialogHost` (destructive confirmations). Features submit self-contained views via `ShellHandle::open_sheet(...)` without modifying any central enum.
 4. **RAII `TelemetryLease`**: Mounting a live view acquires a lease for its stream (`Traffic`, `Memory`, `Connections`, `Logs`); unmounting or closing the main window drops the lease and immediately stops the background WebSocket stream when refcount reaches zero.
 
+5. **Subscription QR codes**: `profiles::qr_codec` reads a user-selected local PNG or JPEG in memory (up to 8 MiB and 4096 pixels per side). It accepts one QR code containing up to 2048 bytes of an HTTP(S) subscription URL or a supported `install-config` deep link. The preview shows only the target scheme, host and non-default port. After confirmation, the existing import command receives the original payload. Sharing encodes an HTTP(S) subscription as a module matrix. The renderer adds a white border at least four modules wide. Errors omit filenames and subscription contents.
+
 <a id="core-backend-subsystems"></a>
 
 ## 5. Core backend subsystems

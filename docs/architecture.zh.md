@@ -212,6 +212,8 @@ crates/verve-app/src/
 3. **交互宿主化（消灭全局 `ActiveModal`）**：`Shell` 仅提供 `SideSheetHost`（详情查看、表单配置、代码编辑）与 `ConfirmDialogHost`（破坏性操作二次确认）。各功能模块通过 `ShellHandle::open_sheet(...)` 提交自包含视图 Entity，增删子面板无需改动全局枚举。
 4. **按需遥测租约（RAII `TelemetryLease`）**：页面挂载时申请通道租约，离开页面或关闭主窗口时 `Entity` 销毁、`TelemetryLease` 自动 `Drop`，引用计数归零后后台立即断开对应 WebSocket 流。
 
+5. **订阅二维码**：`profiles::qr_codec` 在内存中读取用户选择的本地 PNG 或 JPEG（最多 8 MiB，宽高各不超过 4096 像素）。仅接受单个二维码，内容上限为 2048 字节，支持 HTTP(S) 订阅和现有的 `install-config` 深链。预览只返回目标协议、主机和非默认端口供展示。用户确认后，原文由既有导入命令处理。分享只编码 HTTP(S) 订阅，输出模块矩阵，渲染方在四周保留至少四个模块的白边。错误信息不含文件名或订阅内容。
+
 <a id="core-backend-subsystems"></a>
 
 ## 5. 核心后端子系统架构
