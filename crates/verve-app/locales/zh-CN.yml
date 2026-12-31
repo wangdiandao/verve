@@ -555,6 +555,13 @@ profiles:
     last_updated: "上次更新"
     recorded_usage: "已记录流量：下行 %{down} / 上行 %{up}"
   workbench:
+    chain_title: "多跳"
+    chain_entry: "入口"
+    chain_relay: "中继"
+    chain_exit: "出口"
+    chain_search: "搜索节点"
+    chain_empty: "暂无可用节点"
+    chain_hops: "链路（2 至 8 跳）"
     visual_used: "仍被引用"
     visual_fields:
       name: "名称"

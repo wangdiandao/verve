@@ -1,3 +1,4 @@
+mod route;
 use super::*;
 use gpui::{AppContext, SharedString, StatefulInteractiveElement};
 use gpui_material::{Button, ControlSize, IconButton, TextField, TextFieldState};
@@ -7,16 +8,22 @@ const PAGE: usize = 10;
 type Sheet = OverrideWorkbenchSheet;
 type Cx<'a> = Context<'a, Sheet>;
 struct Form {
+    route: Option<route::Picker>,
     _type_change: Option<Subscription>,
     index: Option<usize>,
     fields: Vec<(String, Entity<TextFieldState>)>,
 }
 impl Form {
     fn values(&self, cx: &App) -> Vec<(String, String)> {
-        self.fields
+        let mut values = self
+            .fields
             .iter()
             .map(|(k, v)| (k.clone(), v.read(cx).value().to_string()))
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(route) = &self.route {
+            values.push(("hops".into(), route.selected.join(", ")));
+        }
+        values
     }
 }
 pub(super) struct Visual {
@@ -40,11 +47,13 @@ enum Action {
     Cancel,
     Remove(usize),
     Move(usize, usize),
+    Hop(route::Change),
     Undo,
 }
 
 fn label(s: Section) -> String {
     match s {
+        Chains => rust_i18n::t!("profiles.workbench.chain_title"),
         Nodes => rust_i18n::t!("profiles.workbench.visual_nodes"),
         Groups => rust_i18n::t!("profiles.workbench.visual_groups"),
         Rules => rust_i18n::t!("profiles.workbench.visual_rules"),
@@ -56,6 +65,7 @@ fn label(s: Section) -> String {
 
 fn field_label(key: &str) -> String {
     match key {
+        "hops" => rust_i18n::t!("profiles.workbench.chain_hops"),
         "name" => rust_i18n::t!("profiles.workbench.visual_fields.name"),
         "type" => rust_i18n::t!("profiles.workbench.visual_fields.type"),
         "server" => rust_i18n::t!("profiles.workbench.visual_fields.server"),
@@ -201,9 +211,14 @@ impl Visual {
                 None
             }
             Action::Begin(index) => {
-                let fields: Vec<_> = self
-                    .doc
-                    .form(s, index)?
+                let mut data = self.doc.form(s, index)?;
+                let route = if s == Chains {
+                    let (_, hops) = data.pop().ok_or(Error::Stale)?;
+                    Some(route::Picker::new(&hops, window, cx))
+                } else {
+                    None
+                };
+                let fields: Vec<_> = data
                     .into_iter()
                     .map(|(key, value)| {
                         let field = cx.new(|cx| {
@@ -219,11 +234,21 @@ impl Visual {
                     .find(|(k, _)| k == "type")
                     .map(|(_, field)| cx.observe(field, |_, _, cx| cx.notify()));
                 self.form = Some(Form {
+                    route,
                     index,
                     fields,
                     _type_change: change,
                 });
                 None
+            }
+            Action::Hop(change) => {
+                let picker = self
+                    .form
+                    .as_mut()
+                    .and_then(|form| form.route.as_mut())
+                    .ok_or(Error::Stale)?;
+                picker.change(change, &self.doc, window, cx)?;
+                return Ok(None);
             }
             Action::Cancel => {
                 self.form = None;
@@ -325,13 +350,20 @@ impl Visual {
                         false,
                         cx,
                     ))
-                    .child(button(
-                        "visual-apply",
-                        rust_i18n::t!("profiles.workbench.visual_apply").into_owned(),
-                        Action::Apply,
-                        true,
-                        cx,
-                    )),
+                    .child(
+                        button(
+                            "visual-apply",
+                            rust_i18n::t!("profiles.workbench.visual_apply").into_owned(),
+                            Action::Apply,
+                            true,
+                            cx,
+                        )
+                        .disabled(
+                            form.route
+                                .as_ref()
+                                .is_some_and(|route| route.selected.len() < 2),
+                        ),
+                    ),
             );
             let ty = form
                 .fields
@@ -390,6 +422,9 @@ impl Visual {
                     block = block.child(buttons);
                 }
                 body = body.child(block);
+            }
+            if let Some(route) = &form.route {
+                body = body.child(route.render(&self.doc, cx));
             }
         } else {
             root = root.child(
@@ -485,6 +520,18 @@ impl Visual {
                         let _ = weak.update(cx, |sheet, cx| sheet.act(a, window, cx));
                     })
                 };
+                let summary = if self.section == Chains {
+                    let hops = self
+                        .doc
+                        .form(Chains, Some(i))
+                        .ok()
+                        .and_then(|mut f| f.pop())
+                        .map(|(_, s)| s.replace(", ", " → "))
+                        .unwrap_or_default();
+                    format!("{name}　{hops}")
+                } else {
+                    name.to_string()
+                };
                 let mut item = div()
                     .flex()
                     .items_center()
@@ -498,7 +545,7 @@ impl Visual {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("{}　{name}", i + 1)),
+                            .child(format!("{}　{summary}", i + 1)),
                     );
                 if !self.section.provider() && len > 1 {
                     item = item
@@ -595,6 +642,7 @@ impl Visual {
             (_, "proxies" | "policy" | "proxy" | "dialer-proxy") => {
                 return ["DIRECT", "REJECT"]
                     .into_iter()
+                    .chain(self.doc.names(Chains))
                     .chain(self.doc.names(Groups))
                     .chain(self.doc.names(Nodes))
                     .take(12)

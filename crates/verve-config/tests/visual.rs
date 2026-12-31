@@ -198,3 +198,33 @@ fn unsupported_patch_and_cycle_leave_the_original_draft_intact() {
     ));
     assert_eq!(d.text(), RAW);
 }
+
+#[test]
+fn route_sources_and_consumers_follow_renames_and_protect_deletion() {
+    let d=Document::parse("proxies:\n- {name: A, type: socks5, server: localhost, port: 1001}\n- {name: B, type: socks5, server: localhost, port: 1002}\n- {name: C, type: socks5, server: localhost, port: 1003, dialer-proxy: B}\n").unwrap();
+    assert_eq!(d.chain_sources().collect::<Vec<_>>(), ["A", "B"]);
+    for path in ["A", "A, A", "A, Missing", "A, C", "A, DIRECT"] {
+        assert!(put(&d, Chains, None, &[("name", "Path"), ("hops", path)]).is_err());
+    }
+    let d = put(&d, Chains, None, &[("name", "Path"), ("hops", "A, B")]).unwrap();
+    let d = put(&d, Groups, None, &[("name", "G"), ("proxies", "Path")]).unwrap();
+    assert!(matches!(
+        d.edit(Nodes, Edit::Remove(0)),
+        Err(Error::InUse(_))
+    ));
+    assert!(matches!(
+        d.edit(Chains, Edit::Remove(0)),
+        Err(Error::InUse(_))
+    ));
+    let d = put(&d, Nodes, Some(0), &[("name", "New")]).unwrap();
+    let d = put(&d, Chains, Some(0), &[("name", "NewPath")]).unwrap();
+    assert_eq!(d.form(Chains, Some(0)).unwrap()[1].1, "New, B");
+    assert_eq!(d.form(Groups, Some(0)).unwrap()[2].1, "NewPath");
+    let d = put(&d, Chains, Some(0), &[("hops", "B, New")]).unwrap();
+    assert_eq!(d.form(Chains, Some(0)).unwrap()[1].1, "B, New");
+    let d = d.edit(Groups, Edit::Remove(0)).unwrap();
+    assert_eq!(
+        d.edit(Chains, Edit::Remove(0)).unwrap().names(Chains).len(),
+        0
+    );
+}

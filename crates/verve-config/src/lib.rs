@@ -1,6 +1,7 @@
 //! Dual-domain configuration schema, forward migrations, SQLite metadata, and atomic persistence.
 
 mod atomic;
+pub mod chains;
 pub mod composition;
 mod error;
 mod local;
