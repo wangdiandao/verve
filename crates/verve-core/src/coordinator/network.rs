@@ -115,6 +115,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 send_reply("set_system_proxy", reply, res);
             }
+            KernelCommand::SetSystemProxyPac { url, reply } => {
+                let res = self.handle_system_proxy_pac(url).await;
+                send_reply("set_system_proxy_pac", reply, res);
+            }
             KernelCommand::UpdateSysproxyPolicy {
                 use_default_bypass,
                 sysproxy_guard_enabled,
@@ -317,24 +321,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             tracing::warn!(
                 "OS system proxy was changed externally while System Proxy Guard is disabled; relinquishing Verve takeover"
             );
-            self.sysproxy_applied = false;
-            if let Err(err) = std::fs::remove_file(self.sysproxy_manager.marker_path())
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(error = %err, "failed to remove system proxy takeover marker");
+            if let Err(err) = self.disable_os_sysproxy().await {
+                tracing::warn!(error=%err,"failed to relinquish system proxy takeover");
             }
         }
 
         self.publish_sysproxy_truth(live);
     }
 
-    /// Reads the live OS proxy on a blocking thread and reports whether it currently routes
-    /// through Verve's local `mixed_port`. Returns `None` when the OS state cannot be read.
+    /// Reports the active local endpoint or owned external PAC, without executing the script.
     pub(super) async fn read_os_sysproxy_routes_to_verve(&mut self) -> Option<bool> {
         let manager = self.sysproxy_manager.clone();
         let port = self.syncable.mixed_port;
         match tokio::task::spawn_blocking(move || manager.backend().get_detailed()).await {
-            Ok(Ok(state)) => Some(os_proxy_routes_to_local_port(&state, port)),
+            Ok(Ok(state)) => Some(match &self.local.system_proxy_pac_url {
+                Some(url) => self.sysproxy_applied && state.matches_pac(url.as_str()),
+                None => os_proxy_routes_to_local_port(&state, port),
+            }),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "failed to read back OS system proxy state");
                 None
@@ -386,9 +389,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let bypass = self.effective_bypass_list();
         let drift_reason = {
             let manager = manager.clone();
-            let bypass = bypass.clone();
-            tokio::task::spawn_blocking(move || {
-                manager.check_drift_reason("127.0.0.1", port, &bypass)
+            let pac = self.local.system_proxy_pac_url.clone();
+            tokio::task::spawn_blocking(move || match pac {
+                Some(url) => Ok(manager
+                    .backend()
+                    .get_detailed()?
+                    .pac_drift_reason(url.as_str())),
+                None => manager.check_drift_reason("127.0.0.1", port, &bypass),
             })
             .await
         };
@@ -418,20 +425,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
 
-        match tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass)).await
+        match self
+            .apply_proxy_target(self.local.system_proxy_pac_url.clone())
+            .await
         {
-            Ok(Ok(())) => {
+            Ok(()) => {
                 tracing::warn!(
                     desired_port = port,
                     drift_reason = %reason,
                     "system proxy drift detected by guard; re-applied Verve takeover"
                 );
             }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "system proxy guard failed to re-apply OS proxy");
-            }
             Err(err) => {
-                tracing::warn!(error = %err, "system proxy guard blocking task failed");
+                tracing::warn!(error = %err, "system proxy guard failed to re-apply OS proxy");
             }
         }
     }
@@ -737,7 +743,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.apply_os_sysproxy_enabled().await
         } else {
             match self.disable_os_sysproxy().await {
-                Ok(()) => self.clear_foreign_os_proxy_to_verve().await,
+                Ok(()) if self.local.system_proxy_pac_url.is_none() => {
+                    self.clear_foreign_os_proxy_to_verve().await
+                }
+                Ok(()) => Ok(()),
                 Err(err) => Err(err),
             }
         };
@@ -776,6 +785,53 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)??;
+        Ok(())
+    }
+
+    async fn handle_system_proxy_pac(
+        &mut self,
+        url: Option<verve_config::PacUrl>,
+    ) -> Result<(), CoreError> {
+        if self.local.system_proxy_pac_url == url {
+            return Ok(());
+        }
+        let mut candidate = self.local.clone();
+        if self
+            .config_manager
+            .is_read_only(verve_config::SchemaDomain::Local)
+        {
+            return Err(CoreError::InvalidInput("local.toml is read-only".into()));
+        }
+        candidate.system_proxy_pac_url = url.clone();
+        if self.sysproxy_applied {
+            self.apply_proxy_target(url).await?;
+        }
+        let save = self
+            .config_manager
+            .save_local_checked(&candidate)
+            .map_err(CoreError::from)
+            .and_then(|outcome| match outcome {
+                verve_config::SaveOutcome::Saved => Ok(()),
+                verve_config::SaveOutcome::SkippedReadOnly => {
+                    Err(CoreError::InvalidInput("local.toml is read-only".into()))
+                }
+            });
+        if let Err(err) = save {
+            if self.sysproxy_applied {
+                let rollback = self
+                    .apply_proxy_target(self.local.system_proxy_pac_url.clone())
+                    .await;
+                self.publish_sysproxy_readback().await;
+                rollback?;
+            }
+            return Err(err);
+        }
+        self.local = candidate;
+        self.snapshots
+            .publish_settings(|settings| settings.local = self.local.clone());
+        self.resume_sysproxy_guard();
+        self.publish_sysproxy_readback().await;
+        self.mark_exit_ip_stale();
         Ok(())
     }
 

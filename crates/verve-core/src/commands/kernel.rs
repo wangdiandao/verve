@@ -47,6 +47,13 @@ pub enum KernelCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Selects the local proxy target independently of the enabled switch.
+    SetSystemProxyPac {
+        /// None selects the fixed loopback proxy.
+        url: Option<verve_config::PacUrl>,
+        /// Completion after persistence and any live switch.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Updates system proxy bypass/guard/TUN-coexistence policies in `settings.toml`.
     UpdateSysproxyPolicy {
         /// Optional new value for `use_default_bypass`.
@@ -227,6 +234,20 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Kernel(KernelCommand::SetSystemProxy {
                 enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Select an external PAC, or return to the local fixed proxy with None.
+    pub async fn set_system_proxy_pac(
+        &self,
+        url: Option<verve_config::PacUrl>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::SetSystemProxyPac {
+                url,
                 reply: Some(reply),
             })
         })

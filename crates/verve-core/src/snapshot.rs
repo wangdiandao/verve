@@ -547,8 +547,7 @@ pub struct RuntimeSlice {
     pub active_profile_has_dns_policy: bool,
     /// Combined HTTP/SOCKS5 inbound listening port (`mixed-port`).
     pub mixed_port: u16,
-    /// Whether the host OS proxy currently routes through Verve (read back from the OS, not the
-    /// persisted intent in `SyncableConfig::system_proxy_enabled`).
+    /// Whether the OS currently uses the local endpoint or Verve's selected PAC script.
     pub system_proxy_enabled: bool,
     /// Whether the running kernel actually has its TUN device up (confirmed via the kernel
     /// control plane, not the persisted intent in `SyncableConfig::tun_enabled`).

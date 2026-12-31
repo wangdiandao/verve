@@ -550,6 +550,16 @@ impl CommandDispatcher {
         });
     }
 
+    /// Change the machine-local system proxy mode and await any live switch.
+    pub async fn request_system_proxy_pac(
+        &self,
+        url: Option<verve_core::config::PacUrl>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_system_proxy_pac(url).await })
+            .await
+    }
+
     /// Updates OS default bypass, System Proxy Guard, and TUN/sysproxy coexistence policies on Tokio
     /// and awaits completion.
     pub async fn request_update_sysproxy_policy(

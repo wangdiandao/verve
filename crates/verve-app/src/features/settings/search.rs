@@ -65,6 +65,7 @@ fields! {
     AutoUpdate, Maintenance, "settings.maintenance.about.auto_check_updates", ["更新检测"];
     MixedPort, Network, "common.mixed_port", ["mixed-port", "入站端口"];
     Bypass, Network, "settings.network.bypass", ["no_proxy", "白名单"];
+    ProxyTarget, Network, "settings.network.proxy_mode", ["PAC","固定代理","脚本地址"];
     Guard, Network, "settings.network.sysproxy_guard", ["sysproxy", "守护"];
     GuardInterval, Network, "settings.network.sysproxy_guard_interval", ["guard", "interval"];
     Stack, Network, "settings.tun.stack_label", ["tun", "gvisor"];
@@ -137,6 +138,17 @@ impl SettingsView {
         let settings = &self.store.read(cx).settings().syncable;
         let dns = &settings.dns;
         let field = match field {
+            DefaultBypass | Bypass
+                if self
+                    .store
+                    .read(cx)
+                    .settings()
+                    .local
+                    .system_proxy_pac_url
+                    .is_some() =>
+            {
+                ProxyTarget
+            }
             GuardInterval if !settings.sysproxy_guard_enabled => Guard,
             RespectRules | DnsMode | EnhancedMode | FakeIpRange | FakeIpFilter | DefaultNs
             | Nameserver | DirectNs | Fallback | Hosts => {

@@ -39,7 +39,9 @@ Previous source files stay on this device in `state.db`. Verve retains up to fiv
 
 ## System proxy and TUN
 
-- **System Proxy** points the Windows proxy settings at Verve's mixed port (`7897` by default). Most browsers and apps follow it. Verve restores your previous proxy settings when you turn it off, quit, or sign out, and again on the next start if Verve was closed unexpectedly.
+In **Settings → Network & takeover → System proxy mode**, select Fixed or PAC. For PAC, enter a trusted HTTP(S) script URL and apply. Windows uses the script to route requests. The bypass list applies to fixed mode only. Changes take effect immediately while system proxy is on and are saved locally for the next takeover while off.
+
+- **Fixed proxy** points the Windows proxy settings at Verve's mixed port (`7897` by default). Most browsers and apps follow it. Verve restores your previous proxy settings when you turn it off, quit, or sign out, and again on the next start if Verve was closed unexpectedly.
 - **TUN Mode** creates a virtual network adapter that captures all traffic, including apps that ignore the system proxy. Creating the adapter needs administrator rights, which Verve gets from a small background service instead of running itself as administrator:
   1. Open **Settings → Network & Takeover → Privileged Service Mode** and select **Install Service** (Windows asks for permission once).
   2. Turn on **TUN Mode** on **Overview**.

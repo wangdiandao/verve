@@ -41,6 +41,7 @@ use crate::shell::nav::symbol_icon;
 
 #[derive(Debug, Default)]
 pub(super) struct NetworkDirty {
+    pub(super) pac: bool,
     pub(super) mixed_port: bool,
     pub(super) sysproxy_guard_interval: bool,
     pub(super) bypass: bool,
@@ -54,7 +55,7 @@ pub(super) struct NetworkDirty {
 
 impl NetworkDirty {
     pub(super) const fn any_inbound(&self) -> bool {
-        self.mixed_port || self.sysproxy_guard_interval || self.bypass
+        self.pac || self.mixed_port || self.sysproxy_guard_interval || self.bypass
     }
 
     pub(super) const fn any_tun(&self) -> bool {
@@ -72,6 +73,7 @@ impl NetworkDirty {
 }
 
 pub(super) struct NetworkInputs {
+    pac: Entity<TextFieldState>,
     pub(super) mixed_port: Entity<NumberInputState>,
     pub(super) sysproxy_guard_interval: Entity<NumberInputState>,
     pub(super) bypass: Entity<TextAreaState>,
@@ -88,6 +90,8 @@ pub(super) struct NetworkInputs {
 #[derive(Default)]
 pub(super) struct NetworkSectionState {
     inputs: Option<NetworkInputs>,
+    pac_mode: bool,
+    pac_invalid: bool,
     pub(super) dirty: NetworkDirty,
     pub(super) mixed_port_error: Option<String>,
     pub(super) sysproxy_guard_interval_error: Option<String>,
@@ -127,6 +131,18 @@ impl NetworkSectionState {
         let current_locale = rust_i18n::locale().to_string();
 
         if self.inputs.is_none() {
+            self.pac_mode = local.system_proxy_pac_url.is_some();
+            let pac = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(
+                        local
+                            .system_proxy_pac_url
+                            .as_ref()
+                            .map_or("", |url| url.as_str())
+                            .to_owned(),
+                    )
+                    .placeholder("https://example.com/proxy.pac")
+            });
             let mixed_port = cx.new(|cx| {
                 NumberInputState::new(window, cx)
                     .bounds(1.0, 65535.0)
@@ -190,6 +206,13 @@ impl NetworkSectionState {
             });
 
             let subs = vec![
+                cx.subscribe(&pac, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.network.dirty.pac = true;
+                        this.network.pac_invalid = false;
+                        cx.notify();
+                    }
+                }),
                 cx.subscribe(&mixed_port, |this, _, ev: &NumberInputEvent, cx| {
                     if matches!(ev, NumberInputEvent::Change(_)) {
                         this.network.dirty.mixed_port = true;
@@ -261,6 +284,7 @@ impl NetworkSectionState {
             self.synced_revision = settings.revision;
             self.synced_locale = current_locale;
             return self.inputs.insert(NetworkInputs {
+                pac,
                 mixed_port,
                 sysproxy_guard_interval,
                 bypass,
@@ -276,6 +300,19 @@ impl NetworkSectionState {
 
         let inputs = self.inputs.as_ref().unwrap();
         if settings.revision != self.synced_revision {
+            if !self.dirty.pac {
+                self.pac_mode = local.system_proxy_pac_url.is_some();
+            }
+            sync_single_input(
+                &inputs.pac,
+                self.dirty.pac,
+                local
+                    .system_proxy_pac_url
+                    .as_ref()
+                    .map_or("", |url| url.as_str()),
+                window,
+                cx,
+            );
             sync_number_input(
                 &inputs.mixed_port,
                 self.dirty.mixed_port,
@@ -545,6 +582,7 @@ impl SettingsView {
     /// Reverts unsaved Network & TUN drafts back to persisted settings and clears dirty flags.
     pub fn discard_network_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.network.clear_dirty();
+        self.network.pac_invalid = false;
         self.network.mixed_port_error = None;
         self.network.sysproxy_guard_interval_error = None;
         self.network.network_apply_error = None;
@@ -554,6 +592,16 @@ impl SettingsView {
         let syncable = &settings.syncable;
         let local = &settings.local;
         if let Some(inputs) = self.network.inputs.as_ref() {
+            self.network.pac_mode = local.system_proxy_pac_url.is_some();
+            reset_single_input(
+                &inputs.pac,
+                local
+                    .system_proxy_pac_url
+                    .as_ref()
+                    .map_or("", |url| url.as_str()),
+                window,
+                cx,
+            );
             reset_number_input(
                 &inputs.mixed_port,
                 &syncable.mixed_port.to_string(),
@@ -764,15 +812,30 @@ impl SettingsView {
             return false;
         }
         let settings = self.store.read(cx).settings().clone();
-        let (mixed_port_ent, guard_interval_ent, bypass_ent) = {
+        let (mixed_port_ent, guard_interval_ent, bypass_ent, pac_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
             (
                 inputs.mixed_port.clone(),
                 inputs.sysproxy_guard_interval.clone(),
                 inputs.bypass.clone(),
+                inputs.pac.clone(),
             )
         };
 
+        let pac = if self.network.pac_mode {
+            let Ok(url) =
+                verve_core::config::PacUrl::try_from(pac_ent.read(cx).value().to_string())
+            else {
+                self.network.pac_invalid = true;
+                cx.notify();
+                return false;
+            };
+            Some(url)
+        } else {
+            None
+        };
+        let pac_changed = pac != settings.local.system_proxy_pac_url;
+        let pac_mode = pac.is_some();
         let port_raw = mixed_port_ent.read(cx).text(cx);
         let Some(port) = validate_mixed_port(port_raw.as_ref()) else {
             self.network.mixed_port_error =
@@ -798,6 +861,7 @@ impl SettingsView {
 
         let bypass_raw = bypass_ent.read(cx).value();
         let bypass = parse_list_entries(bypass_raw.as_ref());
+        let network_changed = port != syncable.mixed_port || bypass != syncable.system_proxy_bypass;
         let formatted_bypass = format_list_entries(&bypass);
         let allow_lan = syncable.allow_lan;
         let ipv6 = syncable.ipv6;
@@ -814,9 +878,16 @@ impl SettingsView {
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let mut res = commands
-                    .request_update_network_settings(port, allow_lan, ipv6, bypass)
-                    .await;
+                let mut res = if network_changed {
+                    commands
+                        .request_update_network_settings(port, allow_lan, ipv6, bypass)
+                        .await
+                } else {
+                    Ok(())
+                };
+                if res.is_ok() && pac_changed {
+                    res = commands.request_system_proxy_pac(pac).await;
+                }
                 if res.is_ok()
                     && let Some(secs) = guard_interval_update
                 {
@@ -830,6 +901,11 @@ impl SettingsView {
                         match res {
                             Ok(()) => {
                                 this.network.network_apply_error = None;
+                                this.network.dirty.pac = false;
+                                this.network.pac_invalid = false;
+                                if !pac_mode {
+                                    reset_single_input(&pac_ent, "", window, cx);
+                                }
                                 this.network.dirty.mixed_port = false;
                                 this.network.dirty.sysproxy_guard_interval = false;
                                 this.network.dirty.bypass = false;
@@ -846,7 +922,7 @@ impl SettingsView {
                                 });
                                 let dropped =
                                     &this.store.read(cx).runtime().sysproxy_bypass_dropped;
-                                if dropped.is_empty() {
+                                if pac_mode || dropped.is_empty() {
                                     this.commands.notify_info(
                                         rust_i18n::t!("settings.saved_toast").into_owned(),
                                     );
@@ -1614,7 +1690,7 @@ impl SettingsView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .child(reset_bypass_btn)
+                .children((!self.network.pac_mode).then_some(reset_bypass_btn))
                 .child(apply_btn),
         );
         let action_row = setting_content_item(
@@ -1627,12 +1703,69 @@ impl SettingsView {
         let primary_list = ListSection::segmented("settings-network-list")
             .item(port_row)
             .item(self.target_switch(super::Field::AllowLan, allow_lan_row))
-            .item(self.target_switch(super::Field::Ipv6, ipv6_row))
-            .item(self.target_switch(super::Field::DefaultBypass, default_bypass_row));
+            .item(self.target_switch(super::Field::Ipv6, ipv6_row));
 
-        let bypass_list = ListSection::segmented("settings-network-bypass-list")
-            .item(bypass_row)
-            .item(action_row);
+        let mut proxy = ListSection::segmented("settings-network-bypass-list");
+        if cfg!(windows) {
+            let title = rust_i18n::t!("settings.network.proxy_mode").into_owned();
+            let weak = cx.weak_entity();
+            let selector = ModeButtonGroup::new(
+                "settings-proxy-target",
+                title.clone(),
+                [
+                    ModeOption::new(
+                        "fixed",
+                        rust_i18n::t!("settings.network.fixed_proxy").into_owned(),
+                    )
+                    .disabled(apply_busy),
+                    ModeOption::new("pac", "PAC").disabled(apply_busy),
+                ],
+            )
+            .size(ControlSize::Small)
+            .track_color(Some(tokens.surface_container_high))
+            .selected(if self.network.pac_mode {
+                "pac"
+            } else {
+                "fixed"
+            })
+            .on_change(move |selected, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.network.pac_mode = selected.as_ref() == "pac";
+                    this.network.dirty.pac = true;
+                    this.network.pac_invalid = false;
+                    cx.notify();
+                });
+            });
+            proxy = proxy.item(setting_control_item(
+                "settings-proxy-mode-row",
+                title,
+                self.target(super::Field::ProxyTarget, selector),
+                &tokens,
+            ));
+        }
+        if self.network.pac_mode {
+            let title = rust_i18n::t!("settings.network.pac_url").into_owned();
+            let mut content = div().w_full().flex().flex_col().gap(px(8.)).child(
+                editorial_text_field("settings-pac-url", title.clone(), &inputs.pac, &tokens)
+                    .invalid(self.network.pac_invalid),
+            );
+            if self.network.pac_invalid {
+                content = content.child(validation_error_pill(
+                    rust_i18n::t!("settings.network.pac_invalid").into_owned(),
+                ));
+            }
+            proxy = proxy.item(setting_content_item(
+                "settings-pac-url-row",
+                title,
+                content,
+                &tokens,
+            ));
+        } else {
+            proxy = proxy
+                .item(self.target_switch(super::Field::DefaultBypass, default_bypass_row))
+                .item(bypass_row);
+        }
+        let bypass_list = proxy.item(action_row);
 
         div()
             .w_full()

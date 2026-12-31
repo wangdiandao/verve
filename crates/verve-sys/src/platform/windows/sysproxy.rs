@@ -630,7 +630,7 @@ fn set_connection_options(
                 ) {
                     let field = option_error_field(err.option_error).unwrap_or("unknown");
                     return Err(SysError::Proxy(format!(
-                        "WinINET rejected the proxy {field} setting (os error 87, option_error={}): server `{server}`, pac_url `{pac_url}`",
+                        "WinINET rejected the proxy {field} setting (os error 87, option_error={}): server `{server}`",
                         err.option_error
                     )));
                 }
@@ -647,10 +647,10 @@ fn set_connection_options(
 
     let detail = match option_error_field(last_option_error) {
         Some("server") => format!("WinINET rejected proxy server `{server}` (os error 87)"),
-        Some("pac_url") => format!("WinINET rejected PAC URL `{pac_url}` (os error 87)"),
+        Some("pac_url") => "WinINET rejected PAC URL (os error 87)".into(),
         _ => format!(
             "WinINET rejected the proxy settings (os error 87, option_error={last_option_error}): \
-             server `{server}`, pac_url `{pac_url}`, bypass `{}`; remove unsupported entries \
+             server `{server}`, bypass `{}`; remove unsupported entries \
              (CIDR prefixes, bare IPv6, non-numeric ports) or shorten the bypass list to <= {WINDOWS_MAX_BYPASS_CHARS} characters",
             rejected.unwrap_or_default()
         ),

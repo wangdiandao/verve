@@ -22,3 +22,4 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+url.workspace = true

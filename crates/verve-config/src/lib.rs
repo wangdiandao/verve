@@ -20,7 +20,7 @@ pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;
 pub use local::{
     DEFAULT_UI_DENSITY, DEFAULT_WEBDAV_REMOTE_DIR, LocalBackupCredential, LocalMachineConfig,
-    VALID_TERMINAL_SHELLS, WebDavConfig, normalize_terminal_shell, normalize_ui_density,
+    PacUrl, VALID_TERMINAL_SHELLS, WebDavConfig, normalize_terminal_shell, normalize_ui_density,
 };
 pub use manager::{
     APP_ID, APP_NAME, APP_ORG, APP_QUALIFIER, ConfigManager, DEV_APP_ID, DEV_APP_NAME,
