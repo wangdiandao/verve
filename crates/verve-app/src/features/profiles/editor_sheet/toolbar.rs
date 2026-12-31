@@ -94,6 +94,20 @@ impl OverrideWorkbenchSheet {
             .justify_between()
             .gap(px(12.0))
             .child(switcher);
+        if self.active_tab == OverrideWorkbenchTab::RawYaml {
+            let weak = cx.weak_entity();
+            row = row.child(
+                Button::tonal(
+                    "workbench-visual",
+                    rust_i18n::t!("profiles.workbench.visual").into_owned(),
+                )
+                .disabled(self.busy || self.loading)
+                .size(ControlSize::Small)
+                .on_activate(move |_, cx| {
+                    let _ = weak.update(cx, |sheet, cx| sheet.open_visual(cx));
+                }),
+            );
+        }
 
         match (&self.scope, self.active_tab) {
             (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalMerge) => {

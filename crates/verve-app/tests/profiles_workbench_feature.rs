@@ -329,6 +329,35 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         },
     );
 
+    {
+        let original = cx.read(|cx| sheet.read(cx).editor_text(cx));
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        let mut click = |id: &'static str| {
+            let center = visual.update(|window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(window, &[], &gpui::ElementId::from(id))
+                    .unwrap_or_else(|| panic!("missing {id}"))
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(center, gpui::Modifiers::default());
+            visual.run_until_parked();
+        };
+        for id in [
+            "workbench-visual",
+            "rules",
+            "visual-add",
+            "choice-type-4",
+            "visual-apply",
+        ] {
+            click(id);
+        }
+        cx.read(|cx| assert!(sheet.read(cx).editor_text(cx).contains("MATCH,DIRECT")));
+        click("visual-undo");
+        click("visual-back");
+        cx.read(|cx| assert_eq!(sheet.read(cx).editor_text(cx), original));
+    }
+
     // 3. Switch to Merge tab, insert starter template, validate valid YAML, then broken YAML.
     cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {

@@ -13,6 +13,7 @@ mod schema;
 mod state;
 mod syncable;
 mod usage;
+pub mod visual;
 
 pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;

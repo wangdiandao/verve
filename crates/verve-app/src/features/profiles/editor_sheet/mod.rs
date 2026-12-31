@@ -8,6 +8,7 @@
 
 mod output_panel;
 mod toolbar;
+mod visual;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -305,6 +306,7 @@ pub struct OverrideWorkbenchSheet {
     pub(super) store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
     shell: Option<ShellHandle>,
+    visual: Option<visual::Visual>,
     editor_state: Entity<EditorState>,
     _editor_sub: Subscription,
     saved_content: String,
@@ -422,6 +424,7 @@ impl OverrideWorkbenchSheet {
             store,
             commands,
             shell: None,
+            visual: None,
             editor_state,
             _editor_sub: editor_sub,
             saved_content: String::new(),
@@ -526,7 +529,8 @@ impl OverrideWorkbenchSheet {
         if self.loading || self.active_tab.is_readonly() {
             return false;
         }
-        editor_is_dirty(&self.editor_state, &self.saved_content, cx)
+        self.visual.as_ref().is_some_and(|v| v.pending(cx))
+            || editor_is_dirty(&self.editor_state, &self.saved_content, cx)
     }
 
     /// Returns `true` when editing the `RawYaml` tab of a remote subscription profile whose raw
@@ -606,6 +610,7 @@ impl OverrideWorkbenchSheet {
         if self.active_tab.is_readonly() {
             return;
         }
+        self.visual = None;
         let value = text.into();
         self.editor_state.update(cx, |state, cx| {
             state.set_value(value, window, cx);
@@ -1194,6 +1199,7 @@ impl OverrideWorkbenchSheet {
     }
 
     fn load_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visual = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let tab = self.active_tab;
@@ -1275,6 +1281,9 @@ impl OverrideWorkbenchSheet {
 impl Render for OverrideWorkbenchSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        if let Some(v) = &self.visual {
+            return v.render(self.is_remote_raw_yaml(cx), cx).into_any_element();
+        }
         let readonly = self.active_tab.is_readonly();
         let editor_label = rust_i18n::t!("profiles.workbench.editor_aria_label").into_owned();
 
@@ -1371,7 +1380,7 @@ impl Render for OverrideWorkbenchSheet {
             )
             .child(self.render_output_panel(cx));
 
-        root
+        root.into_any_element()
     }
 }
 
