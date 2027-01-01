@@ -282,6 +282,20 @@ overview:
     exit_ip_copy_hint: "点击复制 IP"
     exit_ip_stale_hint: "路由已变更，点击刷新重新检测"
 
+service_check:
+  custom: "自定义"
+  system: "系统路径"
+  node: "节点"
+  responses: "HTTP 响应"
+  measured: "测得延迟"
+  access: "服务权限"
+  unknown: "无法判断"
+  time: "检测时间"
+  redirect: "重定向"
+  restricted: "拒绝访问"
+  limited: "请求限流"
+  method: "不支持 HEAD"
+
 proxies:
   title: "代理"
   search_label: "搜索节点或协议"

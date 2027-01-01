@@ -120,11 +120,11 @@ During search, protocol filtering or pause, the active list offers “Disconnect
 | Filter search, pause/resume, clear, click-to-copy line | **P1** | Drop reverse-order toggle and separate log detail modal. |
 | Export logs / open logs directory | **P2** | One-click open directory or plain-text export; drop JSONL modal. |
 
-### 8. Streaming Unlock Checker (formerly `Unlock`)
+### 8. Service endpoint checks
 
 | Audited Feature | Tier | Rationale & Handling |
 | --- | :---: | --- |
-| Built-in 13-service media/AI unlock scraper, history, and detail modal | **Drop** | **High-maintenance baggage**: third-party anti-bot endpoints break constantly, yield false positives, and sit outside core proxy responsibilities. |
+| Service endpoint checks | **P2** | Check several public hosts on demand over the system route or a group’s resolved node. Show hosts, route, time and evidence. Service access remains undetermined. No history is retained. |
 
 ### 9. Settings (formerly 36 rows + 20+ modals)
 

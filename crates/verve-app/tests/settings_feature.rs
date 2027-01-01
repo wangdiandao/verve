@@ -1174,6 +1174,20 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         settings_view.update(cx, |v, cx| v.open_network_check_sheet(window, cx));
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &"network-run".into()).is_some());
+        for id in [
+            "service-GitHub",
+            "service-YouTube",
+            "service-Netflix",
+            "service-ChatGPT",
+        ] {
+            click_observed_element(window, id, cx);
+            let _ = window.draw(cx);
+            assert!(gpui_base::test_support::find(window, &[], &"service-run".into()).is_some());
+            assert!(gpui_base::test_support::find(window, &[], &"network-run".into()).is_none());
+        }
+        click_observed_element(window, "service-custom", cx);
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &"network-run".into()).is_some());
         sheet_host.update(cx, |h, cx| h.close(window, cx));
         let _ = window.draw(cx);
 

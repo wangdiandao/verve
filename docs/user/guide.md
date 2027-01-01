@@ -62,6 +62,12 @@ In **Settings → Network & Takeover → UWP apps**, search by app or package na
 
 TUN handles routing and PAC selects a proxy by script. Neither setting establishes whether a particular app needs loopback. Check actual requests to determine whether the app uses the proxy.
 
+### Service endpoint checks
+
+Use **Settings → Data & Maintenance → Diagnostics → Network check** for the system route or open a proxy group’s details in **Proxies** for its current node.
+
+Choose GitHub, YouTube, Netflix or ChatGPT, review the listed hosts and select **Test**. The system route shows HTTP status, stage timings or the failed stage and may traverse TUN. HTTP 405 means the endpoint did not accept a HEAD request. A node test shows the latency reported by the kernel for each host. These responses cannot establish account access, regional availability or playback. Switching targets or closing the sheet cancels the check and clears the results.
+
 ## Overrides
 
 Overrides change a profile without editing the downloaded file, so they survive subscription updates. Each profile, and the global scope (**Profiles → Global Overrides**), can have a YAML Merge file and a JavaScript script. Edit them in the built-in editor, which offers highlighting and completion and shows compile diagnostics when you save; the kernel only reloads a configuration that compiled and validated.
