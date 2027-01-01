@@ -14,6 +14,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.
 
+- Import local YAML Merge files and compatible JavaScript plugins into override drafts, or export the current draft to a new file.
+
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.
 
 - Build named multi-hop routes from static nodes, reorder hops and select the routes in groups or rules without changing source nodes.

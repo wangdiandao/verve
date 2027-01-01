@@ -334,7 +334,7 @@ impl OverrideWorkbenchSheet {
         let reload_label = rust_i18n::t!("profiles.workbench.reload_btn").into_owned();
         let external_label = rust_i18n::t!("profiles.workbench.open_external_btn").into_owned();
 
-        let right = div()
+        let mut right = div()
             .flex_none()
             .flex()
             .flex_row()
@@ -418,6 +418,42 @@ impl OverrideWorkbenchSheet {
                 }),
                 external_label,
             ));
+
+        if self.active_tab.supports_trial() {
+            let read = cx.weak_entity();
+            let write = cx.weak_entity();
+            let import = rust_i18n::t!("plugin_files.import").into_owned();
+            let export = rust_i18n::t!("plugin_files.export").into_owned();
+            right = right
+                .child(Tooltip::plain(
+                    "workbench-import-file-tip",
+                    IconButton::new(
+                        "workbench-import-file",
+                        import.clone(),
+                        symbol_icon(Symbol::FILE_OPEN),
+                    )
+                    .size(ControlSize::Small)
+                    .disabled(controls_disabled)
+                    .on_activate(move |window, cx| {
+                        let _ = read.update(cx, |sheet, cx| sheet.import_file(window, cx));
+                    }),
+                    import,
+                ))
+                .child(Tooltip::plain(
+                    "workbench-export-file-tip",
+                    IconButton::new(
+                        "workbench-export-file",
+                        export.clone(),
+                        symbol_icon(Symbol::DOWNLOAD),
+                    )
+                    .size(ControlSize::Small)
+                    .disabled(controls_disabled || self.loaded_file_path.is_none())
+                    .on_activate(move |window, cx| {
+                        let _ = write.update(cx, |sheet, cx| sheet.export_file(window, cx));
+                    }),
+                    export,
+                ));
+        }
 
         div()
             .w_full()

@@ -977,6 +977,20 @@ activity:
     empty_title: "No kernel logs yet"
     search_empty_title: "No matching log lines"
 
+plugin_files:
+  import: "Import override file"
+  export: "Export override draft"
+  replace: "Replace unsaved edits with the selected file?"
+  loaded: "Imported into draft"
+  saved: "Draft exported"
+  js: "Choose a local UTF-8 .js file"
+  yaml: "Choose a local UTF-8 .yaml or .yml file"
+  size: "Override files are limited to 1 MiB"
+  exists: "Choose a new file name"
+  changed: "Draft changed. Select the file again."
+  managed: "Choose a location outside the Verve data folder"
+  failed: "Cannot access this file"
+
 settings:
   title: "Settings"
   store_notice:

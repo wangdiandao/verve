@@ -977,6 +977,20 @@ activity:
     empty_title: "暂无内核日志"
     search_empty_title: "未找到匹配的日志"
 
+plugin_files:
+  import: "导入覆写文件"
+  export: "导出覆写草稿"
+  replace: "用所选文件替换未保存的更改？"
+  loaded: "已导入草稿"
+  saved: "草稿已导出"
+  js: "请选择本地 UTF-8 编码的 .js 文件"
+  yaml: "请选择本地 UTF-8 编码的 .yaml 或 .yml 文件"
+  size: "覆写文件上限为 1 MiB"
+  exists: "请使用新的文件名"
+  changed: "草稿已变化，请重新选择文件"
+  managed: "请选择 Verve 数据目录之外的位置"
+  failed: "无法访问此文件"
+
 settings:
   title: "设置"
   store_notice:

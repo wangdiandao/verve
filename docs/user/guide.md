@@ -78,6 +78,12 @@ Choose GitHub, YouTube, Netflix or ChatGPT, review the listed hosts and select *
 
 Overrides change a profile without editing the downloaded file, so they survive subscription updates. Each profile, and the global scope (**Profiles → Global Overrides**), can have a YAML Merge file and a JavaScript script. Edit them in the built-in editor, which offers highlighting and completion and shows compile diagnostics when you save; the kernel only reloads a configuration that compiled and validated.
 
+### Exchanging override files
+
+Choose **Import override file** on the Merge or Script tab of a profile or global workbench. Use UTF-8 files up to 1 MiB. Merge accepts `.yaml` and `.yml`, and Script accepts compatible `.js` plugins providing `function main(config)`. Import replaces only the current draft and asks before discarding unsaved edits. Review the contents before validating, running a trial or saving. Verve’s script authorization and sandbox rules still apply.
+
+Choose **Export override draft** to save a new file including unsaved changes. Review it for private information before sharing.
+
 <a id="activity"></a>
 
 ## Activity
