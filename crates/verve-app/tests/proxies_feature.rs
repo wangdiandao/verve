@@ -996,6 +996,8 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         assert!(sheet_host.read(cx).is_open(cx));
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &"probe-target".into()).is_some());
+        assert!(gpui_base::test_support::find(window, &[], &"service-GitHub".into()).is_some());
+        assert!(gpui_base::test_support::find(window, &[], &"service-run".into()).is_none());
     })
     .expect("draw automatic group details");
     snapshots.publish_proxies(|p| {

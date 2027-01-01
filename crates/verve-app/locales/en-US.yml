@@ -282,6 +282,20 @@ overview:
     exit_ip_copy_hint: "Click to copy IP"
     exit_ip_stale_hint: "Routing changed — click refresh to re-check"
 
+service_check:
+  custom: "Custom"
+  system: "System route"
+  node: "Node"
+  responses: "HTTP responses"
+  measured: "Timed hosts"
+  access: "Service access"
+  unknown: "Undetermined"
+  time: "Checked"
+  redirect: "Redirect"
+  restricted: "Access denied"
+  limited: "Rate limited"
+  method: "HEAD not allowed"
+
 proxies:
   title: "Proxies"
   search_label: "Search nodes or protocols"

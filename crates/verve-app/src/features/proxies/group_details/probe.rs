@@ -64,6 +64,7 @@ impl Key {
 pub(super) struct Panel {
     pub(super) key: Key,
     commands: CommandDispatcher,
+    service: Option<Entity<crate::features::service_check::Check>>,
     input: Entity<TextFieldState>,
     pending: Option<Task<()>>,
     report: Option<TargetProbeReport>,
@@ -99,6 +100,7 @@ impl Panel {
         Self {
             key,
             commands,
+            service: None,
             input,
             pending: None,
             report: None,
@@ -108,6 +110,9 @@ impl Panel {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.service.is_some() {
+            return;
+        }
         let url = self.input.read(cx).value().trim().to_owned();
         if ProbeTarget::parse(&url).is_err() {
             self.error = Some(t!("proxies.details.invalid").into_owned());
@@ -140,7 +145,38 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let mut body = div().flex().flex_col().gap(px(10.)).w_full();
+        let selector = crate::features::service_check::selector(
+            self.service.as_ref(),
+            cx,
+            move |service, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.pending = None;
+                    this.error = None;
+                    this.report = None;
+                    this.service = service.map(|item| {
+                        cx.new(|_| {
+                            crate::features::service_check::Check::new(
+                                item,
+                                this.commands.clone(),
+                                Some(this.key.node.clone()),
+                                this.key.timeout,
+                            )
+                        })
+                    });
+                    cx.notify();
+                });
+            },
+        );
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .child(selector);
+        if let Some(service) = &self.service {
+            return body.child(service.clone());
+        }
+        let weak = cx.weak_entity();
         if self.pending.is_some() {
             return body
                 .child(

@@ -16,6 +16,7 @@ use crate::bridge::CommandDispatcher;
 
 pub(super) struct NetworkCheck {
     commands: CommandDispatcher,
+    service: Option<Entity<crate::features::service_check::Check>>,
     input: Entity<TextFieldState>,
     focus_on_open: bool,
     state: State,
@@ -57,6 +58,7 @@ impl NetworkCheck {
             );
         Self {
             commands,
+            service: None,
             input,
             focus_on_open: true,
             state: State::Idle,
@@ -66,7 +68,7 @@ impl NetworkCheck {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.state, State::Running { .. }) {
+        if self.service.is_some() || matches!(self.state, State::Running { .. }) {
             return;
         }
         let url = self.input.read(cx).value().trim().to_owned();
@@ -183,60 +185,87 @@ impl Render for NetworkCheck {
             });
         }
         let weak = cx.weak_entity();
-        let running = matches!(self.state, State::Running { .. });
-        let action = if running {
-            Button::tonal("network-cancel", t!("common.cancel").into_owned()).on_activate(
-                move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.state = State::Idle;
-                        cx.notify();
+        let selector = crate::features::service_check::selector(
+            self.service.as_ref(),
+            cx,
+            move |service, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.state = State::Idle;
+                    this.service = service.map(|item| {
+                        cx.new(|_| {
+                            crate::features::service_check::Check::new(
+                                item,
+                                this.commands.clone(),
+                                None,
+                                Duration::from_secs(10),
+                            )
+                        })
                     });
-                },
-            )
-        } else {
-            Button::filled("network-run", t!("proxies.details.run").into_owned())
-                .disabled(self.input.read(cx).value().trim().is_empty())
-                .on_activate(move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| this.start(cx));
-                })
-        };
-        let field = TextField::filled(
-            "network-url",
-            t!("settings.maintenance.network_check.address").into_owned(),
-            &self.input,
-        )
-        .shape(gpui_material::theme::CornerShape::uniform(14.0))
-        .disabled(running)
-        .clearable(!running);
-        let mut body = SheetBody::new().child(
-            div()
-                .flex()
-                .w_full()
-                .items_center()
-                .gap(px(10.))
-                .child(div().flex_1().min_w_0().child(field))
-                .child(action.size(ControlSize::Small)),
+                    cx.notify();
+                });
+            },
         );
-        if let State::Error(message) = &self.state {
-            body = body.child(
-                Text::body_medium(message.clone()).color(gpui_material::theme::ColorRole::Error),
-            );
-        }
-        if running {
-            body = body.child(Text::body_medium(
-                t!("proxies.details.running").into_owned(),
-            ));
+        let mut body = SheetBody::new().child(selector);
+        if let Some(service) = &self.service {
+            body = body.child(service.clone());
         } else {
+            let weak = cx.weak_entity();
+            let running = matches!(self.state, State::Running { .. });
+            let action = if running {
+                Button::tonal("network-cancel", t!("common.cancel").into_owned()).on_activate(
+                    move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.state = State::Idle;
+                            cx.notify();
+                        });
+                    },
+                )
+            } else {
+                Button::filled("network-run", t!("proxies.details.run").into_owned())
+                    .disabled(self.input.read(cx).value().trim().is_empty())
+                    .on_activate(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.start(cx));
+                    })
+            };
+            let field = TextField::filled(
+                "network-url",
+                t!("settings.maintenance.network_check.address").into_owned(),
+                &self.input,
+            )
+            .shape(gpui_material::theme::CornerShape::uniform(14.0))
+            .disabled(running)
+            .clearable(!running);
             body = body.child(
-                SegmentedGroup::new()
-                    .row(self.stage(
-                        ProbeStage::Dns,
-                        &t!("settings.maintenance.network_check.dns"),
-                    ))
-                    .row(self.stage(ProbeStage::Tcp, "TCP"))
-                    .row(self.stage(ProbeStage::Tls, "TLS"))
-                    .row(self.stage(ProbeStage::Http, "HTTP")),
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().min_w_0().child(field))
+                    .child(action.size(ControlSize::Small)),
             );
+            if let State::Error(message) = &self.state {
+                body = body.child(
+                    Text::body_medium(message.clone())
+                        .color(gpui_material::theme::ColorRole::Error),
+                );
+            }
+            if running {
+                body = body.child(Text::body_medium(
+                    t!("proxies.details.running").into_owned(),
+                ));
+            } else {
+                body = body.child(
+                    SegmentedGroup::new()
+                        .row(self.stage(
+                            ProbeStage::Dns,
+                            &t!("settings.maintenance.network_check.dns"),
+                        ))
+                        .row(self.stage(ProbeStage::Tcp, "TCP"))
+                        .row(self.stage(ProbeStage::Tls, "TLS"))
+                        .row(self.stage(ProbeStage::Http, "HTTP")),
+                );
+            }
         }
         div()
             .relative()
