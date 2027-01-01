@@ -2,6 +2,7 @@
 
 mod client_import;
 mod commands;
+pub mod service_probe;
 mod system_probe;
 #[cfg(windows)]
 pub mod uwp;

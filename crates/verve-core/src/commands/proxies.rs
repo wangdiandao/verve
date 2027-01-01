@@ -131,6 +131,17 @@ pub enum ProxyCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Checks a preset's endpoints under one deadline.
+    ProbeService {
+        /// Selected service.
+        service: crate::service_probe::Service,
+        /// Leaf node, or None for the system route.
+        node: Option<String>,
+        /// Budget for the entire batch.
+        timeout: Duration,
+        /// Closing the receiver cancels all requests.
+        reply: oneshot::Sender<Result<crate::service_probe::Report, CoreError>>,
+    },
     /// Diagnose one HTTP(S) request using the system network route.
     DiagnoseTarget {
         /// Validated URL for this attempt.
