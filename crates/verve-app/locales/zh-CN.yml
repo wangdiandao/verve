@@ -403,6 +403,13 @@ proxies:
     show_more_nodes: "加载更多（剩余 %{remaining} 个）"
 
 profiles:
+  substore:
+    single: "订阅"
+    collection: "组合订阅"
+    link: "下载链接"
+    backend: "后端地址"
+    name: "名称"
+    invalid: "请检查 HTTP(S) 地址和订阅名称"
   qr:
     scan: "从二维码导入"
     share: "分享二维码"

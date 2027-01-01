@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Import an external Sub-Store subscription, collection or existing download link as a refreshable Mihomo profile.
+
 - Check GitHub, YouTube, Netflix and ChatGPT endpoints over the system route or a proxy group’s current node, with per-host evidence and a timestamp.
 
 - Import a subscription from a local QR image after reviewing its origin, or show a remote subscription as a QR code after confirmation.
