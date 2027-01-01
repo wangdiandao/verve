@@ -214,6 +214,15 @@ mod system_route {
             }
             let text = String::from_utf8(request).unwrap();
             assert!(text.starts_with("HEAD /private?token=hidden HTTP/1.1\r\n"));
+            let agents: Vec<_> = text
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("user-agent")
+                        .then(|| value.trim())
+                })
+                .collect();
+            assert_eq!(agents, ["Verve"]);
             assert!(
                 text.to_lowercase()
                     .contains(&format!("host: localhost:{}", addr.port()))

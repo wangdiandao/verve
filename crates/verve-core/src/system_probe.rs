@@ -150,6 +150,7 @@ async fn head(stream: impl AsyncRead + AsyncWrite + Unpin, url: &reqwest::Url) -
     let uri: Uri = url.as_str().parse().map_err(|_| ())?;
     let request = Request::head(uri.path_and_query().ok_or(())?.as_str())
         .header("Host", uri.authority().ok_or(())?.as_str())
+        .header("User-Agent", "Verve")
         .header("Connection", "close")
         .body(Empty::<Bytes>::new())
         .map_err(|_| ())?;
