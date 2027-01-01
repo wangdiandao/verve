@@ -14,6 +14,7 @@ mod preview_sheet;
 mod qr;
 pub mod qr_codec;
 mod source_sheet;
+mod substore;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -150,6 +151,12 @@ pub fn redact_subscription_host(url: &str) -> String {
 /// subscription URL while keeping scheme, host, and path recognizable for detail inspection.
 #[must_use]
 pub fn redact_subscription_url(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.path().contains("/download/")
+    {
+        return format!("{}/***", parsed.origin().ascii_serialization());
+    }
     verve_ui_kit::redact_url(url)
 }
 
@@ -1162,6 +1169,7 @@ impl Render for ProfilesView {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
+                        .child(self.substore_button(cx))
                         .child(self.qr_picker(cx))
                         .child(paste_btn)
                         .child(import_btn),

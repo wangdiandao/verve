@@ -37,6 +37,12 @@ Previous source files stay on this device in `state.db`. Verve retains up to fiv
 
 <a id="system-proxy-and-tun"></a>
 
+### Sub-Store
+
+In **Profiles → Sub-Store**, select **Subscription** or **Collection** and enter the external Sub-Store backend URL and name. The URL can include a private path prefix and token parameters. Verve builds a download URL for ClashMeta output. To use an existing Mihomo-compatible URL unchanged, select **Download link**.
+
+Verify the site in the preview and select **Import** to contact it. Refresh the profile like any other remote subscription. Keep the external service available for updates. Copying or sharing the link includes the full private path and token.
+
 ### Subscription QR codes
 
 In **Profiles**, select **Import from QR code** in the subscription bar. Choose a local PNG or JPEG with one code, up to 8 MiB and 4096 pixels per side. The code can contain an HTTP(S) subscription URL or a supported subscription deep link up to 2048 bytes. Verve reads the image locally and contacts the subscription provider only after you check the origin and select **Import**.

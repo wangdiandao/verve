@@ -403,6 +403,13 @@ proxies:
     show_more_nodes: "Show more (%{remaining} remaining)"
 
 profiles:
+  substore:
+    single: "Subscription"
+    collection: "Collection"
+    link: "Download link"
+    backend: "Backend URL"
+    name: "Name"
+    invalid: "Check the HTTP(S) address and subscription name"
   qr:
     scan: "Import from QR code"
     share: "Share QR code"
