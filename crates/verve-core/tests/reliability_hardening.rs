@@ -8,6 +8,8 @@
 //!   import with CVR headers, `--allow-sha256` service installation, `spawn_or_idle` dynamic binary
 //!   path updates, and boot auto-start / `bootstrap_runtime`.
 
+#[path = "reliability_hardening/service_probe.rs"]
+mod service_probe;
 #[path = "reliability_hardening/target_probe.rs"]
 mod target_probe;
 
@@ -200,7 +202,7 @@ impl ProxyKernel for ReliabilityMockKernel {
     async fn test_delay(
         &self,
         name: &str,
-        _url: &str,
+        url: &str,
         _timeout: Duration,
     ) -> Result<u16, KernelError> {
         if let Some(ref started) = self.state.delay_started {
@@ -210,7 +212,8 @@ impl ProxyKernel for ReliabilityMockKernel {
             let mut rx = gate.clone();
             let _ = rx.wait_for(|&open| open).await;
         }
-        let res = self.state.delays.lock().unwrap().get(name).cloned();
+        let delays = self.state.delays.lock().unwrap();
+        let res = delays.get(url).or_else(|| delays.get(name)).cloned();
         match res {
             Some(Ok(ms)) => Ok(ms),
             Some(Err(msg)) => Err(KernelError::Protocol(msg)),
