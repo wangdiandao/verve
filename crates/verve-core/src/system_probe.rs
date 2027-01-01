@@ -150,6 +150,7 @@ async fn head(stream: impl AsyncRead + AsyncWrite + Unpin, url: &reqwest::Url) -
     let uri: Uri = url.as_str().parse().map_err(|_| ())?;
     let request = Request::head(uri.path_and_query().ok_or(())?.as_str())
         .header("Host", uri.authority().ok_or(())?.as_str())
+        .header("User-Agent", "Verve")
         .header("Connection", "close")
         .body(Empty::<Bytes>::new())
         .map_err(|_| ())?;
@@ -168,14 +169,22 @@ async fn head(stream: impl AsyncRead + AsyncWrite + Unpin, url: &reqwest::Url) -
 }
 
 pub(crate) async fn diagnose(target: ProbeTarget, timeout: Duration) -> SystemProbeReport {
+    let (stages, status) = measure_until(&target, Instant::now() + timeout).await;
+    SystemProbeReport::Attempted {
+        origin: target.0.origin().ascii_serialization(),
+        stages,
+        status,
+    }
+}
+
+pub(crate) async fn measure_until(
+    target: &ProbeTarget,
+    deadline: Instant,
+) -> (Vec<(ProbeStage, StageResult)>, Option<u16>) {
     let mut attempt = Attempt {
-        deadline: Instant::now() + timeout,
+        deadline,
         stages: Vec::with_capacity(4),
     };
     let status = attempt.run(&target.0).await;
-    SystemProbeReport::Attempted {
-        origin: target.0.origin().ascii_serialization(),
-        stages: attempt.stages,
-        status,
-    }
+    (attempt.stages, status)
 }
