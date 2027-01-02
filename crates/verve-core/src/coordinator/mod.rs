@@ -23,6 +23,7 @@ mod network;
 mod network_binding;
 mod overrides;
 pub use network_binding::NetworkBindingReview;
+mod ports;
 mod profiles;
 mod usage;
 pub use profiles::preview::{NamedChanges, SubscriptionChanges, SubscriptionPreview};

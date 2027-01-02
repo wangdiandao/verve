@@ -22,9 +22,10 @@ use verve_sys::{
 };
 
 use crate::commands::{KernelCommand, ServiceControlAction};
-use crate::coordinator::lifecycle::{
-    flush_dns_cache_best_effort, precheck_external_controller_available,
-    precheck_mixed_port_available, precheck_mixed_port_ipv6_only,
+use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
+use crate::coordinator::ports::{
+    precheck_external_controller_available, precheck_mixed_port_available,
+    precheck_mixed_port_ipv6_only,
 };
 use crate::coordinator::recovery::DeferredStart;
 use crate::coordinator::{
