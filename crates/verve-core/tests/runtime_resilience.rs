@@ -558,6 +558,48 @@ async fn settings_changes_patch_in_place_and_fall_back_to_reload() {
 }
 
 #[tokio::test]
+async fn rejected_dns_candidate_cannot_leak_into_a_later_network_update() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |_, _, _| {});
+    h.activate(&yaml).await;
+    let bus = h.handle.bus();
+    bus.start_kernel().await.expect("start kernel");
+
+    let settings = h._dir.path().join("settings.toml");
+    let active = h.runtime_dir.join("active.yaml");
+    let previous_settings = std::fs::read(&settings).unwrap();
+    let previous_active = std::fs::read(&active).unwrap();
+    let before = h.handle.snapshot().settings.syncable.clone();
+    let mut dns = before.dns.clone();
+    dns.enabled = !dns.enabled;
+    h.kernel
+        .state
+        .reject_next_config
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        bus.update_dns_settings(dns).await,
+        Err(CoreError::Compile(_))
+    ));
+    assert_eq!(std::fs::read(&settings).unwrap(), previous_settings);
+    assert_eq!(std::fs::read(&active).unwrap(), previous_active);
+    assert_eq!(
+        h.handle.snapshot().settings.syncable.dns.enabled,
+        before.dns.enabled
+    );
+
+    // A later successful write exercises the coordinator's private copy of the settings.
+    bus.set_tcp_concurrent(!before.tcp_concurrent)
+        .await
+        .unwrap();
+    let saved = ConfigManager::open(h._dir.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert_ne!(saved.tcp_concurrent, before.tcp_concurrent);
+    assert_eq!(saved.dns.enabled, before.dns.enabled);
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn sysproxy_guard_pauses_under_contention_and_resumes_on_toggle() {
     let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, _, _| {
         config.sysproxy_guard_interval_override = Some(Duration::from_millis(20));
