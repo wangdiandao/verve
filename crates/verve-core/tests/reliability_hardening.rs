@@ -497,23 +497,41 @@ async fn coordinator_is_non_blocking_during_slow_delay_test_and_fetch_and_clears
     .expect("subscription fetch must start")
     .unwrap();
 
-    // While BOTH slow tasks are blocked, coordinator commands MUST execute immediately!
+    // The mock rules query exercises the coordinator without filesystem writes.
     let t0 = Instant::now();
-    handle
-        .bus()
-        .set_proxy_mode(ProxyMode::Global)
+    tokio::time::timeout(Duration::from_millis(500), handle.bus().refresh_rules())
         .await
-        .expect("mode switch must not be blocked by slow I/O");
-    handle
-        .bus()
-        .set_confirm_on_exit(true)
-        .await
-        .expect("settings write must not be blocked by slow I/O");
+        .expect("the coordinator must serve commands while both gates are closed")
+        .expect("mock rules query");
     assert!(
         t0.elapsed() < Duration::from_millis(500),
-        "run_loop must remain responsive during slow delay probes and remote fetches"
+        "rules query blocked the runtime"
     );
+
+    // Both durable writes must finish before either slow operation is released.
+    let confirm = !handle.snapshot().settings.syncable.confirm_on_exit;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        handle
+            .bus()
+            .set_proxy_mode(ProxyMode::Global)
+            .await
+            .expect("mode switch");
+        handle
+            .bus()
+            .set_confirm_on_exit(confirm)
+            .await
+            .expect("settings write");
+    })
+    .await
+    .expect("saving settings must not wait for the delay probe or fetch");
+    assert!(!delay_task.is_finished() && !fetch_task.is_finished());
     assert_eq!(handle.snapshot().runtime.proxy_mode, ProxyMode::Global);
+    let saved = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert_eq!(saved.proxy_mode, "global");
+    assert_eq!(saved.confirm_on_exit, confirm);
 
     // Release both gates and verify results + stale delay clearing.
     let _ = delay_gate_tx.send(true);
