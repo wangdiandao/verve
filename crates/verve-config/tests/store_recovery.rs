@@ -313,3 +313,32 @@ fn state_store_open_or_recover_does_not_quarantine_future_schema() {
     ));
     assert!(broken_files(dir.path(), "state.db").is_empty());
 }
+
+#[test]
+fn saves_reject_newer_schemas_installed_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let (settings, _) = manager.load_syncable_or_recover().unwrap();
+    let (local, _) = manager.load_local_or_recover().unwrap();
+    let files = [manager.settings_path(), manager.local_path()];
+    let future = "schema_version = 99999\n";
+    for file in &files {
+        std::fs::write(file, future).unwrap();
+        std::fs::write(rolling_backup_path(file), "previous").unwrap();
+    }
+    assert!(matches!(
+        manager.save_syncable_checked(&settings),
+        Err(ConfigError::UnsupportedSchemaVersion { .. })
+    ));
+    assert!(matches!(
+        manager.save_local_checked(&local),
+        Err(ConfigError::UnsupportedSchemaVersion { .. })
+    ));
+    for file in files {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), future);
+        assert_eq!(
+            std::fs::read_to_string(rolling_backup_path(&file)).unwrap(),
+            "previous"
+        );
+    }
+}

@@ -2,7 +2,7 @@ pub(crate) mod history;
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
 use crate::atomic::{persist_temp_with_retry, rename_with_retry};
-use crate::recovery::{StoreNotice, StoreNoticeKind, unique_broken_path, with_suffix};
+use crate::recovery::{StoreNotice, StoreNoticeKind};
 use crate::schema::{
     CURRENT_STATE_DB_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
@@ -103,7 +103,7 @@ impl StateStore {
     }
 
     /// Opens (or creates) `state.db` at `path`, automatically recovering from on-disk SQLite
-    /// corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or failed `PRAGMA quick_check(1)`).
+    /// corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or corruption reported by `PRAGMA quick_check(1)`).
     ///
     /// When corruption is detected, `state.db` and its `-wal` / `-shm` sidecars are quarantined
     /// to `<path>.broken-<ts>` (and sibling `-wal`/`-shm` suffixes), a fresh database is created,
@@ -112,9 +112,13 @@ impl StateStore {
     /// propagated untouched.
     pub fn open_or_recover(path: &Path) -> Result<(Self, Option<StoreNotice>), ConfigError> {
         let corruption_reason = match Self::open_with_report(path) {
-            Ok((store, _report)) => match verify_quick_check(&store.conn) {
-                Ok(()) => return Ok((store, None)),
-                Err(reason) => {
+            Ok((store, _report)) => match classify_quick_check(store.conn.query_row(
+                "PRAGMA quick_check(1)",
+                [],
+                |row| row.get(0),
+            ))? {
+                None => return Ok((store, None)),
+                Some(reason) => {
                     drop(store);
                     reason
                 }
@@ -123,7 +127,7 @@ impl StateStore {
             Err(err) => return Err(err),
         };
 
-        let moved_to = quarantine_corrupt_sqlite_files(path);
+        let moved_to = Some(crate::quarantine::move_database(path, rename_with_retry)?);
         let fresh = Self::open(path)?;
         Ok((
             fresh,
@@ -575,36 +579,41 @@ impl StateStore {
     }
 }
 
-fn verify_quick_check(conn: &rusqlite::Connection) -> Result<(), String> {
-    match conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
-        Ok(result) if result.eq_ignore_ascii_case("ok") => Ok(()),
-        Ok(other) => Err(format!("SQLite quick_check failed: {other}")),
-        Err(err) => Err(format!("SQLite quick_check error: {err}")),
+fn classify_quick_check(result: rusqlite::Result<String>) -> Result<Option<String>, ConfigError> {
+    match result.map_err(ConfigError::from) {
+        Ok(result) if result.eq_ignore_ascii_case("ok") => Ok(None),
+        Ok(other) => Ok(Some(format!("SQLite quick_check failed: {other}"))),
+        Err(err) if StateStore::is_corruption_error(&err) => Ok(Some(err.to_string())),
+        Err(err) => Err(err),
     }
 }
 
-fn quarantine_corrupt_sqlite_files(path: &Path) -> Option<PathBuf> {
-    let broken = unique_broken_path(path);
-    let moved_main = match rename_with_retry(path, &broken) {
-        Ok(()) => Some(broken.clone()),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            None
-        }
+#[test]
+fn quick_check_only_rebuilds_for_corruption() {
+    use rusqlite::ffi;
+    let check = |code| {
+        classify_quick_check(Err(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(code),
+            None,
+        )))
     };
-
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = with_suffix(path, suffix);
-        if sidecar.exists() {
-            let target = with_suffix(&broken, suffix);
-            if rename_with_retry(&sidecar, &target).is_err() {
-                let _ = std::fs::remove_file(&sidecar);
-            }
-        }
+    for code in [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_IOERR,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_READONLY,
+    ] {
+        assert!(matches!(check(code), Err(ConfigError::Sqlite(_))));
     }
-
-    moved_main
+    for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB] {
+        assert!(check(code).unwrap().is_some());
+    }
+    assert!(
+        classify_quick_check(Ok("bad page".into()))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(classify_quick_check(Ok("ok".into())).unwrap(), None);
 }
 
 fn ensure_additive_tables(conn: &mut rusqlite::Connection) -> Result<(), ConfigError> {

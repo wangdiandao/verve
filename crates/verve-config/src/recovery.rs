@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +33,7 @@ pub enum StoreNoticeKind {
         error: String,
         /// Backup the configuration was restored from (`None` means defaults).
         backup: Option<PathBuf>,
-        /// Where the unreadable file was moved (`None` if moving it failed).
+        /// Location of the preserved original, when available.
         moved_to: Option<PathBuf>,
     },
     /// The file declares a `schema_version` newer than this build supports. It is left
@@ -93,26 +92,6 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Generates a collision-free quarantine path `<path>.broken-<unix-secs>` (appending `-1`, `-2`,
-/// ... if multiple corruptions happen within the same second).
-pub(crate) fn unique_broken_path(path: &Path) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
-    let base = with_suffix(path, &format!(".broken-{stamp}"));
-    if !base.exists() {
-        return base;
-    }
-    for n in 1..=10_000u32 {
-        let candidate = with_suffix(path, &format!(".broken-{stamp}-{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
-}
-
 /// Copies the current file to its rolling `.bak` when it still parses, so a later corruption
 /// can be recovered. A file that already fails to parse (or contains non-UTF-8 corruption) is
 /// not copied over a good backup.
@@ -128,8 +107,13 @@ pub(crate) fn backup_before_save<T>(
         }
         Err(err) => return Err(ConfigError::Io(err)),
     };
-    if existing == new_content || parse(&existing).is_err() {
+    if existing == new_content {
         return Ok(());
+    }
+    match parse(&existing) {
+        Ok(_) => {}
+        Err(err @ ConfigError::UnsupportedSchemaVersion { .. }) => return Err(err),
+        Err(_) => return Ok(()),
     }
     atomic_write_bytes(&rolling_backup_path(path), existing.as_bytes())
 }
@@ -181,7 +165,7 @@ pub(crate) struct Recovered<T> {
 ///   collisions), and the recovered value is atomically written over `path` without ever
 ///   leaving `path` absent on disk.
 ///
-/// Only I/O errors other than "not found" and UTF-8 `InvalidData` are returned as errors.
+/// Preservation and persistence errors abort recovery.
 pub(crate) fn load_or_recover<T: Default>(
     domain: SchemaDomain,
     path: &Path,
@@ -244,15 +228,8 @@ pub(crate) fn load_or_recover<T: Default>(
 
     // Preserve the broken file via copy before atomically replacing `path` so `path` is never
     // missing on disk if a crash or write failure occurs mid-recovery.
-    let broken = unique_broken_path(path);
-    let moved_to = std::fs::copy(path, &broken).ok().map(|_| broken);
-
-    if let Err(write_err) = atomic_write_str(path, &recovered_toml) {
-        if let Some(ref quarantine_path) = moved_to {
-            let _ = std::fs::remove_file(quarantine_path);
-        }
-        return Err(write_err);
-    }
+    let moved_to = Some(crate::quarantine::preserve_toml(path)?);
+    atomic_write_str(path, &recovered_toml)?;
 
     Ok(Recovered {
         value,
@@ -335,4 +312,25 @@ fn try_parse_table<T>(
 ) -> Option<T> {
     let rewritten = toml::to_string(table).ok()?;
     parse(&rewritten).ok().map(|(value, _)| value)
+}
+
+#[test]
+fn recovery_stops_if_original_disappears_before_preservation() {
+    use crate::SyncableConfig;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, b"[broken").unwrap();
+    let result = load_or_recover(
+        SchemaDomain::Syncable,
+        &path,
+        SyncableConfig::from_toml_str_with_report,
+        SyncableConfig::to_toml_string,
+        || {
+            let raw = std::fs::read_to_string(&path)?;
+            std::fs::remove_file(&path)?;
+            SyncableConfig::from_toml_str_with_report(&raw)
+        },
+    );
+    assert!(matches!(result, Err(ConfigError::Io(err)) if err.kind() == ErrorKind::NotFound));
+    assert!(!path.exists());
 }
