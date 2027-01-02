@@ -1426,8 +1426,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.mihomo_binary_path = normalized;
         candidate.normalize_and_validate()?;
 
+        if matches!(
+            self.config_manager.save_local_checked(&candidate)?,
+            verve_config::SaveOutcome::SkippedReadOnly
+        ) {
+            return Err(CoreError::InvalidInput("local.toml is read-only".into()));
+        }
         self.local = candidate;
-        self.config_manager.save_local(&self.local)?;
 
         // Clear any previous startup/override path when resetting to auto-detect so discovery
         // evaluates sibling sidecar and system PATH freshly.

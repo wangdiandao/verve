@@ -118,6 +118,10 @@ pub enum CoreError {
     #[error("mihomo kernel binary could not be located")]
     KernelBinaryNotFound,
 
+    /// A compatibility report was rejected because the executable changed or failed required checks.
+    #[error("Mihomo compatibility check expired")]
+    KernelCheckExpired,
+
     /// Remote subscription fetch, response header, or YAML validation error.
     #[error("subscription error: {0}")]
     Subscription(String),

@@ -114,6 +114,12 @@ Reopen Remote panel, select a saved origin or enter the full deployment path and
 
 <a id="migration"></a>
 
+### Mihomo compatibility
+
+In **Settings → Kernel & Overrides**, enter the absolute path to a trusted executable or leave it blank to test automatic discovery. Select **Check compatibility**, review the path and confirm execution. Verve uses a temporary configuration and a separate local controller. Configuration validation, controller access, reload and outbound selection must pass. Rules, providers, connections and DNS have individual results. Retry with the bundled kernel if a feature is limited.
+
+Choose **Apply path** after a successful check. The change applies to subsequent configuration validation and the next start. The running process stays in place. Reset to automatic discovery to clear the override. Check again after replacing the file. Service mode still requires a trusted directory and appropriate permissions.
+
 ### Restore an encrypted backup
 
 Under **Settings → Data & Maintenance**, choose a local encrypted backup or a WebDAV snapshot, enter the backup passphrase and select Restore. Review additions, replacements and removals before confirming. Device settings stay in place. The previous configuration is available in local safety snapshots. If the configuration changes during review, select Restore again to refresh the preview.

@@ -77,7 +77,7 @@ fields! {
     ExcludeRoutes, Network, "settings.tun.exclude_routes_label", ["route-exclude-address"];
     ExcludeInterface, Network, "settings.tun.exclude_interface_label", ["exclude-interface"];
     IncludeInterface, Network, "settings.tun.include_interface_label", ["include-interface"];
-    KernelPath, Kernel, "settings.kernel.binary_path_label", ["mihomo.exe", "内核路径"];
+    KernelPath, Kernel, "settings.kernel.binary_path_label", ["mihomo.exe", "内核路径", "兼容性", "compatibility", "capabilities"];
     DelayUrl, Kernel, "settings.kernel.delay_url_label", ["url-test", "测速地址"];
     DelayTimeout, Kernel, "settings.kernel.delay_timeout_label", ["delay", "timeout", "测速超时"];
     DnsQuery, Kernel, "settings.dns.query.open_btn", ["nslookup"];
