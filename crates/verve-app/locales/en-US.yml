@@ -1182,6 +1182,8 @@ settings:
     startup_registration_failed_toast: "%{count} global hotkey(s) failed to register at startup — review in Settings → General"
     cleared_toast: "Global hotkeys cleared"
     conflict_windows_reserved: "Windows reserved"
+    duplicate: "Also assigned to %{action}"
+    keep_only: "Keep only here"
     conflict_ime: "IME conflict"
     conflict_in_app: "In-app shortcut conflict"
   panel:

@@ -100,6 +100,12 @@ Choose **Export override draft** to save a new file including unsaved changes. R
   Under **General & Appearance**, choose a theme, density, contrast and accent color. **High contrast** increases separation between text, controls and backgrounds. Density and contrast stay on this device. **Reset appearance** restores system theme and contrast, standard density and the default accent while keeping language and hotkeys.
 - **Data & Maintenance**: encrypted local backups, WebDAV sync, [migrating from other Clash/Mihomo clients](#migration), log retention, links to the data / logs / runtime folders, diagnostics export, update checks and resetting settings.
 
+### Global hotkeys
+
+In **Settings → General & Appearance**, enable global hotkeys and record a shortcut for an action. Press Esc to cancel recording. When actions share a shortcut, each affected row identifies a conflicting action. Record a different shortcut, clear a binding or select **Keep only here**. Apply once all duplicates are resolved, or discard changes to restore the saved bindings.
+
+Warnings flag shortcuts reserved by Windows, input methods or Verve. If registration fails after applying, the affected action shows the system error.
+
 ### Remote panels
 
 Go to **Settings → Kernel & Overrides → External TCP Controller → Remote panel**. Enter a trusted HTTPS panel URL. HTTP is also accepted on loopback. Deployment paths are supported. Omit credentials, query strings and fragments. Select **Add allowed origin**, review the listener, secret and CORS settings, then enable and apply as needed. Adding an origin only changes the draft.
