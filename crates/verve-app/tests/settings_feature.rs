@@ -2481,6 +2481,12 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         let _ = window.draw(cx);
         assert!(settings_view.read(cx).is_external_controller_expanded());
         assert!(gpui_base::test_support::find(window, &[], &ext_content).is_some());
+        assert!(gpui_base::test_support::find(window, &[], &"controller-panel".into()).is_some());
+        settings_view.update(cx, |view, cx| view.open_remote_panel(window, cx));
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &"panel-open".into()).is_some());
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        let _ = window.draw(cx);
         click_observed_element(window, ext_trigger, cx);
         let _ = window.draw(cx);
         assert!(!settings_view.read(cx).is_external_controller_expanded());

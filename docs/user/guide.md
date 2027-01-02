@@ -99,6 +99,12 @@ Choose **Export override draft** to save a new file including unsaved changes. R
 - **General & Appearance**: theme, language, **Auto Launch** at sign-in, **Silent Start** (start in the tray), global hotkeys.
 - **Data & Maintenance**: encrypted local backups, WebDAV sync, [migrating from other Clash/Mihomo clients](#migration), log retention, links to the data / logs / runtime folders, diagnostics export, update checks and resetting settings.
 
+### Remote panels
+
+Go to **Settings → Kernel & Overrides → External TCP Controller → Remote panel**. Enter a trusted HTTPS panel URL. HTTP is also accepted on loopback. Deployment paths are supported. Omit credentials, query strings and fragments. Select **Add allowed origin**, review the listener, secret and CORS settings, then enable and apply as needed. Adding an origin only changes the draft.
+
+Reopen Remote panel, select a saved origin or enter the full deployment path and open it in your browser. Copy the saved controller address and secret separately into a trusted panel. Wildcard listeners use the corresponding loopback address and port. Copying the secret requires confirmation and clipboard history may retain it. Browser private network policies may also restrict access.
+
 <a id="migration"></a>
 
 ### Restore an encrypted backup

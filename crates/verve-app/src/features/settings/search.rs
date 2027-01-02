@@ -56,6 +56,7 @@ fields! {
     AutoClose, Kernel, "settings.kernel.auto_close_connections", ["自动断开"];
     RespectRules, Kernel, "settings.dns.respect_rules", ["respect-rules"];
     GeoUpdate, Kernel, "settings.kernel.geo_auto_update_label", ["geo-auto-update"];
+    Panel, Kernel, "settings.panel.title", ["dashboard", "yacd", "metacubexd", "控制面板"];
     Controller, Kernel, "settings.external_controller.enabled", ["external-controller"];
     CorsPrivate, Kernel, "settings.external_controller.cors_private_network", ["allow-private-network"];
     AutoLaunch, General, "settings.machine.auto_launch", ["开机启动", "autostart"];
@@ -165,7 +166,7 @@ impl SettingsView {
                     field
                 }
             }
-            Controller | CorsPrivate | ControllerAddress | ControllerSecret | Cors => {
+            Panel | Controller | CorsPrivate | ControllerAddress | ControllerSecret | Cors => {
                 self.kernel.external_controller_expanded = true;
                 field
             }
