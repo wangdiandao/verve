@@ -18,6 +18,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Import a subscription from a local QR image after reviewing its origin, or show a remote subscription as a QR code after confirmation.
 
+- Reduce temporary allocations during profile compilation and reuse outbound names when checking groups and rules.
+
 - Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.
 
 - Start from a subscription or local profile on Overview or in the command palette. First activation links back to Overview after activation succeeds.

@@ -67,6 +67,10 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 `ElapsedMs` 是自首个快照以来的时间。操作耗时请独立记录，从发出操作开始，到窗口可交互、内核就绪或目标请求成功等预先选定的终点结束。对每组报告有效样本数、中位数和 p95，分开比较冷启动与热启动。
 
+### 大型配置编译
+
+使用 `cargo test --locked -p verve-compiler --test golden measure_profiles -- --ignored --nocapture` 分别测量严格编译与可跳过失败覆写的报告模式。离线负载包含 100、1,000 和 10,000 个节点，每组配置的规则数为节点数的十倍。每档先预热，`VERVE_SAMPLE_COUNT` 指定计时轮数（默认 3）。比较相同构建配置下各档的中位数和 p95。将 `VERVE_EXPORT_PROFILES` 设为新目录可同时导出输入与编译后的 YAML，跨版本比对输出时逐字节检查。
+
 <a id="upstream-contributions"></a>
 
 ## 上游贡献

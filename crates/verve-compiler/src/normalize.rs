@@ -91,10 +91,10 @@ impl CompilerStage for NormalizeStage {
             message,
         })?;
         fix_bind_address(root_map, &mut warnings);
-        clean_proxies_and_groups_definitions(root_map, &mut warnings);
+        let known = clean_proxies_and_groups_definitions(root_map, &mut warnings);
         normalize_hysteria_alpn(root_map, &mut warnings);
-        clean_groups(root_map, &mut warnings);
-        if let Some(cycle) = clean_dialer_proxies(root_map, &mut warnings) {
+        clean_groups(root_map, &known, &mut warnings);
+        if let Some(cycle) = clean_dialer_proxies(root_map, &known, &mut warnings) {
             return Err(CompileDiagnostic {
                 stage: self.name().into(),
                 line: None,
@@ -102,8 +102,7 @@ impl CompilerStage for NormalizeStage {
                 message: format!("dialer-proxy cycle: {cycle}"),
             });
         }
-        clean_rules(root_map, &mut warnings);
-        clean_sub_rules(root_map, &mut warnings);
+        clean_rules(root_map, &known, &mut warnings);
         warn_provider_path_traversal(root_map, &mut warnings);
 
         Ok(warnings
@@ -132,23 +131,6 @@ fn is_builtin(name: &str) -> bool {
         .any(|builtin| builtin.eq_ignore_ascii_case(name))
 }
 
-fn names_in(root_map: &Map<String, Value>, key: &str) -> HashSet<String> {
-    root_map
-        .get(key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(entry_name)
-        .collect()
-}
-
-/// Names that `proxy-groups[].proxies` and rule policies may reference.
-fn known_outbounds(root_map: &Map<String, Value>) -> HashSet<String> {
-    let mut known = names_in(root_map, "proxies");
-    known.extend(names_in(root_map, "proxy-groups"));
-    known
-}
-
 fn summarize(names: &[String]) -> String {
     let mut out = names
         .iter()
@@ -167,7 +149,7 @@ fn summarize(names: &[String]) -> String {
 fn clean_proxies_and_groups_definitions(
     root_map: &mut Map<String, Value>,
     warnings: &mut Vec<String>,
-) {
+) -> HashSet<String> {
     let mut seen_names: HashSet<String> = HashSet::new();
 
     if let Some(Value::Array(proxies)) = root_map.get_mut("proxies") {
@@ -191,8 +173,8 @@ fn clean_proxies_and_groups_definitions(
                 builtin_collisions.push(name);
                 return false;
             }
-            if !seen_names.insert(name.clone()) {
-                duplicates.push(name);
+            if let Some(duplicate) = seen_names.replace(name) {
+                duplicates.push(duplicate);
                 return false;
             }
             true
@@ -237,8 +219,8 @@ fn clean_proxies_and_groups_definitions(
                 builtin_collisions.push(name);
                 return false;
             }
-            if !seen_names.insert(name.clone()) {
-                duplicates.push(name);
+            if let Some(duplicate) = seen_names.replace(name) {
+                duplicates.push(duplicate);
                 return false;
             }
             true
@@ -261,6 +243,7 @@ fn clean_proxies_and_groups_definitions(
             ));
         }
     }
+    seen_names
 }
 
 /// Normalizes legacy scalar string `alpn` values on `type: hysteria` proxies into single-element
@@ -306,8 +289,11 @@ fn normalize_hysteria_alpn(root_map: &mut Map<String, Value>, warnings: &mut Vec
     }
 }
 
-fn clean_groups(root_map: &mut Map<String, Value>, warnings: &mut Vec<String>) {
-    let known = known_outbounds(root_map);
+fn clean_groups(
+    root_map: &mut Map<String, Value>,
+    known: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
     let has_any_proxies = root_map
         .get("proxies")
         .and_then(Value::as_array)
@@ -489,9 +475,9 @@ fn break_proxy_group_cycles(groups: &mut [Value], warnings: &mut Vec<String>) {
 
 fn clean_dialer_proxies(
     root_map: &mut Map<String, Value>,
+    known: &HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
-    let known = known_outbounds(root_map);
     let proxies = root_map.get_mut("proxies")?.as_array_mut()?;
     let mut edges = Vec::new();
     for proxy in proxies.iter_mut().filter_map(Value::as_object_mut) {
@@ -591,54 +577,39 @@ fn clean_rule_list(
     let mut malformed = 0usize;
     let mut dropped_policy = Vec::new();
     let mut dropped_provider = Vec::new();
-    let mut updated = Vec::with_capacity(rules.len());
-
-    for rule in rules.drain(..) {
-        let Some(text) = rule.as_str() else {
+    rules.retain_mut(|rule| {
+        let Some(text) = rule.as_str().filter(|text| !text.trim().is_empty()) else {
             malformed += 1;
-            continue;
+            return false;
         };
-        if text.trim().is_empty() {
-            malformed += 1;
-            continue;
-        }
-        match inspect_rule(text) {
+        let policy = match inspect_rule(text) {
             ParsedRule::Match { kind, policy } => {
-                if policy.is_empty() || is_builtin(policy) || known.contains(policy) {
-                    updated.push(rule);
-                } else {
+                if !policy.is_empty() && !is_builtin(policy) && !known.contains(policy) {
                     let rewritten = format!("{kind},DIRECT");
                     warnings.push(format!(
                         "{label}: rewrote fallback rule `{text}` to `{rewritten}` because `{policy}` does not exist"
                     ));
-                    updated.push(Value::String(rewritten));
+                    *rule = Value::String(rewritten);
                 }
+                return true;
             }
             ParsedRule::RuleSet { provider, policy } => {
                 if !provider.is_empty() && !rule_providers.contains(provider) {
                     dropped_provider.push(text.to_owned());
-                    continue;
+                    return false;
                 }
-                if policy.is_empty() || is_builtin(policy) || known.contains(policy) {
-                    updated.push(rule);
-                } else {
-                    dropped_policy.push(text.to_owned());
-                }
+                policy
             }
-            ParsedRule::Policy(policy) => {
-                if policy.is_empty() || is_builtin(policy) || known.contains(policy) {
-                    updated.push(rule);
-                } else {
-                    dropped_policy.push(text.to_owned());
-                }
-            }
-            ParsedRule::Opaque => {
-                updated.push(rule);
-            }
+            ParsedRule::Policy(policy) => policy,
+            ParsedRule::Opaque => return true,
+        };
+        if policy.is_empty() || is_builtin(policy) || known.contains(policy) {
+            true
+        } else {
+            dropped_policy.push(text.to_owned());
+            false
         }
-    }
-
-    *rules = updated;
+    });
 
     if malformed > 0 {
         warnings.push(format!(
@@ -666,33 +637,26 @@ fn clean_rule_list(
     }
 }
 
-fn clean_rules(root_map: &mut Map<String, Value>, warnings: &mut Vec<String>) {
-    let known = known_outbounds(root_map);
+fn clean_rules(
+    root_map: &mut Map<String, Value>,
+    known: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
     let rule_providers: HashSet<String> = root_map
         .get("rule-providers")
         .and_then(Value::as_object)
         .map(|providers| providers.keys().cloned().collect())
         .unwrap_or_default();
-    let Some(Value::Array(rules)) = root_map.get_mut("rules") else {
-        return;
-    };
-    clean_rule_list(rules, &known, &rule_providers, "rules", warnings);
-}
-
-fn clean_sub_rules(root_map: &mut Map<String, Value>, warnings: &mut Vec<String>) {
-    let known = known_outbounds(root_map);
-    let rule_providers: HashSet<String> = root_map
-        .get("rule-providers")
-        .and_then(Value::as_object)
-        .map(|providers| providers.keys().cloned().collect())
-        .unwrap_or_default();
+    if let Some(Value::Array(rules)) = root_map.get_mut("rules") {
+        clean_rule_list(rules, known, &rule_providers, "rules", warnings);
+    }
     let Some(Value::Object(sub_rules)) = root_map.get_mut("sub-rules") else {
         return;
     };
     for (sub_name, sub_val) in sub_rules.iter_mut() {
         if let Value::Array(rules) = sub_val {
             let label = format!("sub-rules.{sub_name}");
-            clean_rule_list(rules, &known, &rule_providers, &label, warnings);
+            clean_rule_list(rules, known, &rule_providers, &label, warnings);
         }
     }
 }
@@ -726,11 +690,10 @@ mod tests {
         let mut warnings = Vec::new();
         let map = doc.as_object_mut().unwrap();
         fix_bind_address(map, &mut warnings);
-        clean_proxies_and_groups_definitions(map, &mut warnings);
-        clean_groups(map, &mut warnings);
-        assert_eq!(clean_dialer_proxies(map, &mut warnings), None);
-        clean_rules(map, &mut warnings);
-        clean_sub_rules(map, &mut warnings);
+        let known = clean_proxies_and_groups_definitions(map, &mut warnings);
+        clean_groups(map, &known, &mut warnings);
+        assert_eq!(clean_dialer_proxies(map, &known, &mut warnings), None);
+        clean_rules(map, &known, &mut warnings);
         warn_provider_path_traversal(map, &mut warnings);
         (doc, warnings)
     }

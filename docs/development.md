@@ -67,6 +67,10 @@ Omit `-ServiceId` when there is no separate service. The script only reads Windo
 
 `ElapsedMs` measures time since the first snapshot. Time operations separately from the action to a predefined endpoint such as an interactive window, a ready kernel, or a successful request. Report valid sample counts, median and p95 per scenario, separating cold and warm runs.
 
+### Large profile compilation
+
+Run `cargo test --locked -p verve-compiler --test golden measure_profiles -- --ignored --nocapture` to time strict compilation and report mode with recoverable overrides separately. The offline workloads use 100, 1,000 and 10,000 nodes with ten rules per node. Each size includes a warm-up. Set `VERVE_SAMPLE_COUNT` to choose timed repetitions (default 3). Compare medians and p95 values for matching build profiles. Set `VERVE_EXPORT_PROFILES` to a new directory to export both input and rendered YAML for byte-by-byte comparisons across revisions.
+
 <a id="upstream-contributions"></a>
 
 ## Upstream contributions

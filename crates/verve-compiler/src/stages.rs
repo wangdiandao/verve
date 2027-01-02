@@ -23,6 +23,12 @@ pub trait CompilerStage: Send + Sync {
         false
     }
 
+    /// Whether report mode needs a copy of the document to undo this override on failure.
+    /// Return false only when any error leaves the input unchanged.
+    fn needs_rollback_snapshot(&self, _ctx: &CompileContext) -> bool {
+        true
+    }
+
     /// Applies this stage's transformation to `doc` using `ctx`.
     fn apply(
         &self,
@@ -55,6 +61,12 @@ impl CompilerStage for ProfileMergeStage {
 
     fn is_override(&self) -> bool {
         true
+    }
+
+    fn needs_rollback_snapshot(&self, ctx: &CompileContext) -> bool {
+        ctx.profile_merge_yaml
+            .as_deref()
+            .is_some_and(|yaml| !yaml.trim().is_empty())
     }
 
     fn apply(
@@ -91,6 +103,11 @@ impl CompilerStage for ProfileScriptStage {
 
     fn is_override(&self) -> bool {
         true
+    }
+
+    fn needs_rollback_snapshot(&self, _ctx: &CompileContext) -> bool {
+        // run_script_stage replaces the document only after validating the returned mapping.
+        false
     }
 
     fn apply(
@@ -134,6 +151,12 @@ impl CompilerStage for GlobalMergeStage {
         true
     }
 
+    fn needs_rollback_snapshot(&self, ctx: &CompileContext) -> bool {
+        ctx.global_merge_yaml
+            .as_deref()
+            .is_some_and(|yaml| !yaml.trim().is_empty())
+    }
+
     fn apply(
         &self,
         ctx: &CompileContext,
@@ -168,6 +191,11 @@ impl CompilerStage for GlobalScriptStage {
 
     fn is_override(&self) -> bool {
         true
+    }
+
+    fn needs_rollback_snapshot(&self, _ctx: &CompileContext) -> bool {
+        // run_script_stage replaces the document only after validating the returned mapping.
+        false
     }
 
     fn apply(
