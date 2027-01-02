@@ -116,6 +116,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Fixed
 
+- Clear the previous-configuration warning when the kernel stops during a service or TUN transition.
+
 - Stop startup recovery if damaged settings or database files cannot be preserved. SQLite lock and I/O errors no longer trigger a rebuild. Saving also protects newer settings installed after startup.
 
 - Ask before discarding unsaved settings when leaving the page, including edits in other categories.

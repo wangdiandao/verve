@@ -27,8 +27,8 @@ enum StartMode {
     Bootstrap,
 }
 
-// A failed start has not taken over the OS proxy. Its readback must survive.
-fn clear_kernel_identity(runtime: &mut RuntimeSlice) {
+/// Drop process-specific state without changing the current OS proxy readback.
+pub(super) fn clear_kernel_identity(runtime: &mut RuntimeSlice) {
     runtime.kernel_running = false;
     runtime.kernel_pid = None;
     runtime.kernel_version = None;
@@ -43,6 +43,13 @@ fn clear_stopped_runtime(runtime: &mut RuntimeSlice) {
 }
 
 impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Neither the replacement kernel nor the previous one could be started.
+    pub(super) async fn stop_after_failed_rollback(&mut self, reason: &'static str) {
+        self.disable_os_sysproxy_best_effort(reason).await;
+        self.clear_proxies_slice();
+        self.snapshots.publish_runtime(clear_stopped_runtime);
+    }
+
     /// Publishes an updated [`KernelTransitionState`] only when it differs from the snapshot.
     fn set_kernel_transition(&self, next: KernelTransitionState) {
         if self.snapshots.snapshot().runtime.kernel_transition != next {

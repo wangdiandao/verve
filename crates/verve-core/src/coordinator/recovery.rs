@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use verve_kernel::{KernelSupervisor, ProxyKernel};
 
+use crate::coordinator::lifecycle::clear_kernel_identity;
 use crate::coordinator::{AppCoordinator, now_unix_secs, send_reply};
 use crate::error::CoreError;
 use crate::snapshot::{KernelRecoveryState, ServiceStatus};
@@ -308,11 +309,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.kernel_expected_running = false;
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
         self.snapshots.publish_runtime(|runtime| {
-            runtime.kernel_running = false;
-            runtime.kernel_pid = None;
-            runtime.kernel_version = None;
-            runtime.kernel_started_at_unix_secs = None;
-            runtime.tun_enabled = false;
+            clear_kernel_identity(runtime);
             if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                 runtime.service_status = ServiceStatus::Available { running_pid: None };
             }

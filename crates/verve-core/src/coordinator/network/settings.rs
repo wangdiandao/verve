@@ -37,20 +37,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    /// Keep traffic off a stopped kernel when neither the replacement nor its predecessor started.
-    pub(super) async fn stop_after_network_rollback_failure(&mut self, reason: &'static str) {
-        self.disable_os_sysproxy_best_effort(reason).await;
-        self.clear_proxies_slice();
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.kernel_running = false;
-            runtime.kernel_pid = None;
-            runtime.kernel_version = None;
-            runtime.kernel_started_at_unix_secs = None;
-            runtime.system_proxy_enabled = false;
-            runtime.tun_enabled = false;
-        });
-    }
-
     /// Transactional kernel behavior settings update.
     pub(in crate::coordinator) async fn handle_update_kernel_settings(
         &mut self,

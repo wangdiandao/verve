@@ -9,7 +9,7 @@ use verve_sys::is_process_elevated;
 
 use super::probe_service_status_detailed;
 use crate::coordinator::AppCoordinator;
-use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
+use crate::coordinator::lifecycle::{clear_kernel_identity, flush_dns_cache_best_effort};
 use crate::error::{CoreError, TunUnavailableReason};
 use crate::snapshot::ServiceStatus;
 
@@ -201,13 +201,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.remove_stale_unix_socket();
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.kernel_running = false;
-            runtime.kernel_pid = None;
-            runtime.kernel_version = None;
-            runtime.kernel_started_at_unix_secs = None;
-            runtime.tun_enabled = false;
-        });
+        self.snapshots.publish_runtime(clear_kernel_identity);
         self.sync_supervisor_kind(self.local.service_mode_enabled);
         if let Err(start_err) = self.handle_start_kernel().await {
             self.syncable = prev_syncable.clone();
@@ -217,7 +211,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.sync_supervisor_kind(prev_local.service_mode_enabled);
             if let Err(rollback_err) = self.handle_start_kernel().await {
                 tracing::error!(error = %rollback_err, "failed to restart the previous kernel after a TUN supervisor switch");
-                self.stop_after_network_rollback_failure("tun_switch_double_failure")
+                self.stop_after_failed_rollback("tun_switch_double_failure")
                     .await;
             }
             return Err(start_err);

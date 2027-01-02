@@ -125,7 +125,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         error = %rollback_err,
                         "rollback kernel start failed after external-controller restart failure"
                     );
-                    self.stop_after_network_rollback_failure("ext_ctrl_rollback_failed")
+                    self.stop_after_failed_rollback("ext_ctrl_rollback_failed")
                         .await;
                 }
                 return Err(err);
