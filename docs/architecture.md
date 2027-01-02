@@ -158,6 +158,8 @@ flowchart BT
 
 ## 4. Feature-sliced UI architecture (`verve-app`)
 
+`AppShell` owns the window hosts, subscriptions and active view. All route changes, including deep links and command palette targets, pass through the same unsaved-sheet guard. Only changing the route replaces the mounted view. The title bar reads tab order from the route registry. Toast and profile-focus listeners stop when their window closes.
+
 The desktop runtime defaults to at most four Tokio async workers and respects an explicit `TOKIO_WORKER_THREADS` setting. Silent startup defers theme and editor initialization until the first window opens. Dynamic tray menus track locale, kernel state, proxy mode, active profile and the profile and proxy snapshot revisions. System proxy, TUN and fault indicators update separately. Traffic tooltips keep their own throttled telemetry lease.
 
 To prevent monolithic pages, god-state structs, and global modal enums, `verve-app` enforces a strict **Shell + Feature Slices** layout:
@@ -173,7 +175,8 @@ crates/verve-app/src/
 │   ├── proxy_groups.rs      # Mode-aware proxy group visibility shared by Proxies, Overview and tray
 │   └── telemetry_lease.rs   # RAII TelemetryLease guard (auto-unsubscribe on Entity Drop)
 ├── shell/
-│   ├── window.rs            # Root window view (40px TitleBar + 196px NavRail + Outlet + geometry persistence)
+│   ├── window.rs            # Window composition, hosts and subscriptions
+│   ├── window/              # Geometry, appearance, navigation, title bar, palette, runtime actions, alerts and notifications
 │   ├── nav.rs               # Declarative RouteDescriptor registry & cached symbol icons
 │   ├── sheet_host.rs        # SideSheetHost (layered below TitleBar), ConfirmDialogHost & ModalDialogHost
 │   ├── crash_notice.rs      # One-time "closed unexpectedly" banner (open logs / export diagnostics)
@@ -212,7 +215,7 @@ crates/verve-app/src/
    High-frequency pushes (`telemetry`, `activity`) repaint only views subscribed to those slices.
 
 2. **Private local state**: Every `TextFieldState`, dropdown, search query, expand/collapse map, editor state, and form draft lives privately inside its owning feature `Entity`, automatically cleaned up when unmounted. When lightweight filter preferences should survive route switches (for example Activity Rules and Logs filters), each feature owns a private pure-data GPUI `Global` inside its own module—never a shared shell `UiSessionState`, and never holding an `Entity` or `TelemetryLease` so stream leases still drop to zero on unmount.
-3. **Hosted overlays (no `ActiveModal` enum)**: `AppShell` exposes two generic slots—`SideSheetHost` (details, forms, code editor) and `ConfirmDialogHost` (destructive confirmations). Features submit self-contained views via `ShellHandle::open_sheet(...)` without modifying any central enum.
+3. **Hosted overlays (no `ActiveModal` enum)**: `AppShell` owns three window-scoped hosts. Features use `ShellHandle` to open details and forms in `SideSheetHost`, confirmations in `ConfirmDialogHost` and modal views in `ModalDialogHost`.
 4. **RAII `TelemetryLease`**: Mounting a live view acquires a lease for its stream (`Traffic`, `Memory`, `Connections`, `Logs`); unmounting or closing the main window drops the lease and immediately stops the background WebSocket stream when refcount reaches zero.
 
 5. **Subscription QR codes**: `profiles::qr_codec` reads a user-selected local PNG or JPEG in memory (up to 8 MiB and 4096 pixels per side). It accepts one QR code containing up to 2048 bytes of an HTTP(S) subscription URL or a supported `install-config` deep link. The preview shows only the target scheme, host and non-default port. After confirmation, the existing import command receives the original payload. Sharing encodes an HTTP(S) subscription as a module matrix. The renderer adds a white border at least four modules wide. Errors omit filenames and subscription contents.

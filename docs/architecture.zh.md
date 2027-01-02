@@ -158,6 +158,8 @@ flowchart BT
 
 ## 4. UI 层模块化与解耦架构（`verve-app`）
 
+`AppShell` 持有窗口宿主、订阅和当前视图。页面切换、深链接和命令面板跳转统一检查侧栏中未保存的更改。仅在路由改变时替换已挂载的视图。标题栏从路由注册表读取标签顺序。关闭窗口时一并停止通知与配置定位监听。
+
 桌面进程默认使用最多 4 个 Tokio 异步工作线程，保留 `TOKIO_WORKER_THREADS` 显式配置。托盘静默启动时，首次打开窗口才初始化界面主题和编辑器。托盘按语言、内核运行状态、代理模式、当前配置和配置及代理快照版本更新动态菜单。系统代理、TUN 和故障标记可单独更新，流量提示沿用独立租约与限频。
 
 为彻底避免单体巨型页面、全局弹窗枚举与跨页状态缠绕，`verve-app` 采用 **Shell + 垂直功能切片（Feature Modules）** 架构：
@@ -173,7 +175,8 @@ crates/verve-app/src/
 │   ├── proxy_groups.rs      # 按代理模式筛选策略组（代理页、概览与托盘共用）
 │   └── telemetry_lease.rs   # RAII TelemetryLease 封装（Entity Drop 自动退订）
 ├── shell/
-│   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）
+│   ├── window.rs            # 窗口组装、宿主与订阅
+│   ├── window/              # 窗口尺寸、外观、导航、标题栏、命令面板、运行时操作、警报与通知
 │   ├── nav.rs               # 声明式 RouteDescriptor 注册表与图标字节缓存
 │   ├── sheet_host.rs        # 位于 TitleBar 下方的 SideSheetHost、ConfirmDialogHost 与 ModalDialogHost
 │   ├── crash_notice.rs      # 一次性“上次意外退出”横幅（打开日志 / 导出诊断信息）
@@ -211,7 +214,7 @@ crates/verve-app/src/
    高频遥测（每秒推送的 `telemetry` / `activity`）**仅刷新订阅了对应切片的视图 Entity**，不会引发 `proxies`、`profiles` 或 `settings` 的无效重绘。
 
 2. **局部状态私有化**：输入框（`TextFieldState`）、下拉框、搜索过滤词、展开折叠状态、代码编辑器实例、局部草稿全部归属对应 `Feature` 自己的 GPUI `Entity`，页面切换销毁或重建时自动清理。若某个功能页需要在导航切走再返回时保留轻量筛选偏好（如活动页规则与日志筛选条件），仅允许在该 feature 模块内部注册私有纯数据 GPUI `Global`——禁止在 shell 层建立共享 `UiSessionState`，且严禁持有任何 `Entity` 或 `TelemetryLease`，确保离开页面后遥测租约照常归零。
-3. **交互宿主化（消灭全局 `ActiveModal`）**：`Shell` 仅提供 `SideSheetHost`（详情查看、表单配置、代码编辑）与 `ConfirmDialogHost`（破坏性操作二次确认）。各功能模块通过 `ShellHandle::open_sheet(...)` 提交自包含视图 Entity，增删子面板无需改动全局枚举。
+3. **交互宿主化（消灭全局 `ActiveModal`）**：`AppShell` 为每个窗口创建三个宿主。各功能模块通过 `ShellHandle` 在 `SideSheetHost` 中打开详情和表单，在 `ConfirmDialogHost` 中请求确认，在 `ModalDialogHost` 中打开模态视图。
 4. **按需遥测租约（RAII `TelemetryLease`）**：页面挂载时申请通道租约，离开页面或关闭主窗口时 `Entity` 销毁、`TelemetryLease` 自动 `Drop`，引用计数归零后后台立即断开对应 WebSocket 流。
 
 5. **订阅二维码**：`profiles::qr_codec` 在内存中读取用户选择的本地 PNG 或 JPEG（最多 8 MiB，宽高各不超过 4096 像素）。仅接受单个二维码，内容上限为 2048 字节，支持 HTTP(S) 订阅和现有的 `install-config` 深链。预览只返回目标协议、主机和非默认端口供展示。用户确认后，原文由既有导入命令处理。分享只编码 HTTP(S) 订阅，输出模块矩阵，渲染方在四周保留至少四个模块的白边。错误信息不含文件名或订阅内容。
