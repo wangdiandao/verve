@@ -181,6 +181,8 @@ python scripts/third-party-licenses.py --check  # verify (CI)
 
 ## Local checks
 
+Windows CI skips Rust checks only for a nonempty pull request diff limited to Markdown under `docs/`, the standard root documentation and license, or GitHub issue and PR templates. Both paths of a rename count. Assets, crate-local Markdown, unknown paths, pushes, and manual runs require the full Rust checks. A failed PR diff stops the job. Run `pwsh -File scripts/tests/ci-changes.ps1` to verify the decision locally.
+
 Before opening or updating a PR, run the checks matching your change scope:
 
 ```powershell

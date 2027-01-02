@@ -44,21 +44,14 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
-          if ([string]::IsNullOrWhiteSpace($base)) {
-            "diff_base=HEAD" >> $env:GITHUB_OUTPUT
-            "rust=true" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-
+          $rust = ./scripts/ci-changes.ps1 -Event $env:GITHUB_EVENT_NAME -Base $base
+          if ([string]::IsNullOrWhiteSpace($base)) { $base = 'HEAD' }
           "diff_base=$base" >> $env:GITHUB_OUTPUT
-          $files = @(git diff --name-only "$base...HEAD")
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # Documentation, images and issue templates never affect the Rust build.
-          $docsOnly = '^(docs/|assets/|\.github/ISSUE_TEMPLATE/|\.github/pull_request_template\.md$|LICENSE$)|\.md$'
-          $rust = @($files | Where-Object { $_ -notmatch $docsOnly }).Count -gt 0
-          if ('${{ github.event_name }}' -eq 'push') { $rust = $true }
-          Write-Host "Changed files: $($files.Count); Rust checks required: $rust"
           "rust=$($rust.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Test Windows build input detection
+        shell: pwsh
+        run: ./scripts/tests/ci-changes.ps1
 
       - name: Check whitespace and conflict markers
         shell: pwsh

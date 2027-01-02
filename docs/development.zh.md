@@ -180,6 +180,8 @@ python scripts/third-party-licenses.py --check  # 校验（CI）
 
 ## 本地检查
 
+Windows CI 仅在 PR 差异非空且只涉及 `docs/` 下的 Markdown、根目录常规文档与许可证或 GitHub Issue 和 PR 模板时跳过 Rust 检查。重命名同时检查原路径和新路径。资源、crate 内 Markdown、未知路径、主分支推送和手动运行均执行完整 Rust 检查。PR 差异读取失败时终止任务。运行 `pwsh -File scripts/tests/ci-changes.ps1` 可在本地验证判定逻辑。
+
 提交或更新 PR 前，按改动范围运行检查：
 
 ```powershell
