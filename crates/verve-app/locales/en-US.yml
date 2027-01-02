@@ -1007,6 +1007,11 @@ settings:
     discard: "Discard"
     save_apply: "Save & Apply"
   category_nav_label: "Settings categories"
+  category_short:
+    network: "Network"
+    kernel: "Kernel"
+    general: "General"
+    maintenance: "Maintenance"
   category:
     network: "Network & Takeover"
     kernel: "Kernel & Overrides"

@@ -19,9 +19,10 @@ pub use chart::{
 pub use editorial::{
     AnimatedChevron, AnimatedDisclosure, DisclosureReveal, DockDivider, EditorialHeader,
     EditorialSplitButton, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
-    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
-    SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill, TonalPillTone, VerveLogoMark,
-    WavyQuotaBar, editorial_collapsible, editorial_menu_style, lerp_hsla,
+    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, PageLayout, SegmentedGroup,
+    SegmentedPosition, SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill,
+    TonalPillTone, VerveLogoMark, WavyQuotaBar, editorial_collapsible, editorial_menu_style,
+    lerp_hsla,
 };
 pub use format::{
     RelativeTimeLabels, format_bytes, format_bytes_shared, format_duration_hms,

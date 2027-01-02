@@ -80,6 +80,15 @@ impl SettingsCategory {
         }
     }
 
+    pub(super) fn short_label(self) -> String {
+        match self {
+            Self::Network => rust_i18n::t!("settings.category_short.network").into_owned(),
+            Self::Kernel => rust_i18n::t!("settings.category_short.kernel").into_owned(),
+            Self::General => rust_i18n::t!("settings.category_short.general").into_owned(),
+            Self::Maintenance => rust_i18n::t!("settings.category_short.maintenance").into_owned(),
+        }
+    }
+
     /// Material Symbol icon paired with this category.
     pub const fn symbol(self) -> Symbol {
         match self {

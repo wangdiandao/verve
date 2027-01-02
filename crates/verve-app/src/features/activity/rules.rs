@@ -650,18 +650,20 @@ pub(crate) fn render_rules_tab(
     let list_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
             .child(
                 EmptyCanvas::new(rust_i18n::t!("activity.rules.empty_title").into_owned())
+                    .inline(window.viewport_size().height < px(720.0))
                     .icon(symbol_icon(Symbol::RULE).size(px(28.0))),
             )
             .into_any_element()
     } else if visible_count == 0 {
         let mut empty =
             EmptyCanvas::new(rust_i18n::t!("activity.rules.search_empty_title").into_owned())
+                .inline(true)
                 .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
         if has_filters {
             let clear_view = cx.weak_entity();
@@ -681,7 +683,7 @@ pub(crate) fn render_rules_tab(
         }
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
@@ -740,7 +742,7 @@ pub(crate) fn render_rules_tab(
 
     let data_surface = div()
         .flex_1()
-        .min_h(px(240.0))
+        .min_h(px(144.0))
         .w_full()
         .rounded(px(24.0))
         .bg(tokens.surface_container_low)
@@ -749,15 +751,7 @@ pub(crate) fn render_rules_tab(
         .flex_col()
         .child(list_body);
 
-    let body = div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(header_block)
-        .child(data_surface)
-        .into_any_element();
+    let body = super::tab_body(&view.tab_scroll, header_block, data_surface);
 
     // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
     let search_toggle_view = cx.weak_entity();

@@ -1185,10 +1185,11 @@ impl Render for ProfilesView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
                         .child(self.substore_button(cx))
                         .child(self.qr_picker(cx))
                         .child(paste_btn)
+                        .child(DockDivider::new())
                         .child(import_btn),
                 ),
             );
@@ -1238,7 +1239,7 @@ impl Render for ProfilesView {
             import_section = import_section.child(err_row);
         }
 
-        let mut canvas = PageCanvas::new();
+        let mut canvas = PageCanvas::new().gap(px(16.0));
 
         if let Some(diag) = profiles.last_compile_diagnostic.as_ref() {
             canvas = canvas.child(
@@ -1294,6 +1295,7 @@ impl Render for ProfilesView {
             let weak_empty = cx.weak_entity();
             canvas = canvas.child(
                 EmptyCanvas::new(rust_i18n::t!("profiles.empty.title").into_owned())
+                    .inline(window.viewport_size().height < px(600.0))
                     .icon(symbol_icon(Symbol::DESCRIPTION).size(px(32.0)))
                     .action(
                         Button::new(

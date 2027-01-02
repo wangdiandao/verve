@@ -1,8 +1,7 @@
 //! Overview Hero Moment: `SoftBurstEmblem` bound to live `KernelHealthState`,
 //! crisp typographic runtime metadata line, semantic service status pill,
 //! on-demand interactive Exit IP chip with `MorphLoader`, tabular rolling-digit
-//! Display/Headline live throughput directly on `surface`, and generous `108px`
-//! borderless Wavy Activity Horizon.
+//! throughput, totals and time controls on a single traffic surface.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -35,8 +34,6 @@ use super::{
     format_kernel_uptime, style_editorial_chip,
 };
 
-const OVERVIEW_CANVAS_MAX_WIDTH_PX: f32 = 840.0;
-const OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX: f32 = 56.0;
 const EXIT_IP_DEFAULT_LEADING_WIDTH_PX: f32 = 456.0;
 const EXIT_IP_ROW_GAP_PX: f32 = 12.0;
 const EXIT_IP_CHIP_FIXED_OVERHEAD_PX: f32 = 204.0;
@@ -51,11 +48,10 @@ const DOWNLOAD_THROUGHPUT_ANCHOR_MIN_WIDTH_PX: f32 = 172.0;
 /// chip fits alongside the leading status group on one horizontal row across desktop and narrow
 /// windows without squeezing or wrapping the service status pill.
 fn exit_ip_primary_max_width(
-    viewport_width: gpui::Pixels,
+    content_width: gpui::Pixels,
     measured_leading_width: Option<f32>,
 ) -> gpui::Pixels {
-    let canvas_inner = f32::from(viewport_width).min(OVERVIEW_CANVAS_MAX_WIDTH_PX)
-        - OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX;
+    let canvas_inner = f32::from(content_width);
     let leading = measured_leading_width.unwrap_or(EXIT_IP_DEFAULT_LEADING_WIDTH_PX);
     let available = canvas_inner - leading - EXIT_IP_ROW_GAP_PX - EXIT_IP_CHIP_FIXED_OVERHEAD_PX;
     px(available.clamp(EXIT_IP_PRIMARY_MIN_WIDTH_PX, EXIT_IP_PRIMARY_MAX_WIDTH_PX))
@@ -82,26 +78,34 @@ impl OverviewView {
         let tokens = snapshot.tokens;
         let now_unix_secs = snapshot.now_unix_secs;
 
-        let kernel_version = runtime
+        let mut metadata_line = String::new();
+        if let Some(version) = runtime
             .kernel_version
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .unwrap_or("--")
-            .to_owned();
-        let mixed_port = format!(":{}", runtime.mixed_port);
-        let uptime = format_kernel_uptime(
-            runtime.kernel_running,
-            runtime.kernel_started_at_unix_secs,
-            now_unix_secs,
-        );
-        let ram_value = if runtime.kernel_running && telemetry.memory_bytes > 0 {
-            format_bytes(telemetry.memory_bytes)
-        } else {
-            "--".to_owned()
-        };
-        let ram_label = rust_i18n::t!("shell.telemetry.ram", value = ram_value).into_owned();
-        let metadata_line = format!("{kernel_version} · {mixed_port} · {uptime} · {ram_label}");
+        {
+            metadata_line.push_str(version);
+            metadata_line.push_str(" · ");
+        }
+        metadata_line.push_str(&format!(":{}", runtime.mixed_port));
+        if runtime.kernel_running {
+            if runtime.kernel_started_at_unix_secs.is_some() {
+                metadata_line.push_str(" · ");
+                metadata_line.push_str(&format_kernel_uptime(
+                    true,
+                    runtime.kernel_started_at_unix_secs,
+                    now_unix_secs,
+                ));
+            }
+            if telemetry.memory_bytes > 0 {
+                metadata_line.push_str(" · ");
+                metadata_line.push_str(&rust_i18n::t!(
+                    "shell.telemetry.ram",
+                    value = format_bytes(telemetry.memory_bytes)
+                ));
+            }
+        }
 
         let (resolved_health, _) =
             resolve_health_indicator_for_mode(runtime, settings.local.service_mode_enabled);
@@ -208,8 +212,10 @@ impl OverviewView {
             group
         };
 
-        let exit_ip_primary_max_w =
-            exit_ip_primary_max_width(window.viewport_size().width, measured_leading_width.get());
+        let exit_ip_primary_max_w = exit_ip_primary_max_width(
+            verve_ui_kit::PageLayout::current(window, cx).content_width(),
+            measured_leading_width.get(),
+        );
         let exit_ip_chip = self.render_exit_ip_chip(tokens, exit_ip_primary_max_w, cx);
 
         let top_status_strip = {
@@ -231,6 +237,7 @@ impl OverviewView {
 
         let hero_throughput_row = div()
             .w_full()
+            .px(px(18.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -261,7 +268,11 @@ impl OverviewView {
         let horizon_chart = TrafficChart::from_normalized(chart_series)
             .id("overview-traffic-chart")
             .borderless(true)
-            .height(px(108.0));
+            .height(px(if window.viewport_size().height < px(640.0) {
+                76.0
+            } else {
+                108.0
+            }));
 
         let view_1m = cx.weak_entity();
         let view_5m = cx.weak_entity();
@@ -308,7 +319,8 @@ impl OverviewView {
 
         let horizon_footer = div()
             .w_full()
-            .px(px(4.0))
+            .pl(px(18.0))
+            .pr(px(12.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -320,20 +332,24 @@ impl OverviewView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap(px(24.0))
                     .child(
-                        Text::label_large(format_prefixed_bytes(
-                            "↓ ",
-                            telemetry.total_download_bytes,
-                        ))
-                        .color(ColorRole::OnSurfaceVariant),
+                        div()
+                            .min_w(px(DOWNLOAD_THROUGHPUT_ANCHOR_MIN_WIDTH_PX))
+                            .child(
+                                Text::label_large(format_prefixed_bytes(
+                                    "↓ ",
+                                    telemetry.total_download_bytes,
+                                ))
+                                .color(ColorRole::Primary),
+                            ),
                     )
                     .child(
                         Text::label_large(format_prefixed_bytes(
                             "↑ ",
                             telemetry.total_upload_bytes,
                         ))
-                        .color(ColorRole::OnSurfaceVariant),
+                        .color(ColorRole::Secondary),
                     ),
             )
             .child(window_chips);
@@ -344,13 +360,16 @@ impl OverviewView {
             .flex_col()
             .gap(px(8.0))
             .child(top_status_strip)
-            .child(hero_throughput_row)
             .child(
                 div()
                     .w_full()
+                    .rounded(px(24.0))
+                    .bg(tokens.surface_container_low)
+                    .py(px(8.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
+                    .child(hero_throughput_row)
                     .child(horizon_chart)
                     .child(horizon_footer),
             )
@@ -581,24 +600,12 @@ mod tests {
 
     #[test]
     fn exit_ip_primary_max_width_scales_within_bounds() {
-        assert_eq!(
-            exit_ip_primary_max_width(px(1080.0), Some(384.0)),
-            px(184.0)
-        );
-        assert_eq!(
-            exit_ip_primary_max_width(px(1920.0), Some(384.0)),
-            px(184.0)
-        );
-        assert_eq!(
-            exit_ip_primary_max_width(px(1080.0), Some(320.0)),
-            px(248.0)
-        );
-        assert_eq!(
-            exit_ip_primary_max_width(px(1080.0), Some(456.0)),
-            px(112.0)
-        );
-        assert_eq!(exit_ip_primary_max_width(px(760.0), Some(456.0)), px(64.0));
+        assert_eq!(exit_ip_primary_max_width(px(784.0), Some(384.0)), px(184.0));
+        assert_eq!(exit_ip_primary_max_width(px(864.0), Some(384.0)), px(264.0));
+        assert_eq!(exit_ip_primary_max_width(px(784.0), Some(320.0)), px(248.0));
+        assert_eq!(exit_ip_primary_max_width(px(784.0), Some(456.0)), px(112.0));
+        assert_eq!(exit_ip_primary_max_width(px(728.0), Some(456.0)), px(64.0));
         assert_eq!(exit_ip_primary_max_width(px(500.0), Some(456.0)), px(64.0));
-        assert_eq!(exit_ip_primary_max_width(px(1080.0), None), px(112.0));
+        assert_eq!(exit_ip_primary_max_width(px(784.0), None), px(112.0));
     }
 }

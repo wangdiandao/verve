@@ -693,18 +693,20 @@ pub(crate) fn render_logs_tab(
     let stream_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
             .child(
                 EmptyCanvas::new(rust_i18n::t!("activity.logs.empty_title").into_owned())
+                    .inline(window.viewport_size().height < px(720.0))
                     .icon(symbol_icon(Symbol::TERMINAL).size(px(28.0))),
             )
             .into_any_element()
     } else if visible_count == 0 {
         let mut empty =
             EmptyCanvas::new(rust_i18n::t!("activity.logs.search_empty_title").into_owned())
+                .inline(true)
                 .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
         if has_filters {
             let clear_view = cx.weak_entity();
@@ -724,7 +726,7 @@ pub(crate) fn render_logs_tab(
         }
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
@@ -812,7 +814,7 @@ pub(crate) fn render_logs_tab(
     let mut data_surface = div()
         .relative()
         .flex_1()
-        .min_h(px(240.0))
+        .min_h(px(144.0))
         .w_full()
         .rounded(px(24.0))
         .bg(tokens.surface_container_low)
@@ -824,15 +826,7 @@ pub(crate) fn render_logs_tab(
         data_surface = data_surface.child(banner);
     }
 
-    let body = div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(header_block)
-        .child(data_surface)
-        .into_any_element();
+    let body = super::tab_body(&view.tab_scroll, header_block, data_surface);
 
     // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
     let search_toggle_view = cx.weak_entity();

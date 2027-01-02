@@ -1178,8 +1178,7 @@ impl Render for OverviewView {
         let containment_list = self.render_containment_list(&snapshot, cx);
 
         let canvas = PageCanvas::new()
-            .padding_top(px(8.0))
-            .bottom_clearance(px(40.0))
+            .bottom_clearance(px(24.0))
             .gap(px(12.0))
             .when_some(kernel_stopped_banner, |page, banner| page.child(banner))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))

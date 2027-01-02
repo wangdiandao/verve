@@ -54,7 +54,7 @@ use row::{
     render_table_header,
 };
 
-const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 960.0;
+const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 904.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionsCacheKey {
@@ -686,8 +686,10 @@ pub(crate) fn render_connections_tab(
 ) -> (AnyElement, AnyElement) {
     let search_state = view.connections_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
-    let viewport_width = f32::from(window.viewport_size().width);
-    let show_secondary_cols = viewport_width >= SECONDARY_COLS_MIN_WIDTH_PX;
+    let table_width = verve_ui_kit::PageLayout::current(window, cx)
+        .wide()
+        .content_width();
+    let show_secondary_cols = table_width >= px(SECONDARY_COLS_MIN_WIDTH_PX);
     let activity = view.store.read(cx).activity().clone();
     let scoped = view.connections_state.scoped();
     let closed_count = activity.closed_connections.len();
@@ -976,17 +978,20 @@ pub(crate) fn render_connections_tab(
     let table_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
             .child(
-                EmptyCanvas::new(empty_title).icon(symbol_icon(Symbol::SWAP_HORIZ).size(px(28.0))),
+                EmptyCanvas::new(empty_title)
+                    .inline(window.viewport_size().height < px(720.0))
+                    .icon(symbol_icon(Symbol::SWAP_HORIZ).size(px(28.0))),
             )
             .into_any_element()
     } else if visible_count == 0 {
         let mut empty =
             EmptyCanvas::new(rust_i18n::t!("activity.connections.search_empty_title").into_owned())
+                .inline(true)
                 .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
         if has_filters {
             let clear_view = cx.weak_entity();
@@ -1006,7 +1011,7 @@ pub(crate) fn render_connections_tab(
         }
         div()
             .flex_1()
-            .min_h(px(220.0))
+            .min_h_0()
             .flex()
             .items_center()
             .justify_center()
@@ -1134,7 +1139,7 @@ pub(crate) fn render_connections_tab(
 
     let data_surface = div()
         .flex_1()
-        .min_h(px(240.0))
+        .min_h(px(144.0))
         .w_full()
         .rounded(px(24.0))
         .bg(tokens.surface_container_low)
@@ -1144,15 +1149,7 @@ pub(crate) fn render_connections_tab(
         .child(header_row)
         .child(table_body);
 
-    let body = div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(header_block)
-        .child(data_surface)
-        .into_any_element();
+    let body = super::tab_body(&view.tab_scroll, header_block, data_surface);
 
     // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
     let search_toggle_view = cx.weak_entity();

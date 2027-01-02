@@ -152,7 +152,7 @@ impl OverviewView {
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(sysproxy_slot)
             .child(tun_slot)
     }

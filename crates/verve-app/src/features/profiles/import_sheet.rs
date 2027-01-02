@@ -484,7 +484,7 @@ impl NewLocalProfileSheet {
 }
 
 impl Render for NewLocalProfileSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let field_colors = tonal_field_colors(&tokens);
         let selected_mode = match self.mode {
@@ -492,6 +492,7 @@ impl Render for NewLocalProfileSheet {
             LocalImportMode::ImportFile => "file",
         };
 
+        let short = window.viewport_size().height < px(600.0);
         let weak_mode = cx.weak_entity();
         let mode_switcher = ModeButtonGroup::new(
             "local-profile-mode-group",
@@ -575,7 +576,7 @@ impl Render for NewLocalProfileSheet {
 
         let name_row = SegmentedRow::new()
             .padding_x(px(16.0))
-            .padding_y(px(12.0))
+            .padding_y(px(if short { 6.0 } else { 12.0 }))
             .child(
                 div()
                     .w_full()
@@ -594,10 +595,13 @@ impl Render for NewLocalProfileSheet {
 
         let second_row = match self.mode {
             LocalImportMode::CreateNew => {
+                // Reserve space for the title, source switcher, name field and actions.
+                let editor_height =
+                    (window.viewport_size().height - px(488.0)).clamp(px(72.0), px(260.0));
                 let yaml_label = rust_i18n::t!("profiles.local_sheet.yaml_label").into_owned();
                 SegmentedRow::new()
                     .padding_x(px(16.0))
-                    .padding_y(px(14.0))
+                    .padding_y(px(if short { 6.0 } else { 14.0 }))
                     .child(
                         div()
                             .w_full()
@@ -614,7 +618,7 @@ impl Render for NewLocalProfileSheet {
                                     CodeEditor::new("local-profile-yaml", &self.yaml_editor)
                                         .aria_label(yaml_label)
                                         .disabled(self.importing)
-                                        .h(px(260.0)),
+                                        .h(editor_height),
                                 ),
                             ),
                     )

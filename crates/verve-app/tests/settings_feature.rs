@@ -322,8 +322,8 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    // Test both wide (left category rail) and narrow (< 820px horizontal tabs) windows.
-    for (width, height) in [(1080.0_f32, 720.0_f32), (720.0_f32, 640.0_f32)] {
+    // Cover the minimum desktop window as well as the narrower embedded host.
+    for (width, height) in [(1080.0_f32, 720.0_f32), (760.0, 520.0), (720.0, 640.0)] {
         use gpui_material::test::TestAppContextExt as _;
 
         let store_c = store.clone();
@@ -354,6 +354,30 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
                 cx.update_window(window, |_, window, cx| {
                     settings_view.update(cx, |v, cx| v.select_category(category, cx));
                     let _ = window.draw(cx);
+                    if width >= 760.0 {
+                        let mut right = px(0.0);
+                        for tab in SettingsCategory::ALL {
+                            let id = ElementId::from((
+                                ElementId::from("settings-category-tabs"),
+                                SharedString::from(tab.id_str()),
+                            ));
+                            let button = gpui_base::test_support::find(window, &[], &id)
+                                .unwrap_or_else(|| panic!("{locale} {width}: missing {tab:?}"));
+                            let bounds = button.bounds();
+                            assert!(
+                                bounds.size.width > px(0.0) && bounds.left() >= right,
+                                "{locale} {width}: overlapping {tab:?} at {bounds:?}"
+                            );
+                            right = bounds.right();
+                        }
+                        let search =
+                            gpui_base::test_support::find(window, &[], &"settings-search".into())
+                                .expect("settings search button");
+                        assert!(
+                            search.bounds().left() >= right && search.bounds().right() <= px(width),
+                            "{locale} {width}: search {:?} must fit beside the categories ending at {right:?}", search.bounds()
+                        );
+                    }
                     if category == SettingsCategory::General {
                         for scale in [1.25, 1.5, 1.75, 2.0, 1.0] {
                             window.set_scale_factor(scale);

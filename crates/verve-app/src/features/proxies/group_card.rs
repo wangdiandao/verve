@@ -36,10 +36,6 @@ use super::model::{
     is_group_clickable, is_group_fixed, localized_group_kind, resolve_group_leaf,
 };
 
-/// Wide editorial gallery column width matching `PageCanvas::new().wide()`.
-pub(super) const EDITORIAL_WIDE_MAX_WIDTH: f32 = 940.0;
-/// Horizontal editorial page gutter matching `PageCanvas`.
-pub(super) const EDITORIAL_PAGE_PADDING_X: f32 = 28.0;
 /// Inner horizontal padding inside a tonal group container.
 const GROUP_PADDING_X: f32 = 20.0;
 /// Outer corner radius for M3 Expressive tonal group containers.
@@ -216,12 +212,10 @@ impl ProxiesView {
 
         row_wrap
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(EDITORIAL_WIDE_MAX_WIDTH))
-                    .mx_auto()
+                verve_ui_kit::PageLayout::current(window, cx)
+                    .wide()
+                    .column()
                     .h_full()
-                    .px(px(EDITORIAL_PAGE_PADDING_X))
                     .child(content),
             )
             .into_any_element()

@@ -60,7 +60,7 @@ use crate::i18n::{AppLocale, current_locale};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use group_card::{EDITORIAL_PAGE_PADDING_X, EDITORIAL_WIDE_MAX_WIDTH, ProbeSettings, RowMotion};
+use group_card::{ProbeSettings, RowMotion};
 use model::{resolve_delay_test_timeout, resolve_delay_test_url};
 
 /// Key context attached to the root [`ProxiesView`] container for scoped shortcuts (`Ctrl/Cmd+F`).
@@ -137,7 +137,6 @@ fn bind_proxies_shortcuts(cx: &mut App) {
 
 const PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 const FLOATING_DOCK_CLEARANCE_PX: f32 = 108.0;
-const MAX_EDITORIAL_GRID_WIDTH_PX: f32 = 1100.0;
 const SCROLL_SPY_UNLOCK_DELTA_PX: f32 = 1.0;
 const GROUP_STRIP_SCROLL_EPSILON_PX: f32 = 1.0;
 const GROUP_STRIP_STEP_MIN_PX: f32 = 160.0;
@@ -1209,12 +1208,10 @@ impl Render for ProxiesView {
             self.show_hidden_groups,
         );
 
-        let mut top_strip = div()
-            .w_full()
-            .max_w(px(EDITORIAL_WIDE_MAX_WIDTH))
-            .mx_auto()
-            .px(px(EDITORIAL_PAGE_PADDING_X))
-            .pt(px(12.0))
+        let layout = verve_ui_kit::PageLayout::current(window, cx).wide();
+        let mut top_strip = layout
+            .column()
+            .pt(layout.top())
             .pb(px(10.0))
             .flex()
             .flex_col()
@@ -1303,8 +1300,9 @@ impl Render for ProxiesView {
             let switch_cmd = self.commands.clone();
             return root.child(top_strip).child(
                 div().flex_1().min_h_0().w_full().child(
-                    PageCanvas::new().wide().child(
+                    PageCanvas::new().wide().padding_top(px(4.0)).child(
                         EmptyCanvas::new(rust_i18n::t!("proxies.direct_empty.title").into_owned())
+                            .inline(window.viewport_size().height < px(600.0))
                             .icon(symbol_icon(Symbol::PUBLIC).size(px(32.0)))
                             .action(
                                 Button::filled(
@@ -1343,8 +1341,9 @@ impl Render for ProxiesView {
             };
             return root.child(top_strip).child(
                 div().flex_1().min_h_0().w_full().child(
-                    PageCanvas::new().wide().child(
+                    PageCanvas::new().wide().padding_top(px(4.0)).child(
                         EmptyCanvas::new(rust_i18n::t!("proxies.empty.title").into_owned())
+                            .inline(window.viewport_size().height < px(600.0))
                             .icon(symbol_icon(Symbol::PUBLIC).size(px(32.0)))
                             .action(action),
                     ),
@@ -1353,9 +1352,7 @@ impl Render for ProxiesView {
         }
 
         let filters_active = self.has_active_filters();
-        let effective_grid_width =
-            f32::from(window.viewport_size().width).min(MAX_EDITORIAL_GRID_WIDTH_PX);
-        let cols = compute_grid_columns(effective_grid_width);
+        let cols = compute_grid_columns(f32::from(layout.content_width()));
         self.sync_layout(&proxies, runtime.proxy_mode, &visible_groups, cols);
         self.sync_scroll_spy();
         self.sync_dock_scroll(cx);
@@ -1817,8 +1814,9 @@ impl Render for ProxiesView {
                 .min_h_0()
                 .w_full()
                 .child(
-                    PageCanvas::new().wide().child(
+                    PageCanvas::new().wide().padding_top(px(4.0)).child(
                         EmptyCanvas::new(rust_i18n::t!("proxies.search_empty.title").into_owned())
+                            .inline(window.viewport_size().height < px(680.0))
                             .icon(symbol_icon(Symbol::SEARCH).size(px(32.0)))
                             .action(
                                 Button::tonal(

@@ -448,7 +448,11 @@ impl RenderOnce for SheetBody {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0 + step * 3.0))
+            .gap(px(if window.viewport_size().height < px(600.0) {
+                8.0
+            } else {
+                14.0 + step * 3.0
+            }))
             .pt(px(4.0))
             .children(self.children)
     }
@@ -485,9 +489,10 @@ impl RenderOnce for SheetFooter {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         div()
             .w_full()
-            .pt(px(6.0))
+            .pt(px(8.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.0))

@@ -1007,6 +1007,11 @@ settings:
     discard: "放弃"
     save_apply: "保存并应用"
   category_nav_label: "设置分类"
+  category_short:
+    network: "网络"
+    kernel: "内核"
+    general: "常规"
+    maintenance: "维护"
   category:
     network: "网络与接管"
     kernel: "内核与覆写"
