@@ -291,6 +291,7 @@ pub struct ProxiesView {
     row_sizes: Rc<Vec<Size<Pixels>>>,
     layout_builds: usize,
     topology_cache: Option<(Revision, ProxyMode, bool, u64)>,
+    protocol_chips: Option<Vec<String>>,
     pending_reveal: Option<(String, Option<String>)>,
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
@@ -346,6 +347,7 @@ impl ProxiesView {
             row_sizes: Rc::default(),
             layout_builds: 0,
             topology_cache: None,
+            protocol_chips: None,
             pending_reveal: None,
             search_state: None,
             _search_sub: None,
@@ -832,25 +834,28 @@ impl ProxiesView {
         visible: &[(usize, &ProxyGroup)],
         columns: usize,
     ) {
-        let topology = match self.topology_cache {
+        let (topology, previous) = match self.topology_cache {
             Some((revision, cached_mode, cached_show_hidden, fingerprint))
                 if revision == proxies.revision
                     && cached_mode == mode
                     && cached_show_hidden == self.show_hidden_groups =>
             {
-                fingerprint
+                (fingerprint, Some(&self.layout.key))
             }
             _ => {
                 let fingerprint = proxy_topology_fingerprint(visible, &proxies.nodes);
+                if fingerprint != self.layout.key.topology {
+                    self.protocol_chips = None;
+                }
                 self.topology_cache =
                     Some((proxies.revision, mode, self.show_hidden_groups, fingerprint));
-                fingerprint
+                (fingerprint, None)
             }
         };
         let sorts = &self.group_sort_modes;
         let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
         let filter = self.active_filter();
-        let key = proxy_layout_key_with_filter(
+        let key = model::layout_key_reusing_delays(
             visible,
             &proxies.groups,
             &proxies.nodes,
@@ -860,6 +865,7 @@ impl ProxiesView {
             &sort_of,
             &self.collapsed_groups,
             columns,
+            previous,
         );
         let mut rebuilt = false;
         if key != self.layout.key || self.row_sizes.len() != self.layout.rows.len() {
@@ -1565,7 +1571,9 @@ impl Render for ProxiesView {
                 ..Default::default()
             });
 
-            let top_protocols = extract_top_protocols(&visible_groups, &proxies.nodes);
+            let top_protocols = self
+                .protocol_chips
+                .get_or_insert_with(|| extract_top_protocols(&visible_groups, &proxies.nodes));
             let reachable_view = cx.weak_entity();
             let udp_view = cx.weak_entity();
             let mut filter_chips = div()

@@ -67,6 +67,8 @@ Omit `-ServiceId` when there is no separate service. The script only reads Windo
 
 `ElapsedMs` measures time since the first snapshot. Time operations separately from the action to a predefined endpoint such as an interactive window, a ready kernel, or a successful request. Report valid sample counts, median and p95 per scenario, separating cold and warm runs.
 
+Measure a 10,000-node proxy group in a GPUI test window with `$env:VERVE_PROXY_SAMPLES=100; cargo test --locked -p verve-app --test proxies_feature proxies_large_group -- --nocapture`. The offline fixture measures search changes, latency ordering and an unchanged redraw separately from the view operation through completion of `window.draw`. Timings exclude OS input delivery and display presentation. Compare medians and p95 with the same Cargo profile and load.
+
 <a id="upstream-contributions"></a>
 
 ## Upstream contributions

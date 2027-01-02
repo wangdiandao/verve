@@ -67,6 +67,8 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 `ElapsedMs` 是自首个快照以来的时间。操作耗时请独立记录，从发出操作开始，到窗口可交互、内核就绪或目标请求成功等预先选定的终点结束。对每组报告有效样本数、中位数和 p95，分开比较冷启动与热启动。
 
+在 GPUI 测试窗口用 `$env:VERVE_PROXY_SAMPLES=100; cargo test --locked -p verve-app --test proxies_feature proxies_large_group -- --nocapture` 测量万节点代理组。离线夹具分别测量搜索变更、延迟排序和无变化重绘，从执行视图操作到 `window.draw` 返回。耗时不含系统输入分派和显示器呈现。使用相同 Cargo 构建配置和机器负载对照中位数与 p95。
+
 <a id="upstream-contributions"></a>
 
 ## 上游贡献

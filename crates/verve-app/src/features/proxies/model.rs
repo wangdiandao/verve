@@ -251,14 +251,12 @@ pub fn filter_group_members_with_options<'a>(
     members
         .iter()
         .filter(|member| {
-            let resolved_leaf = if !all_groups.is_empty() && !nodes.contains_key(member.as_str()) {
-                resolve_group_leaf(member.as_str(), all_groups)
-            } else {
-                None
-            };
-            let node = nodes
-                .get(member.as_str())
-                .or_else(|| resolved_leaf.and_then(|leaf| nodes.get(leaf)));
+            let node = nodes.get(member.as_str()).or_else(|| {
+                if all_groups.is_empty() {
+                    return None;
+                }
+                resolve_group_leaf(member, all_groups).and_then(|leaf| nodes.get(leaf))
+            });
 
             if filter.reachable_only
                 && !node.is_some_and(|n| n.effective_delay_state().is_measured())
@@ -282,7 +280,11 @@ pub fn filter_group_members_with_options<'a>(
                 return true;
             }
 
-            let name_lower = member.to_lowercase();
+            let name_lower = if member.is_ascii() {
+                std::borrow::Cow::Borrowed(member.as_str())
+            } else {
+                std::borrow::Cow::Owned(member.to_lowercase())
+            };
             let protocol_lower = node.map(|n| n.protocol.to_lowercase()).unwrap_or_default();
             let dialer_lower = node
                 .and_then(|n| n.dialer_proxy.as_deref())
@@ -326,22 +328,26 @@ pub fn sort_group_members<'a>(
     match mode {
         ProxySortMode::Default => members,
         ProxySortMode::Latency => {
-            members.sort_by(|a, b| {
-                let rank = |name: &str| -> (u8, u16) {
-                    match nodes
-                        .get(name)
-                        .map_or(ProxyDelayState::Untested, ProxyNode::effective_delay_state)
-                    {
-                        ProxyDelayState::Measured { delay_ms } => (0, delay_ms),
-                        ProxyDelayState::Untested => (1, u16::MAX),
-                        ProxyDelayState::Timeout | ProxyDelayState::Error => (2, u16::MAX),
-                    }
-                };
-                rank(a.as_str())
-                    .cmp(&rank(b.as_str()))
+            // Compute one tree lookup per member, independent of the comparator count.
+            let rank = |name: &str| -> (u8, u16) {
+                match nodes
+                    .get(name)
+                    .map_or(ProxyDelayState::Untested, ProxyNode::effective_delay_state)
+                {
+                    ProxyDelayState::Measured { delay_ms } => (0, delay_ms),
+                    ProxyDelayState::Untested => (1, u16::MAX),
+                    ProxyDelayState::Timeout | ProxyDelayState::Error => (2, u16::MAX),
+                }
+            };
+            let mut ranked: Vec<_> = members.iter().map(|&name| (rank(name), name)).collect();
+            ranked.sort_unstable_by(|(ka, a), (kb, b)| {
+                ka.cmp(kb)
                     .then_with(|| cmp_ignore_case(a, b))
                     .then_with(|| a.cmp(b))
             });
+            for (slot, (_, member)) in members.iter_mut().zip(ranked) {
+                *slot = member;
+            }
             members
         }
         ProxySortMode::Name => {
@@ -352,8 +358,11 @@ pub fn sort_group_members<'a>(
 }
 
 fn fuzzy_subsequence_match(haystack_lower: &str, needle_lower: &str) -> bool {
-    if haystack_lower.contains(needle_lower) {
-        return true;
+    if haystack_lower.is_ascii() {
+        let mut available = haystack_lower.bytes();
+        return needle_lower
+            .bytes()
+            .all(|target| available.any(|ch| ch.to_ascii_lowercase() == target));
     }
     let mut needle_chars = needle_lower.chars();
     let Some(mut target) = needle_chars.next() else {
@@ -711,26 +720,98 @@ pub fn proxy_layout_key_with_filter(
     collapsed: &HashSet<String>,
     columns: usize,
 ) -> ProxyLayoutKey {
+    layout_key_reusing_delays(
+        groups, all_groups, nodes, testing, topology, filter, sort_of, collapsed, columns, None,
+    )
+}
+
+/// Pass the previous key only for an unchanged proxy revision and visible group set.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_key_reusing_delays(
+    groups: &[(usize, &ProxyGroup)],
+    all_groups: &[ProxyGroup],
+    nodes: &BTreeMap<String, ProxyNode>,
+    testing: &BTreeSet<String>,
+    topology: u64,
+    filter: &ProxyMemberFilter,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+    collapsed: &HashSet<String>,
+    columns: usize,
+    previous: Option<&ProxyLayoutKey>,
+) -> ProxyLayoutKey {
+    use std::hash::{Hash, Hasher};
+    let mut sorts_hasher = std::hash::DefaultHasher::new();
+    groups.len().hash(&mut sorts_hasher);
+    for (_, g) in groups {
+        g.name.hash(&mut sorts_hasher);
+        sort_of(&g.name).id_str().hash(&mut sorts_hasher);
+    }
+    let sorts = sorts_hasher.finish();
+    let latency = match previous {
+        Some(key) if key.sorts == sorts && key.filter_reachable == filter.reachable_only => {
+            key.latency
+        }
+        _ => latency_fingerprint(
+            groups,
+            all_groups,
+            nodes,
+            testing,
+            filter.reachable_only,
+            sort_of,
+        ),
+    };
+    let collapsed_hash = if collapsed.is_empty() {
+        0
+    } else {
+        let mut collapsed_names: Vec<&str> = collapsed.iter().map(String::as_str).collect();
+        collapsed_names.sort_unstable();
+        hash_of(&collapsed_names)
+    };
+
+    let filter_protocol = filter
+        .protocol
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty());
+
+    ProxyLayoutKey {
+        topology,
+        latency,
+        query: filter.query.trim().to_owned(),
+        filter_reachable: filter.reachable_only,
+        filter_udp: filter.udp_only,
+        filter_protocol,
+        sorts,
+        collapsed: collapsed_hash,
+        columns: columns.max(1),
+    }
+}
+
+fn latency_fingerprint(
+    groups: &[(usize, &ProxyGroup)],
+    all_groups: &[ProxyGroup],
+    nodes: &BTreeMap<String, ProxyNode>,
+    testing: &BTreeSet<String>,
+    reachable_only: bool,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+) -> u64 {
     use std::hash::{Hash, Hasher};
 
-    let mut sorts_hasher = std::hash::DefaultHasher::new();
     let mut latency_hasher = std::hash::DefaultHasher::new();
     let mut tracks_latency = false;
     let any_testing = !testing.is_empty();
 
-    groups.len().hash(&mut sorts_hasher);
     for (_, g) in groups {
         let mode = sort_of(&g.name);
-        g.name.hash(&mut sorts_hasher);
-        mode.id_str().hash(&mut sorts_hasher);
 
-        if mode == ProxySortMode::Latency || filter.reachable_only {
+        if mode == ProxySortMode::Latency || reachable_only {
             tracks_latency = true;
             g.name.hash(&mut latency_hasher);
             let under_test = any_testing
                 && g.all.iter().any(|m| {
                     testing.contains(m)
                         || (!all_groups.is_empty()
+                            && !nodes.contains_key(m)
                             && resolve_group_leaf(m, all_groups)
                                 .is_some_and(|leaf| testing.contains(leaf)))
                 });
@@ -751,34 +832,10 @@ pub fn proxy_layout_key_with_filter(
         }
     }
 
-    let collapsed_hash = if collapsed.is_empty() {
-        0
+    if tracks_latency {
+        latency_hasher.finish()
     } else {
-        let mut collapsed_names: Vec<&str> = collapsed.iter().map(String::as_str).collect();
-        collapsed_names.sort_unstable();
-        hash_of(&collapsed_names)
-    };
-
-    let filter_protocol = filter
-        .protocol
-        .as_deref()
-        .map(|p| p.trim().to_ascii_lowercase())
-        .filter(|p| !p.is_empty());
-
-    ProxyLayoutKey {
-        topology,
-        latency: if tracks_latency {
-            latency_hasher.finish()
-        } else {
-            0
-        },
-        query: filter.query.trim().to_owned(),
-        filter_reachable: filter.reachable_only,
-        filter_udp: filter.udp_only,
-        filter_protocol,
-        sorts: sorts_hasher.finish(),
-        collapsed: collapsed_hash,
-        columns: columns.max(1),
+        0
     }
 }
 
@@ -1003,6 +1060,23 @@ mod tests {
             vec![&members[0], &members[2]]
         );
         assert!(filter_group_members(&members, &nodes, "nonexistent-zz").is_empty());
+    }
+
+    #[test]
+    fn search_preserves_ascii_subsequences_and_unicode_case_folding() {
+        let members = vec![
+            "HK-Node-98".to_owned(),
+            "東京 Étoile".to_owned(),
+            "ΟΣ".to_owned(),
+        ];
+        let nodes = BTreeMap::new();
+        for (query, index) in [("hn98", 0), ("Éi", 1), ("東京", 1), ("ος", 2)] {
+            assert_eq!(
+                filter_group_members(&members, &nodes, query),
+                vec![&members[index]]
+            );
+        }
+        assert!(filter_group_members(&members, &nodes, "HNN").is_empty());
     }
 
     #[test]
