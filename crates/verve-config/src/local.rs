@@ -255,6 +255,8 @@ pub struct LocalMachineConfig {
     pub window_height: Option<u32>,
     /// Machine-local Material 3 UI density (`"compact"`, `"standard"`, or `"comfortable"`).
     pub ui_density: String,
+    /// Request high contrast even when the system uses normal contrast.
+    pub high_contrast: bool,
     /// Optional preferred shell for copying terminal proxy environment commands (`"powershell"`,
     /// `"bash"`, `"zsh"`, `"fish"`, `"nushell"`, or `"cmd"`). `None` uses the platform default.
     pub terminal_shell: Option<String>,
@@ -276,6 +278,7 @@ impl Default for LocalMachineConfig {
             window_width: None,
             window_height: None,
             ui_density: DEFAULT_UI_DENSITY.into(),
+            high_contrast: false,
             terminal_shell: None,
         }
     }

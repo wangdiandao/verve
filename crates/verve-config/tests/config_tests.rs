@@ -325,6 +325,7 @@ fn syncable_and_local_configs_round_trip() {
         window_width: Some(1280),
         window_height: Some(800),
         ui_density: "compact".into(),
+        high_contrast: true,
         terminal_shell: Some("zsh".into()),
     };
 

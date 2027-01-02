@@ -295,6 +295,14 @@ pub(crate) fn build_theme_from_settings(
     build_theme_from_settings_with_contrast(settings, appearance, ContrastLevel::Standard)
 }
 
+pub(crate) fn effective_contrast(settings: &SettingsSlice, system: ContrastLevel) -> ContrastLevel {
+    if settings.local.high_contrast {
+        ContrastLevel::High
+    } else {
+        system
+    }
+}
+
 /// Builds the active [`MaterialTheme`] from `settings`, the host window `appearance`,
 /// and the resolved accessibility [`ContrastLevel`].
 pub(crate) fn build_theme_from_settings_with_contrast(
@@ -313,7 +321,7 @@ pub(crate) fn build_theme_from_settings_with_contrast(
             .or(Some(DEFAULT_SEED_ARGB)),
         is_dark_window_appearance(appearance),
         density,
-        contrast,
+        effective_contrast(settings, contrast),
     )
 }
 
@@ -2836,6 +2844,10 @@ mod tests {
             WindowAppearance::Light,
             ContrastLevel::High,
         );
+        settings.local.high_contrast = true;
+        let local = build_theme_from_settings(&settings, WindowAppearance::Light);
+        let primary = gpui_material::theme::ColorRole::Primary;
+        assert_eq!(high.colors.color(primary), local.colors.color(primary));
         assert_ne!(
             standard
                 .colors

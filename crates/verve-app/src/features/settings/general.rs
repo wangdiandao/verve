@@ -454,7 +454,8 @@ impl SettingsView {
             .or(Some(DEFAULT_SEED_ARGB));
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = is_dark_window_appearance(window.appearance());
-        let contrast = gpui_material::current_contrast(cx);
+        let contrast =
+            crate::shell::effective_contrast(&settings, gpui_material::current_contrast(cx));
         apply_theme(
             build_material_theme_with_options(mode, active_seed, system_dark, density, contrast),
             cx,
@@ -472,7 +473,8 @@ impl SettingsView {
             .theme_seed_color
             .or(Some(DEFAULT_SEED_ARGB));
         let system_dark = is_dark_window_appearance(window.appearance());
-        let contrast = gpui_material::current_contrast(cx);
+        let contrast =
+            crate::shell::effective_contrast(&settings, gpui_material::current_contrast(cx));
         apply_theme(
             build_material_theme_with_options(mode, active_seed, system_dark, density, contrast),
             cx,
@@ -499,7 +501,8 @@ impl SettingsView {
             AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = is_dark_window_appearance(window.appearance());
-        let contrast = gpui_material::current_contrast(cx);
+        let contrast =
+            crate::shell::effective_contrast(&settings, gpui_material::current_contrast(cx));
         let effective_seed = seed_argb.unwrap_or(DEFAULT_SEED_ARGB);
 
         apply_theme(
@@ -939,7 +942,12 @@ impl SettingsView {
                 .items_start()
                 .justify_between()
                 .gap(px(12.0))
-                .child(div().flex_1().min_w(px(260.0)).child(color_picker))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(260.0))
+                        .child(self.target(super::Field::Accent, color_picker)),
+                )
                 .child(div().flex_none().pt(px(4.0)).child(reset_seed_btn)),
             &tokens,
         );
@@ -976,6 +984,45 @@ impl SettingsView {
             }
         });
 
+        let commands = self.commands.clone();
+        let contrast = ModeButtonGroup::new(
+            "settings-contrast",
+            rust_i18n::t!("settings.appearance.contrast").into_owned(),
+            [
+                ModeOption::new(
+                    "system",
+                    rust_i18n::t!("settings.theme.system").into_owned(),
+                ),
+                ModeOption::new(
+                    "high",
+                    rust_i18n::t!("settings.appearance.high").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
+        .selected(if settings.local.high_contrast {
+            "high"
+        } else {
+            "system"
+        })
+        .on_change(move |selected, _, _| commands.set_high_contrast(selected.as_ref() == "high"));
+
+        let commands = self.commands.clone();
+        let reset = Button::text(
+            "settings-reset-appearance",
+            rust_i18n::t!("settings.appearance.reset").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .disabled(
+            !settings.local.high_contrast
+                && current_density == UiDensity::Standard
+                && settings.syncable.theme_mode == "system"
+                && settings.syncable.theme_seed_color.is_none(),
+        )
+        .on_activate(move |_, _| commands.reset_appearance());
+
         let section = ListSection::segmented("settings-appearance-list")
             .item(setting_control_item(
                 "settings-theme-mode-row",
@@ -989,11 +1036,17 @@ impl SettingsView {
                 self.target(super::Field::Density, density_selector),
                 &tokens,
             ))
+            .item(setting_control_item(
+                "settings-contrast-row",
+                rust_i18n::t!("settings.appearance.contrast").into_owned(),
+                self.target(super::Field::Contrast, contrast),
+                &tokens,
+            ))
             .item(accent_row);
 
         editorial_list_section(
             rust_i18n::t!("settings.appearance.title").into_owned(),
-            None,
+            Some(self.target(super::Field::ResetAppearance, reset)),
             section,
         )
         .into_any_element()

@@ -652,6 +652,23 @@ impl CommandDispatcher {
         });
     }
 
+    /// Follow system contrast or force high contrast.
+    pub fn set_high_contrast(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_high_contrast", async move {
+            bus.set_high_contrast(enabled).await
+        });
+    }
+
+    /// Restore the default theme, accent, density and contrast.
+    pub fn reset_appearance(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit(
+            "reset_appearance",
+            async move { bus.reset_appearance().await },
+        );
+    }
+
     /// Validates and persists machine-local UI density (`"compact"`, `"standard"`, or
     /// `"comfortable"`) in `local.toml`.
     pub fn set_ui_density(&self, density: impl Into<String>) {

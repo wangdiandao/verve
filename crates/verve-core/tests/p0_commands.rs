@@ -963,6 +963,49 @@ async fn set_ui_density_persists_in_local_toml_and_validates() {
         .load_local()
         .expect("load local.toml");
     assert_eq!(reloaded.ui_density, "compact");
+    assert!(!reloaded.high_contrast);
+    handle.bus().set_high_contrast(true).await.unwrap();
+    assert!(
+        ConfigManager::open(dir.path())
+            .unwrap()
+            .load_local()
+            .unwrap()
+            .high_contrast
+    );
+    handle.bus().set_theme_mode("dark").await.unwrap();
+    handle
+        .bus()
+        .set_theme_seed_color(Some(0xff123456))
+        .await
+        .unwrap();
+    let before = handle.snapshot().settings.clone();
+    // Force the second file write to fail after local.toml has been saved.
+    let settings = dir.path().join("settings.toml");
+    let original = dir.path().join("held.toml");
+    std::fs::rename(&settings, &original).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert!(handle.bus().reset_appearance().await.is_err());
+    assert_eq!(handle.snapshot().settings.local, before.local);
+    assert_eq!(handle.snapshot().settings.syncable.theme_mode, "dark");
+    let restored = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_local()
+        .unwrap();
+    assert!(restored.high_contrast);
+    assert_eq!(restored.ui_density, "compact");
+    std::fs::remove_dir(&settings).unwrap();
+    std::fs::rename(original, settings).unwrap();
+    handle.bus().reset_appearance().await.unwrap();
+    let after = handle.snapshot().settings.clone();
+    assert!(!after.local.high_contrast);
+    assert_eq!(after.local.ui_density, "standard");
+    assert_eq!(after.syncable.theme_mode, "system");
+    assert_eq!(after.syncable.theme_seed_color, None);
+    assert_eq!(before.syncable.locale, after.syncable.locale);
+    assert_eq!(before.syncable.hotkeys, after.syncable.hotkeys);
+    let disk = ConfigManager::open(dir.path()).unwrap();
+    assert!(!disk.load_local().unwrap().high_contrast);
+    assert_eq!(disk.load_syncable().unwrap().theme_mode, "system");
 
     handle
         .bus()

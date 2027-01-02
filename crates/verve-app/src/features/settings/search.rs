@@ -98,6 +98,9 @@ fields! {
     ControllerSecret, Kernel, "settings.external_controller.secret_label", ["api", "secret"];
     Cors, Kernel, "settings.external_controller.cors_origins_label", ["cors", "跨域"];
     Theme, General, "settings.appearance.theme_mode", ["深色", "light", "dark"];
+    Accent, General, "settings.accent.label", ["强调色","配色","accent","hex"];
+    ResetAppearance, General, "settings.appearance.reset", ["重置外观", "reset appearance"];
+    Contrast, General, "settings.appearance.contrast", ["高对比度", "high contrast", "可读性", "readability"];
     Density, General, "settings.appearance.ui_density", ["紧凑", "compact"];
     Language, General, "settings.general.language", ["locale", "中文", "english"];
     Backup, Maintenance, "settings.maintenance.local_backup.title", ["备份", "restore", "还原"];

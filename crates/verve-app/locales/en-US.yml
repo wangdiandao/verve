@@ -1015,6 +1015,9 @@ settings:
   appearance:
     title: "Appearance & Theme"
     theme_mode: "Theme Mode"
+    contrast: "Contrast"
+    high: "High contrast"
+    reset: "Reset appearance"
     ui_density: "Interface Density"
   density:
     compact: "Compact"

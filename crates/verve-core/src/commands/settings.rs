@@ -25,6 +25,18 @@ pub enum SettingsCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Override normal system contrast on this machine.
+    SetHighContrast {
+        /// Whether to request high contrast.
+        enabled: bool,
+        /// Command result.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Restore just the four visual preferences.
+    ResetAppearance {
+        /// Command result.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Validates and persists machine-local UI `ui_density` (`"compact"`, `"standard"`, or
     /// `"comfortable"`) in `local.toml`.
     SetUiDensity {
@@ -150,6 +162,25 @@ impl CommandBus {
                 seed_argb,
                 reply: Some(reply),
             })
+        })
+        .await
+    }
+
+    /// Request higher contrast locally, or follow the OS.
+    pub async fn set_high_contrast(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetHighContrast {
+                enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Reset theme, accent, density and contrast.
+    pub async fn reset_appearance(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::ResetAppearance { reply: Some(reply) })
         })
         .await
     }

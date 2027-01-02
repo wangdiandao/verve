@@ -97,6 +97,7 @@ Choose **Export override draft** to save a new file including unsaved changes. R
 - **Network & Takeover**: mixed port, LAN access, IPv6, system proxy bypass list, TUN options and the privileged service.
 - **Kernel & Overrides**: the Mihomo binary, log level and delay tests, DNS, GeoData and the external controller.
 - **General & Appearance**: theme, language, **Auto Launch** at sign-in, **Silent Start** (start in the tray), global hotkeys.
+  Under **General & Appearance**, choose a theme, density, contrast and accent color. **High contrast** increases separation between text, controls and backgrounds. Density and contrast stay on this device. **Reset appearance** restores system theme and contrast, standard density and the default accent while keeping language and hotkeys.
 - **Data & Maintenance**: encrypted local backups, WebDAV sync, [migrating from other Clash/Mihomo clients](#migration), log retention, links to the data / logs / runtime folders, diagnostics export, update checks and resetting settings.
 
 ### Remote panels
