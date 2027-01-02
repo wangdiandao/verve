@@ -1,10 +1,12 @@
 //! Explicit, user-approved compatibility checks on a separate Mihomo process.
-use super::{Button, ControlSize, SettingsView, TonalPill, TonalPillTone};
+use crate::features::settings::SettingsView;
 use crate::shell::ConfirmDialogSpec;
 use gpui::{App, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_material::{Button, ControlSize};
 use rust_i18n::t;
 use std::path::PathBuf;
 use verve_core::kernel_compatibility::{Check, Report};
+use verve_ui_kit::{TonalPill, TonalPillTone};
 
 impl SettingsView {
     pub(super) fn kernel_candidate(&self, cx: &App) -> Option<PathBuf> {

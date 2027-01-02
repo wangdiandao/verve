@@ -1,6 +1,8 @@
 //! Local archive schedule within the encrypted backup sheet.
-use super::{LocalBackupSheet, editorial_secure_field, symbol_icon, validation_error_pill};
+use super::LocalBackupSheet;
 use crate::bridge::CommandDispatcher;
+use crate::features::settings::{editorial_secure_field, validation_error_pill};
+use crate::shell::nav::symbol_icon;
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
     WeakEntity, Window, div, px,

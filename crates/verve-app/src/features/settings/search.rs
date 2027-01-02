@@ -170,7 +170,7 @@ impl SettingsView {
                 }
             }
             Panel | Controller | CorsPrivate | ControllerAddress | ControllerSecret | Cors => {
-                self.kernel.external_controller_expanded = true;
+                self.set_external_controller_expanded(true, cx);
                 field
             }
             _ => field,

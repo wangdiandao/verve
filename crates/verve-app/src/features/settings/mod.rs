@@ -11,6 +11,7 @@ mod search;
 mod uwp;
 pub(crate) use search::{Field, SettingsTarget};
 mod dns_sheet;
+mod edits;
 mod general;
 mod kernel;
 mod maintenance;
@@ -503,32 +504,25 @@ impl SettingsView {
         self.maintenance.clear_dirty();
     }
 
+    const fn active_draft_status(&self) -> edits::DraftStatus {
+        match self.active_category {
+            SettingsCategory::Network => self.network.draft_status(),
+            SettingsCategory::Kernel => self.kernel.draft_status(),
+            SettingsCategory::General => self.general.draft_status(),
+            SettingsCategory::Maintenance => self.maintenance.draft_status(),
+        }
+    }
+
     /// Returns `true` when the currently active Settings category has unsaved form changes.
     #[must_use]
     pub const fn has_active_dirty_changes(&self) -> bool {
-        match self.active_category {
-            SettingsCategory::Network => self.network.dirty.any(),
-            SettingsCategory::Kernel => self.kernel.dirty.any(),
-            SettingsCategory::General => self.general.dirty.any(),
-            SettingsCategory::Maintenance => self.maintenance.dirty.any_webdav(),
-        }
+        self.active_draft_status().dirty
     }
 
     /// Returns `true` while a dirty-bar save operation is in flight for the active category.
     #[must_use]
     pub const fn is_active_category_saving(&self) -> bool {
-        match self.active_category {
-            SettingsCategory::Network => self.network.network_saving || self.network.tun_saving,
-            SettingsCategory::Kernel => {
-                self.kernel.binary_path_saving
-                    || self.kernel.checking
-                    || self.kernel.kernel_saving
-                    || self.kernel.dns_saving
-                    || self.kernel.ext_ctrl_saving
-            }
-            SettingsCategory::General => self.general.hotkeys_saving,
-            SettingsCategory::Maintenance => self.maintenance.webdav_saving,
-        }
+        self.active_draft_status().saving
     }
 
     /// Discards unsaved form drafts in the currently active category and re-syncs inputs from store.
@@ -552,7 +546,7 @@ impl SettingsView {
             SettingsCategory::Kernel => self.save_dirty_kernel_forms(window, cx),
             SettingsCategory::General => self.save_dirty_general_forms(window, cx),
             SettingsCategory::Maintenance => {
-                if self.maintenance.dirty.any_webdav() {
+                if self.is_webdav_dirty() {
                     self.save_webdav_form(window, cx)
                 } else {
                     true

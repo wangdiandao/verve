@@ -1,5 +1,8 @@
 //! Explicit browser handoff. The remote page receives no controller credentials.
-use super::{SettingsView, format_list_entries, parse_list_entries};
+use crate::features::settings::{
+    SettingsView,
+    validators::{format_list_entries, parse_list_entries},
+};
 use crate::{
     bridge::{CommandDispatcher, UiStore},
     shell::{ConfirmDialogSpec, ShellHandle, SideSheetSpec, os_open},
