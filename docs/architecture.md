@@ -223,6 +223,8 @@ crates/verve-app/src/
 
 ### 5.1 Single-writer state & dual-domain persistence (`verve-core` & `verve-config`)
 
+Kernel startup, network settings and client imports share TCP bind checks in `coordinator/ports.rs`. The probes bind without listening. Service-mode retry policy and IPv6 handling live alongside the probes.
+
 **Windows lifecycle**. The power monitor records suspend state before notifying listeners. The coordinator checks it when queuing and dispatching network events so late suspend notifications cannot cancel wake recovery. The installer’s headless recovery tool holds the application instance lock and reuses `SystemProxyManager` with the current user’s default takeover marker to apply the same per-connection ownership checks as startup recovery.
 
 - **Single-writer CQRS (`AppCoordinator`)**: Organized into domain modules under `verve-core/src/coordinator/{mod,builder,lifecycle,recovery,apply,geodata,profiles,overrides,proxies,network,maintenance,hotkeys,client_import}.rs` and `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`. All writes from UI, tray, hotkeys, schedulers, and OS events enter a bounded `mpsc` queue as `AppCommand`. Config compilation, transactional kernel reload (with `StageRuntime` staging in Service Mode and `last_known_good.yaml` rollback), and network takeover execute serially; slow I/O tasks (subscription fetch with local-proxy retry, batch latency tests, WebDAV sync, service install/uninstall, and update checks) spawn concurrently under `CancellationToken` off the coordinator loop and merge results back via internal completion events.

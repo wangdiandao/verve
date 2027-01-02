@@ -12,7 +12,7 @@ use crate::client_import::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientNetworkPlan,
     ClientPreferencesPlan, ImportClient, MISSING_REMOTE_PLACEHOLDER_YAML, read_client_import_plan,
 };
-use crate::coordinator::lifecycle::probe_tcp_port_bindable;
+use crate::coordinator::ports::probe_tcp_port_bindable;
 use crate::coordinator::{AppCoordinator, now_unix_secs};
 use crate::error::CoreError;
 use crate::subscription::generate_profile_id;

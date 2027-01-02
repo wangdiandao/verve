@@ -222,6 +222,8 @@ crates/verve-app/src/
 
 ### 5.1 状态管理、并发与双域持久化 (`verve-core` & `verve-config`)
 
+内核启动、网络设置与客户端导入共用 `coordinator/ports.rs` 中的 TCP 端口检查。探测只绑定端口，不启动监听。服务模式重试策略和 IPv6 处理也由该模块维护。
+
 **Windows 生命周期**。电源监视器在通知前记录当前休眠状态，协调器在网络事件入队与执行时检查该状态，避免延迟送达的休眠通知压掉唤醒恢复。安装包内置的无头恢复工具在持有应用单实例锁时复用 `SystemProxyManager`，使用当前用户默认数据目录中的接管标记逐连接还原局域网与 VPN，继承启动自愈的归属判断。
 
 - **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,recovery,apply,geodata,profiles,overrides,proxies,network,maintenance,hotkeys,client_import}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（服务模式下先经 `StageRuntime` 暂存，失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（带本地代理重试的订阅下载、节点批量测速、WebDAV 传输、特权服务安装/卸载、更新检测）在 `CancellationToken` 约束下脱离主循环并发派生，结果通过内部完成事件回流合并。
