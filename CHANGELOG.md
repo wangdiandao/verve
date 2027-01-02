@@ -28,6 +28,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.
 
+- Reduce memory and CPU use for active connection statistics and avoid redundant empty table updates.
+
 - Check Mihomo compatibility with an isolated configuration and live controller requests before applying a custom binary.
 
 - Open trusted remote panels from controller settings, stage exact CORS origins and copy connection details separately.
