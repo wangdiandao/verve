@@ -54,6 +54,10 @@ Testing guidelines:
 - Use fake/in-memory implementations of `ProxyKernel`, `ScriptEngine`, and `BackupBackend` to test failure recovery, cancellation, and rollback deterministically.
 - Keep tests high-signal and clean up obsolete fixtures whenever behavior changes.
 
+### Large proxy groups
+
+Measure a 10,000-node proxy group in a GPUI test window with `$env:VERVE_PROXY_SAMPLES=100; cargo test --locked -p verve-app --test proxies_feature proxies_large_group -- --nocapture`. The offline fixture measures search changes, latency ordering and an unchanged redraw separately from the view operation through completion of `window.draw`. Timings exclude OS input delivery and display presentation. Compare medians and p95 with the same Cargo profile and load.
+
 ### Windows client resource baselines
 
 Run the release builds of Verve, FlClash, Clash Verge Rev, and Clash Party individually on the same machine with the same local profiles and actions. Record the hardware, power mode, kernel version, and enabled features. Measure an open window, an idle tray, and history enabled separately, with the same warm-up period. Find the desktop root and any separate service PID in the Details tab of Task Manager. Substitute the values for the current run in PowerShell 7.
@@ -66,8 +70,6 @@ Run the release builds of Verve, FlClash, Clash Verge Rev, and Clash Party indiv
 Omit `-ServiceId` when there is no separate service. The script only reads Windows process counters. It samples once per second for 30 intervals by default. Adjust the period with `-IntervalMs`. Each interval reports the client and service trees separately. An explicit service subtree counts only toward the service. Sum rows with the same `Sample` to obtain the combined footprint. Summed working sets may double-count shared pages. CPU percent is normalized to the machine's logical processor count and actual elapsed time. When membership changes, memory and handle snapshots remain available, CPU is blank, and `MembershipChanged` is set to avoid counting lifetime CPU as an interval delta. Processes that start and exit between samples are invisible. A root exit or root PID reuse aborts the run.
 
 `ElapsedMs` measures time since the first snapshot. Time operations separately from the action to a predefined endpoint such as an interactive window, a ready kernel, or a successful request. Report valid sample counts, median and p95 per scenario, separating cold and warm runs.
-
-Measure a 10,000-node proxy group in a GPUI test window with `$env:VERVE_PROXY_SAMPLES=100; cargo test --locked -p verve-app --test proxies_feature proxies_large_group -- --nocapture`. The offline fixture measures search changes, latency ordering and an unchanged redraw separately from the view operation through completion of `window.draw`. Timings exclude OS input delivery and display presentation. Compare medians and p95 with the same Cargo profile and load.
 
 <a id="upstream-contributions"></a>
 
