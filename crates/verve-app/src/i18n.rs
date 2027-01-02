@@ -26,11 +26,14 @@ pub enum AppLocale {
 impl AppLocale {
     /// Parses a persisted configuration locale string (case-insensitive).
     pub fn from_config_str(value: &str) -> Option<Self> {
-        let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
-        match normalized.as_str() {
-            "zh" | "zh-cn" => Some(Self::ZhCn),
-            "en" | "en-us" => Some(Self::EnUs),
-            _ => None,
+        let value = value.trim();
+        let matches = |tags: [&str; 3]| tags.iter().any(|tag| value.eq_ignore_ascii_case(tag));
+        if matches(["zh-CN", "zh", "zh_CN"]) {
+            Some(Self::ZhCn)
+        } else if matches(["en-US", "en", "en_US"]) {
+            Some(Self::EnUs)
+        } else {
+            None
         }
     }
 

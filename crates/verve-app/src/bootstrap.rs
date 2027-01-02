@@ -279,10 +279,13 @@ pub fn run_desktop_app() {
     // rendered in an opened window (or dismissed) so `silent_start` never silently eats a crash.
     let crash_notice = crate::crash::find_unreported_crash(&data_dir);
 
-    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // The GUI has its own executor. Keep the I/O pool small on many-core desktops.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        runtime.worker_threads(workers.min(4));
+    }
+    let tokio_rt = match runtime.enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
             report_fatal_startup_error(
@@ -350,22 +353,11 @@ pub fn run_desktop_app() {
                 cx.set_global(AppDataDir(app_data_dir));
                 cx.set_global(PendingCrashNotice(crash_notice));
                 let initial_settings = snapshots.snapshot().settings.clone();
-                let syncable = initial_settings.syncable.clone();
                 let requested_silent = (cli_silent || initial_settings.local.silent_start)
                     && initial_deep_link.is_none();
                 let initial_window_size = resolve_saved_window_size(&initial_settings.local);
-                crate::i18n::apply_locale(&syncable.locale);
-                init_ui_kit(
-                    build_theme_from_settings_with_contrast(
-                        &initial_settings,
-                        cx.window_appearance(),
-                        gpui_material::system_contrast(),
-                    ),
-                    cx,
-                );
-                crate::i18n::sync_material_strings(cx);
-                verve_editor::init(cx);
-                crate::i18n::sync_editor_labels(cx);
+                crate::i18n::apply_locale(&initial_settings.syncable.locale);
+                let ui_ready = std::cell::Cell::new(false);
 
                 let store = cx.new(|cx| {
                     UiStore::new(Arc::clone(&snapshots), telemetry, tokio_handle.clone(), cx)
@@ -391,15 +383,26 @@ pub fn run_desktop_app() {
                     // Re-sync against the current OS appearance and high-contrast preference when
                     // opening or reopening a window (e.g. after silent start or while hidden in tray).
                     let current_settings = open_store.read(cx).settings().clone();
-                    let contrast = gpui_material::sync_system_contrast(cx);
-                    apply_theme(
-                        build_theme_from_settings_with_contrast(
-                            &current_settings,
-                            cx.window_appearance(),
-                            contrast,
-                        ),
-                        cx,
+                    let initialized = ui_ready.get();
+                    let contrast = if initialized {
+                        gpui_material::sync_system_contrast(cx)
+                    } else {
+                        gpui_material::system_contrast()
+                    };
+                    let theme = build_theme_from_settings_with_contrast(
+                        &current_settings,
+                        cx.window_appearance(),
+                        contrast,
                     );
+                    if initialized {
+                        apply_theme(theme, cx);
+                    } else {
+                        init_ui_kit(theme, cx);
+                        verve_editor::init(cx);
+                        ui_ready.set(true);
+                    }
+                    crate::i18n::sync_material_strings(cx);
+                    crate::i18n::sync_editor_labels(cx);
                     let remembered = cx
                         .try_global::<crate::shell::window::LastWindowSize>()
                         .and_then(|g| g.0)

@@ -40,6 +40,49 @@ pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Task<gpui::Result<AnyWindow
 /// Callback invoked when the user triggers Quit from the system tray.
 pub type QuitCallback = Rc<dyn Fn(&mut App)>;
 
+/// Only these inputs affect dynamic items. Never retain a previous topology.
+struct MenuInputs {
+    profiles: verve_core::Revision,
+    proxies: verve_core::Revision,
+    active: Option<String>,
+    mode: ProxyMode,
+    running: bool,
+    locale: crate::i18n::AppLocale,
+}
+
+impl MenuInputs {
+    fn new(
+        runtime: &RuntimeSlice,
+        profiles: &ProfilesSlice,
+        proxies: &ProxiesSlice,
+        locale: crate::i18n::AppLocale,
+    ) -> Self {
+        Self {
+            profiles: profiles.revision,
+            proxies: proxies.revision,
+            active: runtime.active_profile_id.clone(),
+            mode: runtime.proxy_mode,
+            running: runtime.kernel_running,
+            locale,
+        }
+    }
+
+    fn matches(
+        &self,
+        runtime: &RuntimeSlice,
+        profiles: &ProfilesSlice,
+        proxies: &ProxiesSlice,
+        locale: crate::i18n::AppLocale,
+    ) -> bool {
+        self.profiles == profiles.revision
+            && self.proxies == proxies.revision
+            && self.active == runtime.active_profile_id
+            && self.mode == runtime.proxy_mode
+            && self.running == runtime.kernel_running
+            && self.locale == locale
+    }
+}
+
 /// Application-level tray controller managing menu state, dynamic submenus, window visibility,
 /// and tray actions.
 ///
@@ -48,6 +91,7 @@ pub type QuitCallback = Rc<dyn Fn(&mut App)>;
 pub struct TrayController {
     backend: Box<dyn TrayBackend>,
     state: TrayMenuState,
+    menu_inputs: MenuInputs,
     dynamic_menu: TrayDynamicMenu,
     pending_dynamic_menu: Option<TrayDynamicMenu>,
     last_dynamic_push: Instant,
@@ -106,13 +150,13 @@ impl TrayController {
         on_quit: Option<QuitCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_state, initial_dynamic, initial_kernel_running, initial_delay_testing) = {
+        let (initial_state, initial_dynamic, menu_inputs, initial_delay_testing) = {
             let store_ref = store.read(cx);
             let runtime = store_ref.runtime();
             let settings = store_ref.settings();
             let proxies = store_ref.proxies();
             let locale = settings.syncable.locale.as_str();
-            crate::i18n::apply_locale(locale);
+            let language = crate::i18n::apply_locale(locale);
             let state = TrayMenuState {
                 window_visible: false,
                 active_page: None,
@@ -126,7 +170,7 @@ impl TrayController {
             (
                 state,
                 dynamic,
-                runtime.kernel_running,
+                MenuInputs::new(runtime, store_ref.profiles(), proxies, language),
                 !proxies.delay_testing.is_empty(),
             )
         };
@@ -191,6 +235,7 @@ impl TrayController {
         let mut controller = Self {
             backend,
             state: initial_state,
+            menu_inputs,
             dynamic_menu: initial_dynamic,
             pending_dynamic_menu: None,
             last_dynamic_push: Instant::now(),
@@ -214,7 +259,7 @@ impl TrayController {
         };
         controller.push_tray_state();
         controller.push_dynamic_menu();
-        controller.sync_traffic_lease(initial_kernel_running, cx);
+        controller.sync_traffic_lease(controller.menu_inputs.running, cx);
         controller
     }
 
@@ -262,8 +307,7 @@ impl TrayController {
         {
             return;
         }
-        let locale = store.settings().syncable.locale.clone();
-        let detail = speed_tooltip_line(store.telemetry(), &locale);
+        let detail = speed_tooltip_line(store.telemetry(), &store.settings().syncable.locale);
         self.last_tooltip_update = Some(Instant::now());
         self.set_tooltip_detail(detail);
     }
@@ -708,40 +752,49 @@ impl TrayController {
     }
 
     fn sync_from_store(&mut self, cx: &mut Context<Self>) {
-        // Borrow store slices without cloning full `ProfilesSlice`/`ProxiesSlice` (which may hold
-        // thousands of nodes) on every snapshot tick.
-        let (next_state, next_dynamic, kernel_running, is_delay_testing) = {
-            let store_ref = self.store.read(cx);
-            let runtime = store_ref.runtime();
-            let settings = store_ref.settings();
-            let proxies = store_ref.proxies();
-            let locale = settings.syncable.locale.as_str();
+        let store = self.store.read(cx);
+        let runtime = store.runtime();
+        let settings = store.settings();
+        let proxies = store.proxies();
+        let profiles = store.profiles();
+        let locale = settings.syncable.locale.as_str();
+        let language = crate::i18n::AppLocale::from_config_str(locale).unwrap_or_default();
+        let error = kernel_error(runtime, settings.local.service_mode_enabled);
+        let state_changed = self.menu_inputs.locale != language
+            || self.menu_inputs.mode != runtime.proxy_mode
+            || self.state.system_proxy_enabled != runtime.system_proxy_enabled
+            || self.state.tun_enabled != runtime.tun_enabled
+            || self.state.kernel_error != error;
+        if self.menu_inputs.locale != language {
             crate::i18n::apply_locale(locale);
-            let next_state = TrayMenuState {
-                window_visible: self.state.window_visible,
-                active_page: self.state.active_page.clone(),
-                proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
-                system_proxy_enabled: runtime.system_proxy_enabled,
-                tun_enabled: runtime.tun_enabled,
-                kernel_error: kernel_error(runtime, settings.local.service_mode_enabled),
-                labels: tray_labels_for_locale(locale),
-            };
-            let next_dynamic = build_dynamic_menu(runtime, store_ref.profiles(), proxies, locale);
-            (
-                next_state,
-                next_dynamic,
-                runtime.kernel_running,
-                !proxies.delay_testing.is_empty(),
-            )
-        };
-
-        self.sync_traffic_lease(kernel_running, cx);
-
-        let state_changed = next_state != self.state;
-        if state_changed {
-            self.state = next_state;
-            self.push_tray_state();
+            self.state.labels = tray_labels_for_locale(locale);
         }
+        if state_changed {
+            self.state.proxy_mode = proxy_mode_str(runtime.proxy_mode).to_owned();
+            self.state.system_proxy_enabled = runtime.system_proxy_enabled;
+            self.state.tun_enabled = runtime.tun_enabled;
+            self.state.kernel_error = error;
+        }
+        let next = if self
+            .menu_inputs
+            .matches(runtime, profiles, proxies, language)
+        {
+            None
+        } else {
+            self.menu_inputs = MenuInputs::new(runtime, profiles, proxies, language);
+            Some((
+                build_dynamic_menu(runtime, profiles, proxies, locale),
+                !proxies.delay_testing.is_empty(),
+            ))
+        };
+        if state_changed {
+            self.push_tray_state();
+            cx.notify();
+        }
+        let Some((next_dynamic, is_delay_testing)) = next else {
+            return;
+        };
+        self.sync_traffic_lease(self.menu_inputs.running, cx);
 
         let delay_test_just_finished = self.was_delay_testing && !is_delay_testing;
         self.was_delay_testing = is_delay_testing;
@@ -770,7 +823,7 @@ impl TrayController {
             self.schedule_trailing_dynamic_flush(cx);
         }
 
-        if state_changed || dynamic_pushed {
+        if !state_changed && dynamic_pushed {
             cx.notify();
         }
     }
@@ -1133,6 +1186,42 @@ mod tests {
             });
         }
         proxies
+    }
+
+    #[test]
+    fn menu_inputs_track_only_dynamic_changes() {
+        use crate::i18n::AppLocale::{EnUs, ZhCn};
+        let mut profiles = make_profiles(3, 1);
+        let mut proxies = make_proxies(2, 5, 1);
+        let mut runtime = RuntimeSlice {
+            proxy_mode: ProxyMode::Rule,
+            ..Default::default()
+        };
+        let key = MenuInputs::new(&runtime, &profiles, &proxies, EnUs);
+        let original = build_dynamic_menu(&runtime, &profiles, &proxies, "en-US");
+        runtime.revision += 1;
+        runtime.system_proxy_enabled = !runtime.system_proxy_enabled;
+        runtime.tun_enabled = !runtime.tun_enabled;
+        assert!(key.matches(&runtime, &profiles, &proxies, EnUs));
+        assert_eq!(
+            original,
+            build_dynamic_menu(&runtime, &profiles, &proxies, "en-US")
+        );
+        assert!(!key.matches(&runtime, &profiles, &proxies, ZhCn));
+        runtime.active_profile_id = Some("p-2".into());
+        assert!(!key.matches(&runtime, &profiles, &proxies, EnUs));
+        runtime.active_profile_id = None;
+        runtime.kernel_running = !runtime.kernel_running;
+        assert!(!key.matches(&runtime, &profiles, &proxies, EnUs));
+        runtime.kernel_running = !runtime.kernel_running;
+        runtime.proxy_mode = ProxyMode::Global;
+        assert!(!key.matches(&runtime, &profiles, &proxies, EnUs));
+        runtime.proxy_mode = ProxyMode::Rule;
+        profiles.revision += 1;
+        assert!(!key.matches(&runtime, &profiles, &proxies, EnUs));
+        profiles.revision -= 1;
+        proxies.revision += 1;
+        assert!(!key.matches(&runtime, &profiles, &proxies, EnUs));
     }
 
     #[test]

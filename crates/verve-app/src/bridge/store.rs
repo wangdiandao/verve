@@ -43,11 +43,19 @@ impl UiStore {
         tokio: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial = snapshots.snapshot();
+        // Register first so a commit during initialization cannot be lost.
         let mut dirty_rx = snapshots.subscribe();
+        let initial = snapshots.snapshot();
 
         let watcher = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(_) | Err(RecvError::Lagged(_)) = dirty_rx.recv().await {
+                // Each refresh reads every domain's latest revision. Bound draining so a
+                // continuous producer cannot hold the foreground executor indefinitely.
+                for _ in 0..63 {
+                    if dirty_rx.try_recv().is_err() {
+                        break;
+                    }
+                }
                 if this
                     .update(cx, |store, cx| store.sync_from_snapshot(cx))
                     .is_err()
