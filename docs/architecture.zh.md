@@ -266,6 +266,7 @@ flowchart LR
 
 - **覆写顺序（对齐 Clash Verge Rev）**：全局 Merge → 全局 Script → 订阅 Merge → 订阅 Script，与 Clash Verge Rev `clash-verge-config-render` 的顺序一致（`render()` 先处理 `(global_merge, global_script)`，再处理 `(merge_item, script_item)`）。Verve `0.1.0` 及更早版本先执行订阅覆写；现在订阅覆写能看到（并调整）全局覆写的结果，两者都 prepend 规则时订阅的规则排在最前。升级后请检查修改相同键的覆写。
 - **失败的覆写被跳过而不是中止编译**：覆写阶段（`CompilerStage::is_override`）出错时，`CompilerPipeline::compile_report` 把文档恢复到该覆写执行前的状态，将诊断记入 `CompileReport::skipped` 并输出一条 error 级 `StageLog`，然后继续执行，订阅仍以其余覆写启动。订阅本身解析失败与运行时注入错误仍是致命错误；`compile_to_yaml` 保持严格模式。在覆写编辑器中，正在保存、校验或启用的那个覆写失败时仍按错误处理（保留正在运行的配置），其他被跳过的覆写作为 `OverrideCompileReport::warnings` 返回。后台编译会把被跳过的覆写发布到 `ProfilesSlice::last_compile_skipped`（订阅页显示警告横幅）。
+- 严格编译在覆写失败时终止，无需回滚副本。报告模式默认在覆写前保存快照。仅在失败时保证文档未变的阶段可通过 `needs_rollback_snapshot` 省去快照，例如空 Merge 和先校验结果再替换文档的脚本。
 - **对应用控制字段的修改会被忽略并结构化提示**：每个覆写阶段前后，管线精确读取 `RuntimeInjectionStage` 将覆盖的字段（`mixed-port` 及旧监听端口、`allow-lan`、`allow-lan` 关闭时的非回环 `bind-address`、`ipv6`、`unified-delay`、`tcp-concurrent`、`find-process-mode`、`mode`、`log-level`、`external-controller*`、`secret`、`profile.store-*`、`tun.enable`；TUN 开启时的 `tun.*`；`sniffer_mode` 为 `on` / `off` 时的 `sniffer.enable`［默认 `auto` 下不锁定，完全尊重订阅与覆写自定义 `sniffer` 块］；DNS 精简表单模式下仅保护表单实际写入的 `dns.*` 字段及 `dns.hosts` 中配置的特定 `hosts.<key>`，避免对深度合并保留的 `dns.prefer-h3`、`dns.cache-algorithm` 及其他 `hosts` 条目误报；DNS 原始 YAML 模式下保护除 `proxy-server-nameserver` / `nameserver-policy` 外的 `dns.*`，且仅当原始 YAML 包含顶层 `hosts:` 时保护 `hosts.*`；TUN 开启且未启用 DNS 覆写时保护 `dns.enable`、`dns.ipv6` 与非 `redir-host` 的 `dns.enhanced-mode`）。每处被忽略的改动既保留既有 `StageLog::warning` 日志，也输出结构化 `IgnoredFieldChange { stage, path, owner, attempted, effective, line }`（`AuthorityOwner` 区分 `network` / `kernel` / `dns` / `tun` / `external_controller` / `core_invariant`，并定位 YAML/JS 1-based 行号），经 `CompileReport`、`StageTrial`、`OverrideCompileReport` 与 `ProfilesSlice::ignored_changes` 透传至编辑器。默认 `sniffer_mode = "auto"` 仅在 Stage 6 前文档尚未定义 `sniffer` 映射时自动补齐安全默认嗅探块（含 `force-dns-mapping: true`、`parse-pure-ip: true`、HTTP/TLS/QUIC 规则与 `DEFAULT_SNIFFER_SKIP_DOMAINS`）。
 - 规范化阶段检查覆写后的静态节点中转链。若 `proxies[].dialer-proxy` 自引用或形成闭环，编译器报告闭环路径并在预检前终止提交，保留当前配置和上次可用备份。链路遇到策略组时停止静态追踪，组内选择由内核运行时决定。
 - **规范化（`NormalizeStage`）**：在运行时注入之后，使用三色 DFS 打破多跳 `proxy-groups` 循环引用，将 `type: hysteria` 节点上的旧式字符串 `alpn` 自动规范化为单元素数组（`[alpn]`），移除 `proxy-groups[].proxies` 中指向不存在的节点/代理组（或组自身）的成员以及 `use` 中指向不存在的 `proxy-providers` 的项，清理失效的 `dialer-proxy`/`sub-rules` 引用，校验 `RULE-SET` 对应的 `rule-providers`，为没有 `proxies`、`use` 和 `include-all*` 的代理组补上 `DIRECT`，删除策略指向不存在的节点或代理组的规则（并将 `MATCH,<缺失>` 改写为 `MATCH,DIRECT`），在 `allow-lan` 开启时把回环 `bind-address` 改为 `*`。每项修正都输出 warning 级 `StageLog`，脚本删除节点或旧订阅格式不再导致 `mihomo -t` 失败。
@@ -458,6 +459,7 @@ pub trait CompilerStage: Send + Sync {
     fn name(&self) -> &'static str;
     /// Merge / Script 阶段：失败时跳过，并检查被忽略的修改。
     fn is_override(&self) -> bool { false }
+    fn needs_rollback_snapshot(&self, _ctx: &CompileContext) -> bool { true }
     fn apply(&self, ctx: &CompileContext, doc: &mut serde_json::Value) -> Result<Vec<StageLog>, CompileDiagnostic>;
 }
 

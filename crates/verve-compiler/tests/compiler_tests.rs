@@ -2695,3 +2695,52 @@ fn bounded_chains_keep_user_global_and_reject_excess_routes() {
         .unwrap_err();
     assert!(err.message.contains("maximum"));
 }
+
+#[test]
+fn report_restores_custom_and_partially_applied_overrides() {
+    struct FailingOverride;
+    impl verve_compiler::CompilerStage for FailingOverride {
+        fn name(&self) -> &'static str {
+            "profile-script"
+        }
+
+        fn is_override(&self) -> bool {
+            true
+        }
+
+        fn apply(
+            &self,
+            _: &CompileContext,
+            doc: &mut Value,
+        ) -> Result<Vec<verve_compiler::StageLog>, CompileDiagnostic> {
+            doc["partial"] = json!(true);
+            Err(CompileDiagnostic {
+                stage: String::new(),
+                line: None,
+                column: None,
+                message: "custom override failed".into(),
+            })
+        }
+    }
+
+    let mut ctx = base_context();
+    ctx.global_merge_yaml = Some("partial: true\nappend-rules: ['MATCH,DIRECT']".into());
+    ctx.profile_merge_yaml = Some("applied: true".into());
+    let pipeline = CompilerPipeline::with_stages(vec![
+        Box::new(verve_compiler::GlobalMergeStage),
+        Box::new(FailingOverride),
+        Box::new(verve_compiler::ProfileMergeStage),
+    ]);
+    let raw = "rules: invalid-array";
+    assert_eq!(
+        pipeline.compile_to_yaml(raw, &ctx).unwrap_err().stage,
+        "global-merge"
+    );
+    let report = pipeline.compile_report(raw, &ctx);
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(report.skipped[0].stage, "global-merge");
+    assert_eq!(report.skipped[1].stage, "profile-script");
+    let doc: Value = serde_yaml_ng::from_str(&report.yaml.unwrap()).unwrap();
+    assert_eq!(doc, json!({"rules":"invalid-array","applied":true}));
+}

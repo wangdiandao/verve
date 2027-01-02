@@ -262,7 +262,9 @@ impl CompilerPipeline {
                 continue;
             }
 
-            let snapshot = state.doc.clone();
+            let snapshot = (on_override_failure == OverrideFailure::Skip
+                && stage.needs_rollback_snapshot(ctx))
+            .then(|| state.doc.clone());
             let before = protected.read(&state.doc);
             match stage.apply_with_logs(ctx, &mut state.doc, &mut state.logs) {
                 Ok(()) => {
@@ -283,7 +285,9 @@ impl CompilerPipeline {
                         state.diagnostics.push(diag);
                         break;
                     }
-                    state.doc = snapshot;
+                    if let Some(snapshot) = snapshot {
+                        state.doc = snapshot;
+                    }
                     state.logs.push(StageLog::error(
                         stage.name(),
                         format!("override skipped: {}", diag.message),
@@ -310,8 +314,7 @@ impl CompilerPipeline {
         Fut: Future<Output = Result<(), Vec<ConfigDiagnostic>>>,
     {
         let runtime_dir_owned = runtime_dir.to_path_buf();
-        let yaml_bytes = yaml.as_bytes().to_vec();
-        let temp_path = run_blocking_io("preflight", move || {
+        let (temp_path, yaml) = run_blocking_io("preflight", move || {
             std::fs::create_dir_all(&runtime_dir_owned).map_err(|err| CompileDiagnostic {
                 stage: "preflight".into(),
                 line: None,
@@ -329,7 +332,7 @@ impl CompilerPipeline {
                     }
                 })?;
             candidate
-                .write_all(&yaml_bytes)
+                .write_all(yaml.as_bytes())
                 .map_err(|err| CompileDiagnostic {
                     stage: "preflight".into(),
                     line: None,
@@ -348,7 +351,7 @@ impl CompilerPipeline {
 
             // Close the file handle before passing the path to an external preflight checker
             // (important on Windows), while preserving RAII auto-cleanup on Drop.
-            Ok(candidate.into_temp_path())
+            Ok((candidate.into_temp_path(), yaml))
         })
         .await?;
 

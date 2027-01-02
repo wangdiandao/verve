@@ -1,7 +1,7 @@
 //! Deterministic, offline profiles for compiler timings and desktop import comparisons.
 //! Run `cargo test -p verve-compiler --test golden measure_profiles -- --ignored --nocapture`.
 //! Set `VERVE_SAMPLE_COUNT` to change the number of timed runs per size.
-//! Set `VERVE_EXPORT_PROFILES` to a new directory to save the raw YAML inputs.
+//! Set `VERVE_EXPORT_PROFILES` to a new directory to save both inputs and rendered YAML.
 
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -105,7 +105,15 @@ fn measure_profiles() {
             check_output(&warmup, nodes);
             warmup.yaml
         };
+        if let Some(dir) = &export {
+            std::fs::write(dir.join(format!("compiled-{nodes}.yaml")), &expected).unwrap();
+        }
+        assert_eq!(
+            pipeline.compile_report(&raw, &ctx).yaml.as_ref(),
+            Some(&expected)
+        );
         let mut samples = Vec::new();
+        let mut reports = Vec::new();
         for _ in 0..count {
             let start = Instant::now();
             let output = pipeline.compile_to_yaml(&raw, &ctx).unwrap();
@@ -114,9 +122,17 @@ fn measure_profiles() {
                 output.yaml == expected,
                 "non-deterministic render for {nodes} nodes"
             );
+            drop(output);
+            let start = Instant::now();
+            let report = pipeline.compile_report(&raw, &ctx);
+            reports.push(start.elapsed().as_micros());
+            assert!(
+                report.yaml.as_ref() == Some(&expected),
+                "report mismatch for {nodes} nodes"
+            );
         }
         println!(
-            "nodes={nodes} rules={} bytes={} compile_us={samples:?}",
+            "nodes={nodes} rules={} bytes={} compile_us={samples:?} report_us={reports:?}",
             nodes * 10,
             raw.len()
         );
