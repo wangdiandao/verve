@@ -428,6 +428,8 @@ SQLite 扫描在缓存校验、去重后，用配置 ID 连接选择组引用。
 
 ## 6. 核心扩展契约
 
+桌面端应用自定义 Mihomo 前，由 `verve-core` 在独立临时目录中运行合成配置，使用随机本地控制端点和直接进程监督器。结果只对应当次路径和文件摘要，提交前重新校验。适配器的静态能力声明和单次实测结果分开，探测不写入用户配置，不启用 TUN、代理端口或特权服务。临时目录隔离配置，程序仍具有当前用户权限。
+
 ```rust
 // crates/verve-kernel: 内核协议抽象（首期实现: verve-kernel-mihomo；未来可扩展 sing-box 等）
 pub trait ProxyKernel: Send + Sync + 'static {

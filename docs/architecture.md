@@ -429,6 +429,8 @@ Manual activation takes priority on the current network. Leaving an automatic se
 
 ## 6. Core extension contracts
 
+Before applying a custom Mihomo executable, the desktop client asks `verve-core` to run a synthetic configuration in a temporary directory with a random local endpoint and direct process supervision. The report is bound to the tested path and file digest and is checked again before saving. Adapter capability declarations remain separate from measured results. The probe does not write user configuration or enable TUN, proxy listeners or privileged services. The temporary directory isolates configuration. The selected executable still runs with the user's permissions.
+
 ```rust
 // crates/verve-kernel: kernel protocol abstraction (initial impl: verve-kernel-mihomo)
 pub trait ProxyKernel: Send + Sync + 'static {

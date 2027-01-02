@@ -597,22 +597,29 @@ impl CommandDispatcher {
         self.update_sysproxy_policy(None, None, None, Some(enabled));
     }
 
-    /// Persists an explicit Mihomo kernel binary path override (`None` reverts to auto-discovery).
-    pub fn set_mihomo_binary_path(&self, path: Option<PathBuf>) {
+    /// Probe a trusted candidate on Tokio without changing the running kernel.
+    pub async fn check_mihomo(
+        &self,
+        path: PathBuf,
+    ) -> Result<verve_core::kernel_compatibility::Report, CoreError> {
         let bus = self.bus.clone();
-        self.spawn_unit("set_mihomo_binary_path", async move {
-            bus.set_mihomo_binary_path(path).await
-        });
+        self.call_on_tokio(async move { bus.check_mihomo(path).await })
+            .await
     }
 
-    /// Validates and persists an explicit Mihomo kernel binary path override on Tokio and awaits completion.
-    pub async fn request_set_mihomo_binary_path(
+    /// Apply the checked candidate or clear the override for automatic discovery.
+    pub async fn apply_mihomo(
         &self,
-        path: Option<PathBuf>,
+        report: Option<verve_core::kernel_compatibility::Report>,
     ) -> Result<(), CoreError> {
         let bus = self.bus.clone();
-        self.call_on_tokio(async move { bus.set_mihomo_binary_path(path).await })
-            .await
+        self.call_on_tokio(async move {
+            match report {
+                Some(report) => bus.apply_checked_mihomo(report).await,
+                None => bus.set_mihomo_binary_path(None).await,
+            }
+        })
+        .await
     }
 
     /// Validates and persists TUN parameters and device interface name.

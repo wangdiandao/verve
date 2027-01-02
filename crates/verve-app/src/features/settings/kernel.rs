@@ -2,9 +2,10 @@
 //! progressive-disclosure DNS override (collapsed when disabled), GeoData & runtime actions,
 //! and collapsed-by-default External TCP Controller.
 
+mod compatibility;
 mod panel;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -115,6 +116,8 @@ pub(super) struct KernelSectionState {
     inputs: Option<KernelInputs>,
     pub(super) dirty: KernelDirty,
     pub(super) binary_path_error: Option<String>,
+    compatibility: Option<verve_core::kernel_compatibility::Report>,
+    pub(super) checking: bool,
     pub(super) binary_path_saving: bool,
     pub(super) delay_url_error: Option<String>,
     pub(super) delay_timeout_error: Option<String>,
@@ -263,6 +266,7 @@ impl KernelSectionState {
                 cx.subscribe(&mihomo_binary_path, |this, _, ev: &TextFieldEvent, cx| {
                     if matches!(ev, TextFieldEvent::Change) {
                         this.kernel.dirty.mihomo_binary_path = true;
+                        this.kernel.compatibility = None;
                         this.kernel.binary_path_error = None;
                         cx.notify();
                     }
@@ -599,115 +603,20 @@ impl SettingsView {
         let value = value.into();
         field.update(cx, |state, cx| state.set_value(value, window, cx));
         self.kernel.dirty.mihomo_binary_path = true;
+        self.kernel.compatibility = None;
         self.kernel.binary_path_error = None;
         cx.notify();
     }
 
     /// Validates and persists the custom Mihomo binary path (`None` when empty -> auto-detect).
     pub fn apply_kernel_binary_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kernel.binary_path_saving {
-            return;
-        }
-        let settings = self.store.read(cx).settings().clone();
-        let field = self
-            .kernel
-            .ensure_inputs(&settings, window, cx)
-            .mihomo_binary_path
-            .clone();
-        let raw = field.read(cx).value();
-        let trimmed = raw.trim();
-        let target = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
-
-        self.kernel.binary_path_error = None;
-        self.kernel.binary_path_saving = true;
-        cx.notify();
-
-        let commands = self.commands.clone();
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                let res = commands.request_set_mihomo_binary_path(target).await;
-                let _ = cx.update(|window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.kernel.binary_path_saving = false;
-                        match res {
-                            Ok(()) => {
-                                this.kernel.binary_path_error = None;
-                                this.kernel.dirty.mihomo_binary_path = false;
-                                let saved = this
-                                    .store
-                                    .read(cx)
-                                    .settings()
-                                    .local
-                                    .mihomo_binary_path
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_default();
-                                if let Some(inputs) = this.kernel.inputs.as_ref() {
-                                    inputs
-                                        .mihomo_binary_path
-                                        .update(cx, |s, cx| s.set_value(saved, window, cx));
-                                }
-                                this.commands.notify_info(
-                                    rust_i18n::t!("settings.saved_toast").into_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                let msg = crate::i18n::localize_core_error(&err);
-                                this.kernel.binary_path_error = Some(msg.clone());
-                                this.commands.notify_error(msg);
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
+        let target = self.kernel_candidate(cx);
+        self.save_kernel_candidate(target, window, cx);
     }
 
-    /// Clears any custom Mihomo binary path override and reverts to automatic discovery.
+    /// Clears the custom path, retaining the current draft if persistence fails.
     pub fn reset_kernel_binary_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kernel.binary_path_saving {
-            return;
-        }
-        let settings = self.store.read(cx).settings().clone();
-        let field = self
-            .kernel
-            .ensure_inputs(&settings, window, cx)
-            .mihomo_binary_path
-            .clone();
-        field.update(cx, |state, cx| state.set_value("", window, cx));
-        self.kernel.dirty.mihomo_binary_path = false;
-        self.kernel.binary_path_error = None;
-        self.kernel.binary_path_saving = true;
-        cx.notify();
-
-        let commands = self.commands.clone();
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                let res = commands.request_set_mihomo_binary_path(None).await;
-                let _ = cx.update(|_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.kernel.binary_path_saving = false;
-                        match res {
-                            Ok(()) => {
-                                this.kernel.binary_path_error = None;
-                                this.commands.notify_info(
-                                    rust_i18n::t!("settings.saved_toast").into_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                let msg = crate::i18n::localize_core_error(&err);
-                                this.kernel.binary_path_error = Some(msg.clone());
-                                this.commands.notify_error(msg);
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
+        self.save_kernel_candidate(None, window, cx);
     }
 
     /// Returns the inline validation error for the delay test timeout, if any.
@@ -748,6 +657,7 @@ impl SettingsView {
     /// Reverts unsaved Kernel, DNS, and External Controller drafts back to persisted settings.
     pub fn discard_kernel_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kernel.clear_dirty();
+        self.kernel.compatibility = None;
         self.kernel.binary_path_error = None;
         self.kernel.delay_url_error = None;
         self.kernel.delay_timeout_error = None;
@@ -851,6 +761,9 @@ impl SettingsView {
         let mut ok = true;
         if self.kernel.dirty.mihomo_binary_path {
             self.apply_kernel_binary_path(window, cx);
+            if self.kernel.binary_path_error.is_some() || self.kernel.checking {
+                return false;
+            }
         }
         if self.kernel.dirty.any_behavior() {
             ok &= self.apply_kernel_form(window, cx);
@@ -1609,12 +1522,18 @@ impl SettingsView {
 
         let apply_view = cx.weak_entity();
         let bin_busy = self.kernel.binary_path_saving;
+        let check = self.compatibility_button(cx);
         let apply_btn = Button::filled(
             "settings-kernel-binary-apply",
             rust_i18n::t!("settings.kernel.binary_apply").into_owned(),
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
+        .disabled(
+            self.kernel.checking
+                || !self.kernel.dirty.mihomo_binary_path
+                || !self.can_apply_candidate(cx),
+        )
         .loading(bin_busy)
         .on_activate(move |window, cx| {
             let _ = apply_view.update(cx, |this, cx| {
@@ -1631,7 +1550,7 @@ impl SettingsView {
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::RESTART_ALT))
-            .disabled(self.kernel.binary_path_saving)
+            .disabled(self.kernel.binary_path_saving || self.kernel.checking)
             .on_activate(move |window, cx| {
                 let _ = reset_view.update(cx, |this, cx| {
                     this.reset_kernel_binary_path(window, cx);
@@ -1667,13 +1586,22 @@ impl SettingsView {
                 .justify_end()
                 .gap(px(8.0))
                 .when_some(reset_btn, |el, btn| el.child(btn))
+                .child(check)
                 .child(apply_btn),
             &tokens,
         );
 
-        let section = ListSection::segmented("settings-kernel-binary-list")
+        let mut section = ListSection::segmented("settings-kernel-binary-list")
             .item(path_row)
             .item(action_row);
+        if let Some(report) = self.kernel.compatibility.as_ref() {
+            section = section.item(setting_content_item(
+                "kernel-checks",
+                rust_i18n::t!("settings.kernel.compat_title").into_owned(),
+                compatibility::summary(report),
+                &tokens,
+            ));
+        }
 
         editorial_list_section(
             rust_i18n::t!("settings.kernel.binary_title").into_owned(),

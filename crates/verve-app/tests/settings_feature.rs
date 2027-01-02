@@ -1137,8 +1137,8 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         },
     );
 
-    // 1b. Kernel Binary card: missing path surfaces inline error; valid file persists Custom
-    //     resolution; reset reverts to auto-detect.
+    // 1b. Unchecked candidates cannot be applied. Cancelling the probe leaves settings intact.
+    // A previously saved path can always be reset to automatic discovery.
     let missing_bin = export_dir.path().join("missing-mihomo.exe");
     let custom_bin = export_dir.path().join("custom-mihomo.exe");
     std::fs::write(&custom_bin, b"stub-mihomo").expect("write custom stub binary");
@@ -1165,7 +1165,29 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
             v.apply_kernel_binary_path(window, cx);
         });
         let _ = window.draw(cx);
+        assert!(settings_view.read(cx).kernel_binary_error().is_some());
+        assert!(store.read(cx).settings().local.mihomo_binary_path.is_none());
+        click_observed_element(window, "kernel-check", cx);
+        let _ = window.draw(cx);
+        assert!(confirm_host.read(cx).is_open(cx));
+        confirm_host.update(cx, |h, cx| h.close(window, cx));
+        settings_view.update(cx, |v, cx| v.discard_kernel_drafts(window, cx));
     })
+    .unwrap();
+
+    assert!(
+        handle
+            .snapshot()
+            .settings
+            .local
+            .mihomo_binary_path
+            .is_none()
+    );
+    rt.block_on(
+        handle
+            .bus()
+            .set_mihomo_binary_path(Some(custom_bin.clone())),
+    )
     .unwrap();
 
     wait_until(

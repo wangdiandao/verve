@@ -521,6 +521,7 @@ impl SettingsView {
             SettingsCategory::Network => self.network.network_saving || self.network.tun_saving,
             SettingsCategory::Kernel => {
                 self.kernel.binary_path_saving
+                    || self.kernel.checking
                     || self.kernel.kernel_saving
                     || self.kernel.dns_saving
                     || self.kernel.ext_ctrl_saving
