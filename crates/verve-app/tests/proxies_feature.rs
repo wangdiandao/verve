@@ -1518,3 +1518,162 @@ fn proxies_view_quick_filters_ctrl_f_delay_states_and_dialer_proxy(cx: &mut Test
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn proxies_large_group_search_sort_redraw(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(MultiGroupTestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-large-proxies"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = true;
+        r.proxy_mode = ProxyMode::Rule;
+    });
+    snapshots.publish_proxies(|p| {
+        let mut topology = kernel.build_topology();
+        let mut group = topology.groups.remove(0);
+        group.all.clear();
+        group.now = None;
+        let template = topology.nodes.remove("hk-01").unwrap();
+        for i in 0..10_000 {
+            let name = format!("Node-{:04}", i * 7919 % 10000);
+            group.all.push(name.clone());
+            p.nodes.insert(
+                name.clone(),
+                ProxyNode {
+                    name,
+                    protocol: if i % 2 == 0 { "SS" } else { "VMess" }.into(),
+                    latest_delay_ms: Some((i * 37 % 1000 + 1) as u16),
+                    ..template.clone()
+                },
+            );
+        }
+        p.groups = vec![group];
+    });
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, view) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx))
+    });
+
+    let count = std::env::var("VERVE_PROXY_SAMPLES")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(1);
+    assert!(count > 0);
+    let mut samples = [vec![], vec![], vec![]];
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_and_focus_search(window, cx));
+        let _ = window.draw(cx);
+        for pass in 0..=count {
+            let started = Instant::now();
+            view.update(cx, |v, cx| {
+                v.set_search_query(
+                    if pass % 2 == 0 {
+                        "node 123"
+                    } else {
+                        "node 987"
+                    },
+                    window,
+                    cx,
+                )
+            });
+            let _ = window.draw(cx);
+            let search = started.elapsed();
+            let results = &view.read(cx).list_layout().groups[0].members;
+            assert!(
+                results.len() < 100
+                    && results.contains(
+                        &if pass % 2 == 0 {
+                            "Node-0123"
+                        } else {
+                            "Node-0987"
+                        }
+                        .to_owned()
+                    )
+            );
+            view.update(cx, |v, cx| v.clear_search(window, cx));
+            let _ = window.draw(cx);
+            let started = Instant::now();
+            view.update(cx, |v, cx| {
+                v.set_group_sort_mode("Proxy", ProxySortMode::Latency, cx)
+            });
+            let _ = window.draw(cx);
+            let sort = started.elapsed();
+            assert_eq!(view.read(cx).list_layout().groups[0].members.len(), 10000);
+            assert_eq!(
+                view.read(cx).list_layout().groups[0].members[0],
+                "Node-0000"
+            );
+            let builds = view.read(cx).layout_build_count();
+            let started = Instant::now();
+            let _ = window.draw(cx);
+            let redraw = started.elapsed();
+            assert_eq!(builds, view.read(cx).layout_build_count());
+            if pass > 0 {
+                for (series, elapsed) in samples.iter_mut().zip([search, sort, redraw]) {
+                    series.push(elapsed.as_micros());
+                }
+            }
+            view.update(cx, |v, cx| {
+                v.set_group_sort_mode("Proxy", ProxySortMode::Default, cx)
+            });
+            let _ = window.draw(cx);
+        }
+        window.remove_window();
+    })
+    .unwrap();
+    for (action, mut series) in ["search", "latency", "redraw"].into_iter().zip(samples) {
+        series.sort_unstable();
+        println!(
+            "proxy {action} n={count} p50={}us p95={}us",
+            series[(count - 1) / 2],
+            series[(count * 95).div_ceil(100) - 1]
+        );
+    }
+    cx.run_until_parked();
+    rt.block_on(handle.shutdown()).unwrap();
+}

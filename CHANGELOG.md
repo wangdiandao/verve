@@ -24,6 +24,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Start from a subscription or local profile on Overview or in the command palette. First activation links back to Overview after activation succeeds.
 
+- Speed up proxy search, latency sorting and repeated redraws in large proxy groups.
+
 - Import local YAML Merge files and compatible JavaScript plugins into override drafts, or export the current draft to a new file.
 
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.

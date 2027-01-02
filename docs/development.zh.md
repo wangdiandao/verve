@@ -54,6 +54,10 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 - 通过内存/Mock 版 `ProxyKernel`、`ScriptEngine`、`BackupBackend` 确定性验证失败回滚、任务取消与边界错误路径。
 - 保持高信噪比，行为演进时及时清理过时测试夹具。
 
+### 大代理组
+
+在 GPUI 测试窗口用 `$env:VERVE_PROXY_SAMPLES=100; cargo test --locked -p verve-app --test proxies_feature proxies_large_group -- --nocapture` 测量万节点代理组。离线夹具分别测量搜索变更、延迟排序和无变化重绘，从执行视图操作到 `window.draw` 返回。耗时不含系统输入分派和显示器呈现。使用相同 Cargo 构建配置和机器负载对照中位数与 p95。
+
 ### Windows 客户端资源基线
 
 使用同一台机器、同一套本地订阅和操作顺序，分别测量 Verve、FlClash、Clash Verge Rev 和 Clash Party 的发行版。每轮只运行一款客户端。记录机器、电源模式、内核版本和功能开关。分别测量窗口打开、托盘空闲及历史统计开启的工况，保持预热时间一致。用任务管理器的“详细信息”确认桌面主进程和单独运行的服务 PID。将示例参数换成本轮实际值，在 PowerShell 7 中运行。
