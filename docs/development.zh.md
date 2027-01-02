@@ -21,6 +21,8 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 - **UI 底座（`crates/verve-ui-kit`、`crates/verve-editor`）**：封装 `gpui-material` 主题/复合件与原生 YAML/JS 编辑器，不持有业务领域状态。
 - **桌面主程序（`crates/verve-app`）**：严格采用 **Shell + 垂直功能切片** 结构（`shell/` + `features/{overview,proxies,profiles,activity,settings}/`）。Workspace DAG 与功能切片零交叉依赖约束由 `crates/verve-core/tests/workspace_dag.rs` 自动守护，所有 12 个 crate 统一继承根 `Cargo.toml` 的 `[workspace.lints.rustdoc]`（`broken_intra_doc_links = "deny"`）。
 
+运行 `cargo test --locked -p verve-core --test workspace_dag` 检查锁定版本且启用全部特性的 Cargo 依赖图，覆盖构建和测试依赖。`features/` 内应显式导入共享工具。测试解析 Rust 路径与分组导入，禁止直接引用其他切片，也禁止通过通配符或别名整体导入 crate 根模块或功能模块。切片源码缺失或无法读取时检查失败。
+
 <a id="coding-conventions"></a>
 
 ## 编码规范

@@ -52,4 +52,5 @@ zip.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tempfile.workspace = true

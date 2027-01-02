@@ -45,27 +45,27 @@ const HEADLESS_CRATES: &[&str] = &[
     "verve-service",
 ];
 
-const FORBIDDEN_UI_DEPS: &[&str] = &[
-    "gpui",
-    "gpui-pre",
-    "gpui_platform",
-    "gpui-pre-platform",
-    "gpui-base",
-    "gpui-material",
-    "gpui-material-symbols",
-    "verve-ui-kit",
-    "verve-editor",
-    "verve-app",
-];
+fn is_ui_dependency(name: &str) -> bool {
+    matches!(name, "verve-ui-kit" | "verve-editor" | "verve-app" | "gpui")
+        || name.starts_with("gpui-")
+        || name.starts_with("gpui_")
+}
 
-const FEATURE_SLICES: &[&str] = &["overview", "proxies", "profiles", "activity", "settings"];
-
-/// Temporary legacy allowlist for pre-Wave-2 cross-feature imports in `verve-app` that are being
-/// eliminated in parallel by the UI decoupling wave. Any *new* cross-feature import fails CI.
-const LEGACY_CROSS_FEATURE_ALLOWLIST: &[(&str, &str)] = &[
-    ("activity/mod.rs", "settings"),
-    ("settings/diagnostics_sheet.rs", "activity"),
-];
+#[test]
+fn ui_packages_include_platform_and_component_crates() {
+    for name in [
+        "gpui",
+        "gpui-base",
+        "gpui-material-foundation",
+        "gpui_renderer_d3d11",
+        "verve-editor",
+    ] {
+        assert!(is_ui_dependency(name), "{name}");
+    }
+    for name in ["verve-core", "gpuimage", "other-gpui"] {
+        assert!(!is_ui_dependency(name), "{name}");
+    }
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -79,7 +79,7 @@ fn load_workspace_metadata(no_deps: bool) -> Value {
     let manifest_path = workspace_root().join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
-    cmd.arg("metadata");
+    cmd.args(["metadata", "--locked", "--all-features"]);
     if no_deps {
         cmd.arg("--no-deps");
     }
@@ -197,11 +197,8 @@ fn workspace_dag_matches_architecture_and_is_headless_safe() {
     // 3. Direct check: Headless crates must never depend on GPUI or UI crates.
     for headless in HEADLESS_CRATES {
         let deps = &all_deps_by_crate[*headless];
-        for forbidden in FORBIDDEN_UI_DEPS {
-            assert!(
-                !deps.contains(*forbidden),
-                "headless crate `{headless}` must not depend on `{forbidden}`"
-            );
+        if let Some(forbidden) = deps.iter().find(|name| is_ui_dependency(name)) {
+            panic!("headless crate `{headless}` must not depend on `{forbidden}`");
         }
     }
 }
@@ -216,13 +213,16 @@ fn headless_crates_have_no_transitive_ui_dependencies() {
         .as_array()
         .expect("`metadata.resolve.nodes` must be an array");
 
+    let members = metadata["workspace_members"]
+        .as_array()
+        .expect("workspace member IDs");
     let mut id_to_name: BTreeMap<String, String> = BTreeMap::new();
     let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
     for pkg in packages {
         let id = pkg["id"].as_str().expect("pkg id").to_owned();
         let name = pkg["name"].as_str().expect("pkg name").to_owned();
         id_to_name.insert(id.clone(), name.clone());
-        if HEADLESS_CRATES.contains(&name.as_str()) {
+        if HEADLESS_CRATES.contains(&name.as_str()) && members.contains(&pkg["id"]) {
             name_to_id.insert(name, id);
         }
     }
@@ -234,7 +234,7 @@ fn headless_crates_have_no_transitive_ui_dependencies() {
             .as_array()
             .expect("node dependencies")
             .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
+            .map(|v| v.as_str().expect("dependency ID").to_owned())
             .collect();
         adj.insert(id, deps);
     }
@@ -249,99 +249,19 @@ fn headless_crates_have_no_transitive_ui_dependencies() {
         visited.insert(root_id.clone());
 
         while let Some(curr) = queue.pop_front() {
-            if let Some(pkg_name) = id_to_name.get(&curr) {
-                for forbidden in FORBIDDEN_UI_DEPS {
-                    assert_ne!(
-                        pkg_name.as_str(),
-                        *forbidden,
-                        "headless crate `{headless}` must not transitively depend on UI crate `{forbidden}`"
-                    );
-                }
-            }
-            if let Some(children) = adj.get(&curr) {
-                for child in children {
-                    if visited.insert(child.clone()) {
-                        queue.push_back(child.clone());
-                    }
+            let name = &id_to_name[&curr];
+            assert!(
+                !is_ui_dependency(name),
+                "headless crate `{headless}` transitively depends on UI crate `{name}`"
+            );
+            for child in &adj[&curr] {
+                if visited.insert(child.clone()) {
+                    queue.push_back(child.clone());
                 }
             }
         }
     }
 }
 
-#[test]
-fn verve_app_feature_slices_do_not_cross_import_other_features() {
-    let features_root = workspace_root()
-        .join("crates")
-        .join("verve-app")
-        .join("src")
-        .join("features");
-    if !features_root.is_dir() {
-        return;
-    }
-
-    let mut violations = Vec::new();
-    for &feature in FEATURE_SLICES {
-        let feature_dir = features_root.join(feature);
-        if !feature_dir.is_dir() {
-            continue;
-        }
-        let mut rs_files = Vec::new();
-        collect_rs_files(&feature_dir, &mut rs_files);
-
-        for file in rs_files {
-            let content = std::fs::read_to_string(&file).expect("read feature .rs file");
-            let rel_path = file
-                .strip_prefix(&features_root)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .replace('\\', "/");
-
-            for (idx, line) in content.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                for &other in FEATURE_SLICES {
-                    if other == feature {
-                        continue;
-                    }
-                    let needle = format!("crate::features::{other}");
-                    if trimmed.contains(&needle) {
-                        let is_allowlisted = LEGACY_CROSS_FEATURE_ALLOWLIST.iter().any(
-                            |&(allowed_rel, allowed_target)| {
-                                allowed_rel == rel_path && allowed_target == other
-                            },
-                        );
-                        if !is_allowlisted {
-                            violations.push(format!(
-                                "{rel_path}:{} imports `{needle}` across feature boundary `{feature}` -> `{other}`",
-                                idx + 1
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "forbidden cross-feature imports detected:\n{}",
-        violations.join("\n")
-    );
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
+#[path = "workspace_dag/features.rs"]
+mod features;

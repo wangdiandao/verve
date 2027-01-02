@@ -21,6 +21,8 @@ Verve enforces a unidirectional Cargo Workspace DAG documented in [System archit
 - **UI foundation (`crates/verve-ui-kit`, `crates/verve-editor`)** wrap `gpui-material` tokens/primitives and the native YAML/JS editor without owning domain state.
 - **Desktop app (`crates/verve-app`)** uses a strict **Shell + Feature Slices** layout (`shell/` + `features/{overview,proxies,profiles,activity,settings}/`). Workspace DAG invariants and zero cross-feature imports are enforced automatically by `crates/verve-core/tests/workspace_dag.rs`, and `[workspace.lints.rustdoc]` (`broken_intra_doc_links = "deny"`) is inherited across all 12 workspace crates.
 
+Run `cargo test --locked -p verve-core --test workspace_dag` to check the locked Cargo graph with all features enabled, including build and test dependencies. In `features/`, import shared helpers explicitly. The test parses Rust paths and grouped imports, rejects references to sibling slices and blanket imports or aliases of the crate root or feature namespace, and fails on missing or unreadable slice sources.
+
 <a id="coding-conventions"></a>
 
 ## Coding conventions

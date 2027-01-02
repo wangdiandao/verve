@@ -8673,6 +8673,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "socket2",
+ "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
