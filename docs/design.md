@@ -73,7 +73,7 @@ Priority tiers:
 
 | Audited Feature | Tier | Rationale & Handling |
 | --- | :---: | --- |
-| Top URL bar one-click remote subscription import | **P0** | With no profiles, Import subscription on Overview or Ctrl+3 opens Profiles with the URL field focused. Enter submits the URL. Escape in the empty field returns to Overview. Subscription quota and expiry headers are parsed automatically. |
+| Top URL bar one-click remote subscription import | **P0** | With no profiles, Import subscription on Overview or Ctrl+3 opens Profiles with the URL field focused. Enter submits the URL. Escape in the empty field returns to Overview. Subscription quota and expiry headers are parsed automatically. Overview puts profile actions first when no profile is active. Palette commands focus the URL field or open the local profile sheet. After confirmed first activation, the notification links to Overview. In direct mode, a privileged service repair notice leaves the start action available when TUN is off. |
 | Create local profile / import local YAML file | **P0** | Unified "New / Import" side sheet. |
 | Profile cards: activate, quota progress, expiry, updated time, refresh, delete | **P0** | Clear active indication and lightweight delete confirmation. |
 | Update all subscriptions & scheduled auto-update interval | **P1** | Background scheduler; failed updates preserve active config with clear diagnostics. |

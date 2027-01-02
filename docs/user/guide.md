@@ -9,9 +9,10 @@ This guide covers the everyday workflow. See [Installing Verve](install.md) to g
 ## First run
 
 1. Start Verve from the Start Menu (or `verve-app.exe` in the portable folder).
-2. Open **Profiles**, add a profile (see below) and activate it. The Mihomo kernel starts automatically.
-3. On **Overview**, turn on **System Proxy** so browsers and most apps use Verve, or **TUN Mode** to capture all traffic.
-4. Choose nodes on **Proxies** and switch between **Rule**, **Global** and **Direct** mode as needed.
+2. On **Overview**, choose **Import subscription** or **New / Import Local**. You can also search for either action with Ctrl+K. Press Enter in the URL field to submit or Escape in an empty field to return to Overview.
+3. Verve tries to activate the first validated profile. On success, open Overview from the notification. If activation fails, correct the profile and retry in Profiles or choose a different profile on Overview. If the kernel is stopped, choose **Start Kernel**.
+4. On **Overview**, turn on **System Proxy** so browsers and most apps use Verve, or **TUN Mode** to capture all traffic.
+5. Choose nodes on **Proxies** and switch between **Rule**, **Global** and **Direct** mode as needed.
 
 Closing the window keeps Verve running in the system tray with a light background core. Right-click the tray icon and choose **Go to** to open Overview, Proxies, Profiles, Activity or Settings. A marker identifies the current page. Navigation reuses the existing window and respects unsaved changes prompts. Use the tray menu to reopen the window, switch the system proxy, TUN, mode, profile or outbound node, or to quit Verve.
 

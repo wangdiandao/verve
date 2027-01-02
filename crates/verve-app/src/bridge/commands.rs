@@ -23,6 +23,8 @@ use verve_core::{
 /// Optional one-click action rendered inside a transient shell snackbar (in-memory only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastAction {
+    /// Continue to kernel startup and takeover controls.
+    OpenOverview,
     /// Activate the profile with the given identifier immediately.
     ActivateProfile(String),
     /// Refresh the remote profile with the given identifier immediately.
@@ -120,8 +122,8 @@ pub fn apply_remote_import_feedback(
                     ToastAction::ActivateProfile(entry.id.clone()),
                 );
             } else {
-                commands.activate_profile(entry.id.clone());
-                commands.notify_info(
+                commands.activate_first_profile(
+                    entry.id.clone(),
                     rust_i18n::t!(
                         "profiles.imported_and_activated_toast",
                         name = entry.name.as_str(),
@@ -413,23 +415,13 @@ impl CommandDispatcher {
         });
     }
 
-    /// Imports a local YAML profile and activates it sequentially once registered.
-    pub fn import_local_profile_and_activate(
-        &self,
-        id: impl Into<String>,
-        name: impl Into<String>,
-        raw_yaml: impl Into<String>,
-        merge_yaml: Option<String>,
-    ) {
-        let bus = self.bus.clone();
-        let id = id.into();
-        let name = name.into();
-        let raw_yaml = raw_yaml.into();
-        self.spawn_result("import_local_profile_and_activate", async move {
-            let entry = bus
-                .import_local_profile(id, name, raw_yaml, merge_yaml)
-                .await?;
-            bus.activate_profile(entry.id).await
+    /// Offer the next setup action only after the backend has confirmed activation.
+    pub(crate) fn activate_first_profile(&self, id: String, success: String) {
+        let commands = self.clone();
+        self.spawn_unit("activate_first_profile", async move {
+            commands.bus.activate_profile(id).await?;
+            commands.notify_info_with_action(success, ToastAction::OpenOverview);
+            Ok(())
         });
     }
 

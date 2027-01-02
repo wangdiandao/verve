@@ -138,16 +138,40 @@ impl OverviewView {
                                 ),
                         )
                         .child(
-                            Button::filled(
-                                "overview-import-subscription",
-                                rust_i18n::t!("overview.profile_card.import_subscription")
-                                    .into_owned(),
-                            )
-                            .size(ControlSize::Small)
-                            .leading_icon(symbol_icon(Symbol::ADD))
-                            .on_activate(move |window, cx| {
-                                empty_shell.navigate(RouteId::Profiles, window, cx);
-                            }),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    Button::tonal(
+                                        "overview-import-local",
+                                        rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                                    )
+                                    .size(ControlSize::Small)
+                                    .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
+                                    .on_activate(
+                                        |window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(crate::shell::OpenLocalProfile),
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::filled(
+                                        "overview-import-subscription",
+                                        rust_i18n::t!("overview.profile_card.import_subscription")
+                                            .into_owned(),
+                                    )
+                                    .size(ControlSize::Small)
+                                    .leading_icon(symbol_icon(Symbol::ADD))
+                                    .on_activate(
+                                        move |window, cx| {
+                                            empty_shell.navigate(RouteId::Profiles, window, cx);
+                                        },
+                                    ),
+                                ),
                         ),
                 );
         }
@@ -200,9 +224,14 @@ impl OverviewView {
         let profile_switcher = div().max_w(px(280.0)).min_w_0().overflow_hidden().child(
             Menu::new(
                 "overview-profile-switcher",
-                Button::text("overview-profile-switcher-trigger", trigger_label)
-                    .size(ControlSize::ExtraSmall)
-                    .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
+                (if active_entry.is_some() {
+                    Button::text("overview-profile-switcher-trigger", trigger_label)
+                        .size(ControlSize::ExtraSmall)
+                } else {
+                    Button::filled("overview-profile-switcher-trigger", trigger_label)
+                        .size(ControlSize::Small)
+                })
+                .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
                 profile_menu_items,
             )
             .accessible_label(current_profile_label)

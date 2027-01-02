@@ -20,6 +20,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.
 
+- Start from a subscription or local profile on Overview or in the command palette. First activation links back to Overview after activation succeeds.
+
 - Import local YAML Merge files and compatible JavaScript plugins into override drafts, or export the current draft to a new file.
 
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.

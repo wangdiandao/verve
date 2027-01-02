@@ -651,6 +651,8 @@ impl ProfilesView {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let shell = self.shell.clone();
+        // Establish the return focus before the sheet takes keyboard focus on a new route.
+        self.ensure_url_input(window, cx);
         let sheet_title = rust_i18n::t!("profiles.local_sheet.title").into_owned();
         let sheet_view = cx.new(|cx| {
             let mut sheet = NewLocalProfileSheet::new(store, commands, shell, window, cx);
@@ -675,9 +677,12 @@ impl ProfilesView {
             SideSheetSpec::new(sheet_title, sheet_view.into())
                 .width(px(LOCAL_SHEET_WIDTH_PX))
                 .before_close(move |window, cx| {
-                    let dirty = sheet_weak
-                        .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
-                        .unwrap_or(false);
+                    let (busy, dirty) = sheet_weak
+                        .read_with(cx, |sheet, cx| (sheet.is_importing(), sheet.is_dirty(cx)))
+                        .unwrap_or_default();
+                    if busy {
+                        return false;
+                    }
                     if !dirty {
                         return true;
                     }
@@ -991,6 +996,17 @@ impl ProfilesView {
             cx,
         );
         true
+    }
+
+    pub(crate) fn focus_subscription_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.ensure_url_input(window, cx);
+        let focus = input.read(cx).presentation().focus_handle().clone();
+        if !focus.is_focused(window) {
+            self.return_focus = window.focused(cx);
+            focus.focus(window, cx);
+        }
+        self.scroll.set_offset(gpui::Point::default());
+        cx.notify();
     }
 
     fn ensure_url_input(

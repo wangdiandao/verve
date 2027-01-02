@@ -1095,8 +1095,23 @@ impl Render for OverviewView {
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
+        // A separate privileged installation can need repair while direct mode is usable.
+        let direct_start = runtime.service_needs_repair
+            && !settings.local.service_mode_enabled
+            && !settings.syncable.tun_enabled
+            && !runtime.kernel_running
+            && runtime.active_profile_id.is_some()
+            && runtime.kernel_fault.is_none()
+            && matches!(
+                runtime.kernel_recovery,
+                verve_core::KernelRecoveryState::Idle
+            )
+            && !matches!(
+                runtime.geo_data,
+                verve_core::GeoDataState::Downloading { .. }
+            );
         let show_kernel_stopped_banner =
-            runtime.is_cleanly_stopped(settings.local.service_mode_enabled);
+            direct_start || runtime.is_cleanly_stopped(settings.local.service_mode_enabled);
         let kernel_stopped_banner = show_kernel_stopped_banner.then(|| {
             let start_view = cx.weak_entity();
             let backend_busy = runtime.kernel_transition.is_busy();
@@ -1168,11 +1183,21 @@ impl Render for OverviewView {
             .gap(px(12.0))
             .when_some(kernel_stopped_banner, |page, banner| page.child(banner))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))
-            .when_some(global_direct_banner, |page, banner| page.child(banner))
-            .child(hero_section)
-            .child(takeover_controls)
-            .child(controls_strip)
-            .child(containment_list);
+            .when_some(global_direct_banner, |page, banner| page.child(banner));
+        let canvas = if runtime.active_profile_id.is_none() && profiles.active_profile_id.is_none()
+        {
+            canvas
+                .child(containment_list)
+                .child(hero_section)
+                .child(takeover_controls)
+                .child(controls_strip)
+        } else {
+            canvas
+                .child(hero_section)
+                .child(takeover_controls)
+                .child(controls_strip)
+                .child(containment_list)
+        };
 
         div()
             .id("overview-page")

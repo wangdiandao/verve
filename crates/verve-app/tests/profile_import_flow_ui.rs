@@ -252,6 +252,21 @@ fn deep_link_import_navigates_to_profiles_highlights_auto_activates_first_and_ha
     let first_id = cx
         .read(|cx| store.read(cx).profiles().active_profile_id.clone())
         .expect("first profile must auto-activate");
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "confirmed activation feedback",
+        |cx| {
+            cx.read(|cx| {
+                shell
+                    .read(cx)
+                    .snackbar_host()
+                    .read(cx)
+                    .current()
+                    .is_some_and(|(_, s)| s.message().contains("sub1.example.com"))
+            })
+        },
+    );
     let snackbar_msg_1 = cx.read(|cx| {
         shell
             .read(cx)
@@ -564,6 +579,28 @@ fn profiles_view_drag_and_drop_yaml_opens_import_file_sheet_and_ignores_non_yaml
     assert!(toasts[0].message.contains("sub.example.com"));
     assert!(!toasts[0].message.contains("SECRET999"));
 
+    let missing = verve_core::config::ProfileEntry {
+        id: "missing-first-profile".into(),
+        name: "missing".into(),
+        source: verve_core::config::ProfileSource::Local,
+        file_name: "missing.yaml".into(),
+        merge_file_name: None,
+        script_file_name: None,
+    };
+    // Use a separate queue so the visual shell cannot consume the failure first.
+    let isolated = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let failure_rx = isolated.subscribe_toasts();
+    verve_app::bridge::apply_remote_import_feedback(&isolated, &Ok(missing), false);
+    wait_until(cx, Duration::from_secs(3), "activation failure", |_| {
+        !failure_rx.is_empty()
+    });
+    let failed = drain_toasts(&failure_rx);
+    assert!(failed.iter().any(|toast| toast.is_error));
+    assert!(
+        !failed
+            .iter()
+            .any(|toast| toast.action == Some(ToastAction::OpenOverview))
+    );
     let dup_focus = verve_app::bridge::apply_remote_import_feedback(
         &commands,
         &Err(CoreError::DuplicateSubscription {

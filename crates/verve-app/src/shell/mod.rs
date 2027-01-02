@@ -21,8 +21,8 @@ pub use sheet_host::{
 };
 pub use shortcuts::{
     HOTKEY_RECORDER_KEY_CONTEXT, NavigateActivity, NavigateOverview, NavigateProfiles,
-    NavigateProxies, NavigateSettings, OpenCommandPalette, SHELL_KEY_CONTEXT, ToggleSidebar,
-    bind_shell_shortcuts,
+    NavigateProxies, NavigateSettings, OpenCommandPalette, OpenLocalProfile, SHELL_KEY_CONTEXT,
+    ToggleSidebar, bind_shell_shortcuts,
 };
 pub use tray::{QuitCallback, TrayController, WindowOpener};
 pub use update_dialog::{

@@ -183,14 +183,14 @@ impl NewLocalProfileSheet {
 
     /// Switches between [`LocalImportMode::CreateNew`] and [`LocalImportMode::ImportFile`].
     pub fn set_mode(&mut self, mode: LocalImportMode, cx: &mut Context<Self>) {
-        if self.mode != mode {
+        if !self.importing && self.mode != mode {
             self.mode = mode;
             self.error_message = None;
             cx.notify();
         }
     }
 
-    /// Returns `true` while a local file import is reading/validating on a background thread.
+    /// Returns `true` while reading, validating or registering the profile.
     pub const fn is_importing(&self) -> bool {
         self.importing
     }
@@ -241,6 +241,9 @@ impl NewLocalProfileSheet {
     ///
     /// Returns `true` when client-side validation passed and import was dispatched.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.importing {
+            return false;
+        }
         match self.mode {
             LocalImportMode::CreateNew => self.submit_create_new(window, cx),
             LocalImportMode::ImportFile => self.submit_import_file(window, cx),
@@ -324,40 +327,80 @@ impl NewLocalProfileSheet {
             return false;
         }
 
-        let id = self.next_unique_id(&name, cx);
-        let had_active = self.store.read(cx).profiles().active_profile_id.is_some();
-        if had_active {
-            self.commands
-                .import_local_profile(id.clone(), name.clone(), raw_yaml, None);
-            self.commands.notify_info_with_action(
-                rust_i18n::t!("profiles.local_sheet.created_toast", name = name).into_owned(),
-                ToastAction::ActivateProfile(id.clone()),
-            );
-        } else {
-            self.commands.import_local_profile_and_activate(
-                id.clone(),
-                name.clone(),
-                raw_yaml,
-                None,
-            );
-            self.commands.notify_info(
-                rust_i18n::t!(
-                    "profiles.local_sheet.created_and_activated_toast",
-                    name = name
-                )
-                .into_owned(),
-            );
-        }
-        self.error_message = None;
-        self.shell.close_sheet(window, cx);
-        self.shell.navigate_to_profile(id, window, cx);
+        self.register_profile(name, raw_yaml, window, cx);
         true
     }
 
+    fn register_profile(
+        &mut self,
+        name: String,
+        yaml: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_unique_id(&name, cx);
+        let mode = self.mode;
+        let bus = self.commands.bus().clone();
+        let weak = cx.weak_entity();
+        self.importing = true;
+        self.error_message = None;
+        cx.notify();
+        let task = self
+            .commands
+            .tokio_handle()
+            .spawn(async move { bus.import_local_profile(id, name, yaml, None).await });
+        window
+            .spawn(cx, async move |cx| {
+                let result = task
+                    .await
+                    .unwrap_or(Err(verve_core::CoreError::ChannelClosed));
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.importing = false;
+                        cx.notify();
+                        let entry = match result {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                this.error_message = Some(crate::i18n::localize_core_error(&error));
+                                return;
+                            }
+                        };
+                        this.store
+                            .update(cx, |store, cx| store.sync_from_snapshot(cx));
+                        let active = this.store.read(cx).profiles().active_profile_id.is_some();
+                        let label = match (mode, active) {
+                            (LocalImportMode::CreateNew, true) => {
+                                "profiles.local_sheet.created_toast"
+                            }
+                            (LocalImportMode::ImportFile, true) => {
+                                "profiles.local_sheet.imported_toast"
+                            }
+                            (LocalImportMode::CreateNew, false) => {
+                                "profiles.local_sheet.created_and_activated_toast"
+                            }
+                            (LocalImportMode::ImportFile, false) => {
+                                "profiles.local_sheet.imported_and_activated_toast"
+                            }
+                        };
+                        let message = rust_i18n::t!(label, name = entry.name.as_str()).into_owned();
+                        if active {
+                            this.commands.notify_info_with_action(
+                                message,
+                                ToastAction::ActivateProfile(entry.id.clone()),
+                            );
+                        } else {
+                            this.commands
+                                .activate_first_profile(entry.id.clone(), message);
+                        }
+                        this.shell.close_sheet(window, cx);
+                        this.shell.navigate_to_profile(entry.id, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
     fn submit_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.importing {
-            return false;
-        }
         let raw_path = self.file_path_input.read(cx).value().trim().to_owned();
         if raw_path.is_empty() {
             self.error_message =
@@ -395,42 +438,7 @@ impl NewLocalProfileSheet {
                         this.importing = false;
                         match read_result {
                             Ok(content) => {
-                                let id = this.next_unique_id(&name, cx);
-                                let had_active =
-                                    this.store.read(cx).profiles().active_profile_id.is_some();
-                                if had_active {
-                                    this.commands.import_local_profile(
-                                        id.clone(),
-                                        name.clone(),
-                                        content,
-                                        None,
-                                    );
-                                    this.commands.notify_info_with_action(
-                                        rust_i18n::t!(
-                                            "profiles.local_sheet.imported_toast",
-                                            name = name
-                                        )
-                                        .into_owned(),
-                                        ToastAction::ActivateProfile(id.clone()),
-                                    );
-                                } else {
-                                    this.commands.import_local_profile_and_activate(
-                                        id.clone(),
-                                        name.clone(),
-                                        content,
-                                        None,
-                                    );
-                                    this.commands.notify_info(
-                                        rust_i18n::t!(
-                                            "profiles.local_sheet.imported_and_activated_toast",
-                                            name = name
-                                        )
-                                        .into_owned(),
-                                    );
-                                }
-                                this.error_message = None;
-                                this.shell.close_sheet(window, cx);
-                                this.shell.navigate_to_profile(id, window, cx);
+                                this.register_profile(name, content, window, cx);
                             }
                             Err(FileImportError::TooLarge) => {
                                 this.error_message = Some(
@@ -493,11 +501,13 @@ impl Render for NewLocalProfileSheet {
                     "create",
                     rust_i18n::t!("profiles.local_sheet.mode_create").into_owned(),
                 )
+                .disabled(self.importing)
                 .icon(|| symbol_icon(Symbol::EDIT_NOTE)),
                 ModeOption::new(
                     "file",
                     rust_i18n::t!("profiles.local_sheet.mode_file").into_owned(),
                 )
+                .disabled(self.importing)
                 .icon(|| symbol_icon(Symbol::UPLOAD_FILE)),
             ],
         )
@@ -556,6 +566,7 @@ impl Render for NewLocalProfileSheet {
         .indicator_width(px(0.0), px(0.0))
         .min_height(px(42.0))
         .colors(field_colors)
+        .disabled(self.importing)
         .clearable(true);
 
         if self.mode == LocalImportMode::CreateNew {
@@ -602,6 +613,7 @@ impl Render for NewLocalProfileSheet {
                                 div().w_full().rounded(px(16.0)).overflow_hidden().child(
                                     CodeEditor::new("local-profile-yaml", &self.yaml_editor)
                                         .aria_label(yaml_label)
+                                        .disabled(self.importing)
                                         .h(px(260.0)),
                                 ),
                             ),
@@ -619,6 +631,7 @@ impl Render for NewLocalProfileSheet {
                 .indicator_width(px(0.0), px(0.0))
                 .min_height(px(42.0))
                 .colors(field_colors)
+                .disabled(self.importing)
                 .clearable(true)
                 .required(true);
 

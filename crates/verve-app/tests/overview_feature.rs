@@ -1218,6 +1218,17 @@ fn overview_default_1080x720_fits_viewport_without_dock_and_deduplicates_switche
     visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
         assert_rows_fit_viewport(window, "empty-stopped");
+        for id in ["overview-import-local", "overview-import-subscription"] {
+            let button = gpui_base::test_support::find(window, &[], &ElementId::from(id))
+                .expect("first-run import action");
+            let toggle = gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-system-proxy"),
+            )
+            .unwrap();
+            assert!(button.bounds().bottom() <= toggle.bounds().top());
+        }
 
         // Verify HeroTogglePill has exactly one Role::Switch per control (no nested twin pill).
         let sysproxy =
