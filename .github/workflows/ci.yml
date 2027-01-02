@@ -67,6 +67,10 @@ jobs:
           if ($base -eq 'HEAD') { git diff --check HEAD } else { git diff --check "$base...HEAD" }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test Windows maintenance ownership
+        shell: pwsh
+        run: ./scripts/tests/windows-maintenance.ps1
+
       - name: Test client process sampling
         shell: pwsh
         run: ./scripts/tests/measure-client.ps1

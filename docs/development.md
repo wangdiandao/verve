@@ -147,6 +147,8 @@ Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/ve
 ./scripts/build-nsis-installer.ps1
 
 # Stage and verify payload inputs without requiring makensis locally
+cargo build --locked -p verve-app -p verve-core -p verve-service
+./scripts/tests/windows-maintenance.ps1
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
 

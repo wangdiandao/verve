@@ -207,7 +207,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let NetworkIdentity::Connected { id, .. } = review.identity else {
             return Err(CoreError::PreviewExpired);
         };
-        if self.system_suspended || self.review_network().await? != review {
+        if self.host_suspended() || self.review_network().await? != review {
             return Err(CoreError::PreviewExpired);
         }
         let mut next = self.bindings.targets.clone();
@@ -238,7 +238,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
     pub(super) fn observe_network(&mut self) {
-        if self.system_suspended || self.bindings.targets.is_empty() {
+        if self.host_suspended() || self.bindings.targets.is_empty() {
             return;
         }
         self.bindings.invalidate();
@@ -264,7 +264,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) {
         if epoch != self.bindings.epoch
             || active != self.syncable.active_profile_id
-            || self.system_suspended
+            || self.host_suspended()
         {
             return;
         }

@@ -35,6 +35,8 @@ When cutting a release:
 
 ## Windows installer packaging (locked to NSIS)
 
+Build `verve-recover.exe` alongside the app. Setup and uninstall invoke it from the private NSIS temporary directory. It stays out of the portable archive. Maintenance checks the client and service paths before replacing files and stops if another installation owns them.
+
 Windows installer distribution is locked to **NSIS 3.x (MUI2)**—no parallel WiX/MSI installer pipeline is maintained:
 
 - **Installer script & icon**: [`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi) and multi-size icon [`packaging/windows/verve.ico`](../packaging/windows/verve.ico).

@@ -210,66 +210,54 @@ Function StopServiceWithWait
   Pop $R0
 FunctionEnd
 
-!macro RestoreLoopbackSysProxyBody
-  Push $0
-  Push $1
-  Push $2
-  Push $3
-  Push $4
-  Push $5
-  Push $6
+LangString ERR_MAINTENANCE ${LANG_SIMPCHINESE} "无法安全停止 Verve 或恢复代理。请退出其他副本，检查服务所属目录，并在原 Windows 账户中正常退出 Verve 后重试。"
+LangString ERR_MAINTENANCE ${LANG_ENGLISH} "Verve could not stop safely or restore the proxy. Close other copies, check the service location and quit Verve from the original Windows account before retrying."
 
-  ; Restore WinINET system proxy if it still points at a Verve loopback proxy
-  ; (`127.0.0.1:`, `localhost:`, `[::1]:`, or `http=...` equivalents).
-  ReadRegDWORD $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable"
-  ${If} $0 == 1
-    ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer"
-    StrCpy $2 $1 10
-    StrCpy $3 $1 15
-    StrCpy $5 $1 6
-    StrCpy $6 $1 11
-    StrCpy $4 "0"
-    ${If} $2 == "127.0.0.1:"
-    ${OrIf} $2 == "localhost:"
-    ${OrIf} $3 == "http=127.0.0.1:"
-    ${OrIf} $3 == "http=localhost:"
-    ${OrIf} $5 == "[::1]:"
-    ${OrIf} $6 == "http=[::1]:"
-      StrCpy $4 "1"
-    ${EndIf}
-    ${If} $4 == "1"
-      WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
-      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer" ""
-      ; Notify WinINET of proxy change:
-      ;   INTERNET_OPTION_PROXY_SETTINGS_CHANGED = 95
-      ;   INTERNET_OPTION_SETTINGS_CHANGED       = 39
-      ;   INTERNET_OPTION_REFRESH                = 37
-      System::Call 'wininet::InternetSetOptionW(p 0, i 95, p 0, i 0)'
-      System::Call 'wininet::InternetSetOptionW(p 0, i 39, p 0, i 0)'
-      System::Call 'wininet::InternetSetOptionW(p 0, i 37, p 0, i 0)'
-    ${EndIf}
-  ${EndIf}
-
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Pop $0
+!macro MaintenanceFailed
+  SetErrorLevel 1
+  MessageBox MB_ICONSTOP|MB_OK "$(ERR_MAINTENANCE)" /SD IDOK
+  Abort
 !macroend
 
-; Terminate ONLY Mihomo processes launched from Verve's `$INSTDIR` or `%ProgramData%\Verve`
-; so co-installed Mihomo clients (CVR / FlClash / Clash Party) are never killed.
-!macro KillVerveMihomoBody
-  Push $0
-  Push $1
-  System::Call 'kernel32::SetEnvironmentVariableW(w "VERVE_NSIS_INSTDIR", w "$INSTDIR")'
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$inst = [System.IO.Path]::GetFullPath($$env:VERVE_NSIS_INSTDIR).TrimEnd([char]92) + [char]92; $$pd = [System.IO.Path]::GetFullPath((Join-Path $$env:ProgramData 'Verve')).TrimEnd([char]92) + [char]92; Get-CimInstance Win32_Process -Filter 'Name = \"${KERNEL_EXE}\"' | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($$pd, [System.StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+!macro MaintenanceScript ACTION
+  nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\maintenance.ps1" -Action ${ACTION}'
   Pop $0
   Pop $1
-  Pop $1
+!macroend
+
+!macro PrepareMaintenance
+  InitPluginsDir
+  ClearErrors
+  File "/oname=$PLUGINSDIR\maintenance.ps1" "maintenance.ps1"
+  File "/oname=$PLUGINSDIR\verve-recover.exe" "${STAGING_DIR}\verve-recover.exe"
+  ${If} ${Errors}
+    !insertmacro MaintenanceFailed
+  ${EndIf}
+  System::Call 'kernel32::SetEnvironmentVariableW(w "VERVE_NSIS_INSTDIR", w "$INSTDIR") i.r0'
+  ${If} $0 == 0
+    !insertmacro MaintenanceFailed
+  ${EndIf}
+  !insertmacro MaintenanceScript Prepare
+  ${If} $0 == "10"
+    StrCpy $AppWasRunning "1"
+  ${ElseIf} $0 != "0"
+    !insertmacro MaintenanceFailed
+  ${EndIf}
+
+  ; The packaged helper takes the same single-instance lock as Verve before reading the marker.
+  nsExec::ExecToStack '"$PLUGINSDIR\verve-recover.exe"'
   Pop $0
+  Pop $1
+  ${If} $0 != "0"
+    !insertmacro MaintenanceFailed
+  ${EndIf}
+!macroend
+
+!macro StopWorkers
+  !insertmacro MaintenanceScript StopWorkers
+  ${If} $0 != "0"
+    !insertmacro MaintenanceFailed
+  ${EndIf}
 !macroend
 
 !macro DeleteProtocolIfOwned SCHEME
@@ -281,49 +269,9 @@ FunctionEnd
   Pop $0
 !macroend
 
-Function RestoreLoopbackSysProxy
-  !insertmacro RestoreLoopbackSysProxyBody
-FunctionEnd
-
 Function StopRunningInstances
-  Push $R1
   DetailPrint "$(MSG_STOPPING_APP)"
-
-  ; Record whether verve-app.exe was running before stopping it so an aborted upgrade can
-  ; relaunch the restored previous application and avoid leaving the user offline.
-  nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH | findstr /I /C:"${APP_EXE}"'
-  Pop $0
-  Pop $1
-  ${If} $0 == 0
-    StrCpy $AppWasRunning "1"
-  ${EndIf}
-
-  ; Stop verve-app.exe gracefully first and wait up to 4s (8 x 500ms) so an in-app update's
-  ; graceful shutdown (restoring OS system proxy, stopping Mihomo, flushing state.db, and
-  ; removing the tray icon) finishes cleanly instead of being force-killed mid-shutdown.
-  ; Avoid `/T` on `verve-app.exe` so an in-app updater process elevated from `verve-app.exe`
-  ; cannot be terminated via process-tree inheritance; `verve-service.exe` and `mihomo.exe` are
-  ; stopped explicitly below.
-  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}"'
-  Pop $0
-  Pop $1
-  StrCpy $R1 0
-  ${DoWhile} $R1 < 8
-    nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH | findstr /I /C:"${APP_EXE}"'
-    Pop $0
-    Pop $1
-    ${If} $0 != 0
-      ${ExitDo}
-    ${EndIf}
-    Sleep 500
-    IntOp $R1 $R1 + 1
-  ${Loop}
-  ${If} $R1 >= 8
-    nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}"'
-    Pop $0
-    Pop $1
-    Call RestoreLoopbackSysProxy
-  ${EndIf}
+  !insertmacro PrepareMaintenance
 
   ; Inspect SCM registration, running state, and disabled start type before stopping the service:
   ; - `$ServiceWasInstalled = "1"` when `verve-service` exists in SCM;
@@ -353,34 +301,20 @@ Function StopRunningInstances
     Call StopServiceWithWait
   ${EndIf}
 
-  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
-  Pop $0
-  Pop $1
-  !insertmacro KillVerveMihomoBody
+  !insertmacro StopWorkers
   Sleep 400
-  Pop $R1
-FunctionEnd
-
-Function un.RestoreLoopbackSysProxy
-  !insertmacro RestoreLoopbackSysProxyBody
 FunctionEnd
 
 Function un.StopRunningInstances
-  ; Clear any stale loopback system proxy before tearing down the service and kernel.
-  Call un.RestoreLoopbackSysProxy
+  !insertmacro PrepareMaintenance
 
-  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}" /T'
+  ; Use the packaged service helper even when the installed file is missing or damaged.
+  File "/oname=$PLUGINSDIR\${SERVICE_EXE}" "${STAGING_DIR}\${SERVICE_EXE}"
+  nsExec::ExecToStack '"$PLUGINSDIR\${SERVICE_EXE}" --uninstall'
   Pop $0
   Pop $1
 
-  ; Prefer native verve-service --uninstall (removes the service and its firewall rule).
-  ${If} ${FileExists} "$INSTDIR\${SERVICE_EXE}"
-    nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --uninstall'
-    Pop $0
-    Pop $1
-  ${EndIf}
-
-  ; Fallback SCM & firewall cleanup in case verve-service.exe was missing or damaged.
+  ; Repeat the idempotent SCM and firewall cleanup if the service helper failed.
   nsExec::ExecToStack 'sc stop "${SERVICE_NAME}"'
   Pop $0
   Pop $1
@@ -389,15 +323,11 @@ Function un.StopRunningInstances
   Pop $0
   Pop $1
 
-
   nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_NAME}"'
   Pop $0
   Pop $1
 
-  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
-  Pop $0
-  Pop $1
-  !insertmacro KillVerveMihomoBody
+  !insertmacro StopWorkers
 FunctionEnd
 
 ; Two-phase transactional file upgrade macros (`.new` staging -> `.old` swap -> bulk cleanup):
@@ -670,7 +600,12 @@ Section "Uninstall"
 
   !insertmacro DeleteProtocolIfOwned "clash"
   !insertmacro DeleteProtocolIfOwned "clash-verge"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ${If} $0 == '"$INSTDIR\${APP_EXE}" --autostart'
+  ${OrIf} $0 == '"$INSTDIR\${APP_EXE}" --autostart --silent'
+  ${OrIf} $0 == '"$INSTDIR\${APP_EXE}"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ${EndIf}
   DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
   DeleteRegKey HKLM "${INSTALL_REG_KEY}"
 SectionEnd

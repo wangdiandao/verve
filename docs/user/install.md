@@ -63,7 +63,9 @@ Verve checks GitHub Releases at startup and every 12 hours (turn off **Automatic
 
 ### Uninstall
 
-Use **Settings → Apps → Installed apps → Verve → Uninstall**, or run `C:\Program Files\Verve\Uninstall.exe` (`/S` for a silent uninstall). The uninstaller stops Verve, removes the Verve service and its firewall rule, turns off a system proxy that is still left pointing at `127.0.0.1` / `localhost`, and deletes the program files, shortcuts and link handlers.
+Use **Settings → Apps → Installed apps → Verve → Uninstall**, or run `C:\Program Files\Verve\Uninstall.exe` (`/S` for a silent uninstall). The uninstaller stops Verve, removes the Verve service and its firewall rule, restores the system proxy using the takeover record, and deletes the program files, shortcuts and link handlers.
+
+Exit other copies of Verve before upgrading or uninstalling. If a portable copy registered the service, remove it from that copy first. Setup only stops the client in the target directory. For a takeover record in the current user’s default data directory, recovery checks fixed proxy or PAC ownership separately for LAN and VPN connections and preserves later changes to other proxies. If using a custom data directory or elevating with a different account, quit Verve from the original account first.
 
 It keeps your data so a reinstall picks up where you left off. Delete these by hand for a complete removal:
 
@@ -71,7 +73,7 @@ It keeps your data so a reinstall picks up where you left off. Delete these by h
 | --- | --- |
 | `%LOCALAPPDATA%\Verve\Verve\data` | Profiles, overrides, settings, logs, backups |
 | `%ProgramData%\Verve` | Service logs and runtime files (only if the TUN service was installed) |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Verve` | Autostart entry (only if **Auto Launch** was on; turn it off in Verve before uninstalling to avoid it) |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Verve` | Autostart entry (uninstall removes standard launch commands for this installation only) |
 
 <a id="portable"></a>
 
