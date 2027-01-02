@@ -8604,6 +8604,7 @@ dependencies = [
  "qrcode",
  "rqrr",
  "rust-i18n",
+ "serde_yaml_ng",
  "tempfile",
  "tokio",
  "tracing",
