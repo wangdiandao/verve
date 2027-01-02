@@ -18,6 +18,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Select a machine-local external PAC URL on Windows and switch between PAC and fixed proxy with guard and crash recovery.
 
+- Open trusted remote panels from controller settings, stage exact CORS origins and copy connection details separately.
+
 - Build named multi-hop routes from static nodes, reorder hops and select the routes in groups or rules without changing source nodes.
 
 - Edit nodes, groups, rules and both provider types in the raw profile workbench with reference checks and undo.

@@ -2,6 +2,8 @@
 //! progressive-disclosure DNS override (collapsed when disabled), GeoData & runtime actions,
 //! and collapsed-by-default External TCP Controller.
 
+mod panel;
+
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -2728,6 +2730,12 @@ impl SettingsView {
             let revealed_list =
                 ListSection::segmented("settings-ext-ctrl-form-list")
                     .item(self.target_switch(super::Field::Controller, enable_row))
+                    .item(setting_control_item(
+                        "settings-panel-row",
+                        rust_i18n::t!("settings.panel.title").into_owned(),
+                        self.target(super::Field::Panel, self.panel_button(cx)),
+                        &tokens,
+                    ))
                     .item(self.target_switch(super::Field::CorsPrivate, cors_private_row))
                     .item(setting_content_item(
                         "settings-ext-ctrl-network-row",
