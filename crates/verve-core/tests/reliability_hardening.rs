@@ -53,6 +53,8 @@ struct ReliabilityKernelState {
     delays: Mutex<BTreeMap<String, Result<u16, String>>>,
     /// Live TUN state reported by `fetch_tun_active` (`None` = kernel cannot report it).
     tun_active: Mutex<Option<bool>>,
+    tun_readbacks: AtomicUsize,
+    dns_flushes: AtomicUsize,
     /// When `true`, `patch_config` succeeds instead of returning `Unsupported`.
     support_patch: AtomicBool,
     patch_calls: AtomicUsize,
@@ -110,6 +112,8 @@ impl ReliabilityMockKernel {
                 delay_started: None,
                 delays: Mutex::new(delays),
                 tun_active: Mutex::new(None),
+                tun_readbacks: AtomicUsize::new(0),
+                dns_flushes: AtomicUsize::new(0),
                 support_patch: AtomicBool::new(false),
                 patch_calls: AtomicUsize::new(0),
                 patch_tun_ready_delay: Mutex::new(None),
@@ -131,6 +135,8 @@ impl ReliabilityMockKernel {
             delay_started: Some(delay_started),
             delays: Mutex::new(base.state.delays.lock().unwrap().clone()),
             tun_active: Mutex::new(None),
+            tun_readbacks: AtomicUsize::new(0),
+            dns_flushes: AtomicUsize::new(0),
             support_patch: AtomicBool::new(false),
             patch_calls: AtomicUsize::new(0),
             patch_tun_ready_delay: Mutex::new(None),
@@ -192,7 +198,14 @@ impl ProxyKernel for ReliabilityMockKernel {
     }
 
     async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
-        Ok(*self.state.tun_active.lock().unwrap())
+        let active = *self.state.tun_active.lock().unwrap();
+        self.state.tun_readbacks.fetch_add(1, Ordering::Relaxed);
+        Ok(active)
+    }
+
+    async fn flush_dns_cache(&self) -> Result<(), KernelError> {
+        self.state.dns_flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
@@ -1172,7 +1185,7 @@ async fn tun_cold_boot_grace_window_suppresses_premature_error_across_readbacks_
             kernel_binary_path: Some(dummy_bin),
             kernel_watchdog_interval: Duration::from_millis(25),
             sysproxy_guard_interval_override: Some(Duration::from_millis(30)),
-            tun_start_verify_timeout_override: Some(Duration::from_millis(800)),
+            tun_start_verify_timeout_override: Some(Duration::from_secs(30)),
             service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
             system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
             os_events: Some(os_events.clone()),
@@ -1193,16 +1206,16 @@ async fn tun_cold_boot_grace_window_suppresses_premature_error_across_readbacks_
         .unwrap();
     handle.bus().activate_profile("p1").await.unwrap();
 
-    // Starting the kernel must return promptly without stalling on the TUN grace window, apply
-    // system proxy right away, keep TUN truthfully OFF, and NOT emit a premature error.
-    let started = Instant::now();
-    handle.bus().start_kernel().await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "start_kernel must not block on the TUN startup grace window (took {:?})",
-        started.elapsed()
-    );
+    tokio::time::timeout(Duration::from_secs(10), handle.bus().start_kernel())
+        .await
+        .expect("kernel startup stalled")
+        .unwrap();
     let snap = handle.snapshot();
+    assert!(kernel.state.tun_readbacks.load(Ordering::Relaxed) > 0);
+    assert!(
+        snap.runtime.tun_verifying,
+        "start_kernel must return while TUN verification is pending"
+    );
     assert!(snap.runtime.kernel_running);
     assert!(snap.runtime.system_proxy_enabled);
     assert!(sysproxy_backend.snapshot().enable);
@@ -1213,13 +1226,21 @@ async fn tun_cold_boot_grace_window_suppresses_premature_error_across_readbacks_
         snap.runtime.last_error
     );
 
-    // Emit OS network_changed events and let several periodic read-backs run while Wintun is still
-    // starting: none of them may emit a premature DeviceCreationFailed error.
+    // The DNS flush marks delivery of the debounced network change to the kernel.
+    let flushes = kernel.state.dns_flushes.load(Ordering::Relaxed);
     os_events.emit(OsEvent::NetworkChanged);
-    tokio::time::sleep(Duration::from_millis(90)).await;
     os_events.emit(OsEvent::NetworkChanged);
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        wait_until(|| kernel.state.dns_flushes.load(Ordering::Relaxed) > flushes).await,
+        "network change was not processed"
+    );
+    let reads = kernel.state.tun_readbacks.load(Ordering::Relaxed);
+    assert!(
+        wait_until(|| kernel.state.tun_readbacks.load(Ordering::Relaxed) >= reads + 2).await,
+        "TUN read-backs stalled after the network change"
+    );
     let mid = handle.snapshot();
+    assert!(mid.runtime.tun_verifying);
     assert!(!mid.runtime.tun_enabled);
     assert!(
         mid.runtime.last_error.is_none(),
@@ -1234,7 +1255,9 @@ async fn tun_cold_boot_grace_window_suppresses_premature_error_across_readbacks_
         wait_until(|| handle.snapshot().runtime.tun_enabled).await,
         "TUN switch must turn ON automatically once the device finishes coming up"
     );
-    assert!(handle.snapshot().runtime.last_error.is_none());
+    let recovered = handle.snapshot();
+    assert!(!recovered.runtime.tun_verifying);
+    assert!(recovered.runtime.last_error.is_none());
 
     handle.shutdown().await.unwrap();
 }
@@ -1306,7 +1329,9 @@ async fn tun_startup_grace_window_reports_failure_after_deadline_and_sysproxy_to
         .await,
         "expired startup grace window must report TUN device failure"
     );
-    assert!(!handle.snapshot().runtime.tun_enabled);
+    let expired = handle.snapshot();
+    assert!(!expired.runtime.tun_verifying);
+    assert!(!expired.runtime.tun_enabled);
 
     // Toggling OS System Proxy must not clobber the active TUN-unavailable error.
     handle.bus().set_system_proxy(false).await.unwrap();
