@@ -6,6 +6,7 @@
 //! output capture, Merge/Script trial runs with a per-key change summary, starter templates,
 //! search/copy, and external OS editor launch.
 
+mod exchange;
 mod output_panel;
 mod toolbar;
 mod visual;

@@ -470,9 +470,40 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
   return config;
 }
 "#;
+    let exchange = tempfile::tempdir().unwrap();
+    let source = exchange.path().join("plugin.js");
+    let dest = exchange.path().join("copy.js");
+    std::fs::write(&source, valid_js).unwrap();
+    let click_file_action = |id: &'static str, cx: &mut TestAppContext| {
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        let center = visual.update(|window, cx| {
+            let _ = window.draw(cx);
+            gpui_base::test_support::find(window, &[], &id.into())
+                .expect("file action")
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(center, gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    click_file_action("workbench-import-file", cx);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source]));
+    wait_until(cx, Duration::from_secs(3), "import into draft", |cx| {
+        cx.read(|cx| sheet.read(cx).editor_text(cx) == valid_js)
+    });
+    cx.read(|cx| {
+        assert!(sheet.read(cx).is_dirty(cx));
+        assert!(sheet.read(cx).console_logs().is_empty());
+    });
+    click_file_action("workbench-export-file", cx);
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(dest.clone()));
+    wait_until(cx, Duration::from_secs(3), "export unsaved draft", |_| {
+        std::fs::read_to_string(&dest).is_ok_and(|s| s == valid_js)
+    });
     cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
-            s.set_editor_text(valid_js, window, cx);
             s.save_and_apply(window, cx);
         });
         let _ = window.draw(cx);

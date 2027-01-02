@@ -8,6 +8,7 @@ mod detail_sheet;
 pub mod editor_sheet;
 mod history_sheet;
 pub mod import_sheet;
+mod local_file;
 pub mod meta_sheet;
 mod network_sheet;
 mod preview_sheet;
