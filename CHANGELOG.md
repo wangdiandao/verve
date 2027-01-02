@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Updated bundled Mihomo kernel from `v1.19.35` to `v1.19.36`.
+
 ### Added
 
 - Jump to any main page from the Windows tray, with a marker for the active page and the same unsaved changes prompts as in the main window.
