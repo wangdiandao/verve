@@ -158,6 +158,8 @@ flowchart BT
 
 ## 4. Feature-sliced UI architecture (`verve-app`)
 
+The desktop runtime defaults to at most four Tokio async workers and respects an explicit `TOKIO_WORKER_THREADS` setting. Silent startup defers theme and editor initialization until the first window opens. Dynamic tray menus track locale, kernel state, proxy mode, active profile and the profile and proxy snapshot revisions. System proxy, TUN and fault indicators update separately. Traffic tooltips keep their own throttled telemetry lease.
+
 To prevent monolithic pages, god-state structs, and global modal enums, `verve-app` enforces a strict **Shell + Feature Slices** layout:
 
 ```text
