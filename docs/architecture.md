@@ -201,6 +201,8 @@ crates/verve-app/src/
 
 ### UI decoupling guardrails
 
+Each settings category owns its inputs, subscriptions, draft lifecycle and section order. Child modules group controls with the actions they invoke, including hotkey recording, inbound ports, TUN, DNS, controller access, backups and diagnostics. Sheets own transient UI state. All actions continue to use the same `SettingsView` and dispatcher.
+
 1. **Sliced snapshot projection**: `AppSnapshot` splits into independent `Arc` subtrees with per-domain monotonic `Revision` counters:
    - `runtime: Arc<RuntimeSlice>` (proxy mode, system proxy/TUN status, kernel status, active profile summary)
    - `telemetry: Arc<TelemetrySlice>` (live up/down throughput, history ring buffer, memory usage)

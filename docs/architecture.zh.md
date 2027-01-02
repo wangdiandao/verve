@@ -200,6 +200,8 @@ crates/verve-app/src/
 
 ### UI 解耦约束（工程红线）
 
+设置分类各自管理输入、订阅、草稿生命周期与分区顺序。子模块按快捷键录制、入站端口、TUN、DNS、控制器访问、备份和诊断等职责组织控件与对应操作。抽屉持有临时界面状态，各操作共用所属的 `SettingsView` 和命令分发器。
+
 1. **分域只读快照（Sliced Snapshot Projection）**：`AppSnapshot` 内部按业务域拆分为独立 `Arc` 子树，并附带单调递增的 `Revision`：
    - `runtime: Arc<RuntimeSlice>`（代理模式、系统代理/TUN 开关、内核状态、当前激活配置摘要）
    - `telemetry: Arc<TelemetrySlice>`（实时上下行速率、历史环形缓冲、内存占用）

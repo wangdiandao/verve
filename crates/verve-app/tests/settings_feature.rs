@@ -2246,6 +2246,17 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
             let _ = window.draw(cx);
             settings_view.update(cx, |view, cx| {
                 assert!(view.has_active_dirty_changes());
+                for category in [
+                    SettingsCategory::Kernel,
+                    SettingsCategory::General,
+                    SettingsCategory::Maintenance,
+                ] {
+                    view.select_category(category, cx);
+                    assert!(!view.has_active_dirty_changes(), "{category:?}");
+                    assert!(!view.is_active_category_saving(), "{category:?}");
+                }
+                view.select_category(SettingsCategory::Network, cx);
+                assert!(view.has_active_dirty_changes());
                 assert!(!view.apply_network_form(window, cx));
                 view.discard_network_drafts(window, cx);
                 assert!(!view.has_active_dirty_changes());
