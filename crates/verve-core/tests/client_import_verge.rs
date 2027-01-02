@@ -2042,3 +2042,98 @@ async fn verge_family_imports_tcp_concurrent_and_preserves_delay_defaults() {
 
     fresh.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn nyanpasu_snapshot_preserves_order_prefix_and_collisions_without_live_dependencies() {
+    let src = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    write_nyanpasu_v2_fixture(src.path(), free_port());
+    let index = r#"current: combined
+items:
+  - uid: combined
+    name: Combined
+    type: config
+    config:
+      type: composition
+      base: base
+      extend_proxies_from: [more, {profile: more, prefix: "US "}]
+  - uid: base
+    type: config
+    config: {type: file, source: {type: local, file: base.yaml}}
+  - uid: more
+    type: config
+    config: {type: file, source: {type: local, file: more.yaml}}
+  - uid: drop
+    type: config
+    config: {type: composition, base: base, extend_proxies_from: [more], duplicate_names: drop}
+  - uid: nested
+    type: config
+    config: {type: composition, base: combined, extend_proxies_from: [more]}
+  - uid: missing
+    type: config
+    config: {type: composition, base: base, extend_proxies_from: [absent]}
+"#;
+    std::fs::write(src.path().join("profiles.yaml"), index).unwrap();
+    std::fs::write(src.path().join("profiles/base.yaml"),"proxies: [{name: A, type: direct}, {name: B, type: direct}]\nproxy-groups: [{name: Route, type: select, proxies: [A]}]\nrules: ['MATCH,Route']").unwrap();
+    std::fs::write(src.path().join("profiles/more.yaml"),"proxies: [{name: A, type: reject}, {name: B, type: direct}, {name: Route, type: direct}, {name: C, type: direct}]\nrules: ['MATCH,REJECT']").unwrap();
+    let before = snapshot_of_cvr_dir(src.path());
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus().clone();
+    let plan = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_owned()))
+        .await
+        .unwrap();
+    let i = plan
+        .profiles
+        .iter()
+        .position(|p| p.source_id == "combined")
+        .unwrap();
+    assert!(plan.profiles[i].current);
+    assert_eq!(plan.profiles[i].source, ProfileSource::Local);
+    let names = |p: &verve_core::ClientProfilePlan| {
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(p.yaml.as_ref().unwrap()).unwrap();
+        assert_eq!(yaml["rules"][0], "MATCH,Route");
+        yaml["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&plan.profiles[i]),
+        [
+            "A", "B", "A 2", "Route 2", "C", "US A", "US B", "US Route", "US C"
+        ]
+    );
+    assert_eq!(
+        names(
+            plan.profiles
+                .iter()
+                .find(|p| p.source_id == "drop")
+                .unwrap()
+        ),
+        ["A", "B", "C"]
+    );
+    for reason in ["nested composition", "missing source"] {
+        assert!(plan.notes.iter().any(
+            |n| matches!(n,ClientImportNote::PartialMapping{detail} if detail.contains(reason))
+        ));
+    }
+    let report = bus
+        .apply_client_import(
+            plan.select_profiles(&BTreeSet::from([i])),
+            BTreeSet::from([ClientImportPart::Profiles]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.imported_profiles, ["Combined"]);
+    assert!(report.failed.is_empty());
+    let again = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_owned()))
+        .await
+        .unwrap();
+    assert!(!again.profiles.iter().any(|p| p.source_id == "combined"));
+    assert_eq!(before, snapshot_of_cvr_dir(src.path()));
+    handle.shutdown().await.unwrap();
+}

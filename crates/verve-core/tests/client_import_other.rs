@@ -1629,3 +1629,62 @@ async fn flclash_routing_review_switches_global_merge_without_touching_files() {
     assert_eq!(selected.routing_review(1, true), None);
     handle.shutdown().await.unwrap();
 }
+
+#[test]
+fn flclash_nested_select_and_extended_rules_require_a_complete_graph() {
+    let src = custom_fixture();
+    let conn = Connection::open(src.path().join("database.sqlite")).unwrap();
+    conn.execute_batch(r#"INSERT INTO proxy_groups VALUES (12,17,'Outer','select','["Route","DIRECT"]','[]','{}','b');
+UPDATE profiles SET match_target='Outer' WHERE id=17;
+INSERT INTO rules VALUES (43,17,'PROCESS_NAME','app.exe','Outer','c'), (44,17,'IP_CIDR','10.0.0.0/8','Route','d'), (45,17,'DST_PORT','443','Outer','e'), (46,17,'NETWORK','UDP','REJECT','f');"#).unwrap();
+    let scan = || {
+        verve_core::read_client_import_plan(
+            ImportClient::FlClash,
+            src.path(),
+            &Default::default(),
+            &|_| true,
+            &|_| None,
+        )
+        .unwrap()
+    };
+    let plan = scan();
+    assert_eq!(plan.compositions.len(), 1);
+    assert_eq!(plan.compositions[0].group_count, 2);
+    assert_eq!(plan.compositions[0].rule_count, 7);
+    for sql in [
+        r#"UPDATE proxy_groups SET proxies='["Outer"]' WHERE id=11"#,
+        r#"UPDATE proxy_groups SET proxies='["Missing"]' WHERE id=11"#,
+        r#"UPDATE proxy_groups SET proxies='["DIRECT"]' WHERE id=11; UPDATE rules SET content='bad/33' WHERE id=44"#,
+    ] {
+        conn.execute_batch(sql).unwrap();
+        assert!(scan().compositions.is_empty());
+    }
+}
+
+#[test]
+fn flclash_source_order_is_shared_only_when_compatible() {
+    let src = custom_fixture();
+    let conn = Connection::open(src.path().join("database.sqlite")).unwrap();
+    conn.execute_batch(
+        r#"UPDATE proxy_groups SET "use"='["Home"]';
+INSERT INTO proxy_groups VALUES (12,17,'Other','select','[]','["Work","Home"]','{}','b');"#,
+    )
+    .unwrap();
+    let scan = || {
+        verve_core::read_client_import_plan(
+            ImportClient::FlClash,
+            src.path(),
+            &Default::default(),
+            &|_| true,
+            &|_| None,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        scan().compositions[0].sources().collect::<Vec<_>>(),
+        ["2", "1"]
+    );
+    conn.execute_batch(r#"UPDATE proxy_groups SET "use"='["Home","Work"]' WHERE id=11"#)
+        .unwrap();
+    assert!(scan().compositions.is_empty());
+}
