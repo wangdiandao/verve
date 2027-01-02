@@ -51,6 +51,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 测试编写约定：
 
 - 不依赖 GPUI `App` / `Window` 时优先使用普通 `#[test]`。
+- 同步更新 `en-US.yml` 与 `zh-CN.yml`，保持 YAML 键唯一、译文非空且两种语言的 `%{name}` 变量一致。原生托盘直接替换 `tray.omitted_items` 中的 `{count}`。运行 `cargo test --locked -p verve-app --test locale_contracts` 检查两份文件。
 - 通过内存/Mock 版 `ProxyKernel`、`ScriptEngine`、`BackupBackend` 确定性验证失败回滚、任务取消与边界错误路径。
 - 保持高信噪比，行为演进时及时清理过时测试夹具。
 

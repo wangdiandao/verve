@@ -8,9 +8,8 @@
 //! 4. Proxies nested leaf resolution, `URLTest`/`Fallback`/`Smart` pinning, built-in proxy
 //!    probe suppression, `GLOBAL -> REJECT` danger banner, `!kernel_running` test disable,
 //!    hidden-group `focus_group` reveal, and provider pagination.
-//! 5. Symmetric `en-US.yml` / `zh-CN.yml` locale keys.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,50 +142,6 @@ fn wait_until(
 
 fn element_exists(window: &mut gpui::Window, id: &str) -> bool {
     gpui_base::test_support::find(window, &[], &ElementId::from(id.to_owned())).is_some()
-}
-
-#[test]
-fn locale_en_us_and_zh_cn_have_100_percent_key_symmetry() {
-    fn collect_keys(raw: &str) -> BTreeSet<String> {
-        let mut stack: Vec<(usize, String)> = Vec::new();
-        let mut keys = BTreeSet::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let indent = line.len() - line.trim_start_matches(' ').len();
-            let Some((key_part, rest)) = trimmed.split_once(':') else {
-                continue;
-            };
-            let key = key_part.trim().trim_matches('"');
-            while stack.last().is_some_and(|(lvl, _)| *lvl >= indent) {
-                stack.pop();
-            }
-            stack.push((indent, key.to_owned()));
-            if !rest.trim().is_empty() {
-                let full = stack
-                    .iter()
-                    .map(|(_, k)| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                keys.insert(full);
-            }
-        }
-        keys
-    }
-
-    let en_raw = include_str!("../locales/en-US.yml");
-    let zh_raw = include_str!("../locales/zh-CN.yml");
-    let en_keys = collect_keys(en_raw);
-    let zh_keys = collect_keys(zh_raw);
-
-    let only_en: Vec<&String> = en_keys.difference(&zh_keys).collect();
-    let only_zh: Vec<&String> = zh_keys.difference(&en_keys).collect();
-    assert!(
-        only_en.is_empty() && only_zh.is_empty(),
-        "Locale drift detected! only in en-US: {only_en:?}, only in zh-CN: {only_zh:?}"
-    );
 }
 
 #[gpui::test]

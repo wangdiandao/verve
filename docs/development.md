@@ -51,6 +51,7 @@ Select the lowest effective test tier for the behavior being verified:
 Testing guidelines:
 
 - Prefer plain `#[test]` whenever GPUI `App` / `Window` is not required.
+- Keep `en-US.yml` and `zh-CN.yml` in sync. Use unique YAML keys, nonblank strings and matching `%{name}` variables in both catalogs. The native tray substitutes `{count}` directly in `tray.omitted_items`. Run `cargo test --locked -p verve-app --test locale_contracts` to check both files.
 - Use fake/in-memory implementations of `ProxyKernel`, `ScriptEngine`, and `BackupBackend` to test failure recovery, cancellation, and rollback deterministically.
 - Keep tests high-signal and clean up obsolete fixtures whenever behavior changes.
 
