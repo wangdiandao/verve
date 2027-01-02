@@ -2209,6 +2209,36 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
         },
     );
 
+    for (query, local) in [("Import subscription", false), ("New / Import Local", true)] {
+        vcx.update(|window, cx| {
+            let focus = shell.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.update(|window, cx| {
+            let palette = shell.read(cx).command_palette().clone();
+            assert!(palette.read(cx).is_open(cx), "open palette for {query}");
+            palette.update(cx, |p, cx| p.set_query(query, window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(shell.read(cx).active_route(), RouteId::Profiles, "{query}");
+            assert_eq!(
+                shell.read(cx).sheet_host().read(cx).is_open(cx),
+                local,
+                "{query}"
+            );
+        });
+        if !local {
+            vcx.simulate_keystrokes("escape");
+            vcx.update(|_, cx| assert_eq!(shell.read(cx).active_route(), RouteId::Overview));
+        }
+    }
+
     cx.update_window(window, |_, window, _| {
         window.remove_window();
     })

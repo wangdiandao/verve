@@ -751,10 +751,12 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         sheet.update(cx, |s, cx| {
             s.set_yaml(DEFAULT_LOCAL_YAML_TEMPLATE, window, cx);
             assert!(s.submit(window, cx));
+            assert!(s.is_importing());
+            assert!(!s.submit(window, cx));
             assert!(s.error_message().is_none());
         });
         let _ = window.draw(cx);
-        assert!(!shell.read(cx).sheet_host().read(cx).is_open(cx));
+        assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
     })
     .unwrap();
 
@@ -774,6 +776,12 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         },
     );
 
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "registered profile closes sheet",
+        |cx| cx.read(|cx| !shell.read(cx).sheet_host().read(cx).is_open(cx)),
+    );
     // 4. Test NewLocalProfileSheet: ImportFile validation + valid file import from disk.
     let yaml_file_path = dir.path().join("tokyo-custom.yaml");
     std::fs::write(&yaml_file_path, DEFAULT_LOCAL_YAML_TEMPLATE).expect("write temp yaml");

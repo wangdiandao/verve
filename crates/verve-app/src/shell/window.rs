@@ -498,7 +498,7 @@ impl AppShell {
                         dispatch_toast_snackbar_with_commands(
                             host,
                             toast,
-                            Some(&toast_commands),
+                            Some((&toast_commands, &weak_shell_focus)),
                             &mut active_error_id,
                             window,
                             cx,
@@ -539,7 +539,7 @@ impl AppShell {
                                 dispatch_toast_snackbar_with_commands(
                                     host,
                                     toast,
-                                    Some(&toast_commands),
+                                    Some((&toast_commands, &weak_shell_focus)),
                                     &mut active_error_id,
                                     window,
                                     cx,
@@ -720,6 +720,36 @@ impl AppShell {
         });
         if allowed {
             self.apply_navigate(route, window, cx);
+        }
+    }
+
+    fn open_profile_import(&mut self, local: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let allowed = self.sheet_host.update(cx, |host, cx| {
+            host.request_close_or_defer(
+                move |window, cx| {
+                    let _ =
+                        weak.update(cx, |this, cx| this.apply_profile_import(local, window, cx));
+                },
+                window,
+                cx,
+            )
+        });
+        if allowed {
+            self.apply_profile_import(local, window, cx);
+        }
+    }
+
+    fn apply_profile_import(&mut self, local: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_navigate(RouteId::Profiles, window, cx);
+        if let ActiveRouteView::Profiles(view) = &self.active_view {
+            view.update(cx, |profiles, cx| {
+                if local {
+                    profiles.open_new_local_sheet(window, cx);
+                } else {
+                    profiles.focus_subscription_input(window, cx);
+                }
+            });
         }
     }
 
@@ -2175,6 +2205,25 @@ impl AppShell {
                         "浅色",
                     ]),
                 CommandItem::new(
+                    "profiles:import-url",
+                    rust_i18n::t!("overview.profile_card.import_subscription").into_owned(),
+                )
+                .icon(IconName::Edit)
+                .keywords(["import subscription", "url", "导入订阅"]),
+                CommandItem::new(
+                    "profiles:import-local",
+                    rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                )
+                .icon(IconName::Archive)
+                .keywords([
+                    "import local",
+                    "New / Import Local",
+                    "新建 / 导入本地",
+                    "yaml",
+                    "本地配置",
+                    "导入文件",
+                ]),
+                CommandItem::new(
                     "profiles:refresh-all",
                     rust_i18n::t!("command_palette.items.refresh_all_profiles").into_owned(),
                 )
@@ -2281,6 +2330,11 @@ impl AppShell {
                 }
                 "kernel:restart" => commands.restart_kernel(),
                 "theme:toggle" => commands.set_theme_mode(next_theme_mode),
+                id @ ("profiles:import-url" | "profiles:import-local") => {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.open_profile_import(id == "profiles:import-local", window, cx);
+                    });
+                }
                 "profiles:refresh-all" => commands.refresh_all_profiles(),
                 _ => {}
             })
@@ -2302,7 +2356,7 @@ fn dispatch_toast_snackbar(
 fn dispatch_toast_snackbar_with_commands(
     host: &mut SnackbarHost,
     toast: ToastNotification,
-    commands: Option<&CommandDispatcher>,
+    commands: Option<(&CommandDispatcher, &WeakEntity<AppShell>)>,
     active_error_id: &mut Option<SnackbarId>,
     window: &mut Window,
     cx: &mut Context<SnackbarHost>,
@@ -2322,9 +2376,19 @@ fn dispatch_toast_snackbar_with_commands(
             }))
     };
 
-    if let (Some(action), Some(cmds)) = (toast.action, commands) {
+    if let (Some(action), Some((cmds, shell))) = (toast.action, commands) {
         let cmds = cmds.clone();
         match action {
+            ToastAction::OpenOverview => {
+                let shell = shell.clone();
+                snackbar = snackbar.action(
+                    rust_i18n::t!("command_palette.items.go_overview").into_owned(),
+                    move |window, cx| {
+                        let _ = shell
+                            .update(cx, |this, cx| this.navigate(RouteId::Overview, window, cx));
+                    },
+                );
+            }
             ToastAction::ActivateProfile(profile_id) => {
                 snackbar = snackbar.action(
                     rust_i18n::t!("profiles.activate_btn").into_owned(),
@@ -2558,6 +2622,11 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &NavigateProfiles, window, cx| {
                 this.navigate(RouteId::Profiles, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::shell::OpenLocalProfile, window, cx| {
+                    this.open_profile_import(true, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &NavigateActivity, window, cx| {
                 this.navigate(RouteId::Activity, window, cx);
             }))

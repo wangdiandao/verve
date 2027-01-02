@@ -25,6 +25,8 @@ gpui::actions!(
         NavigateProxies,
         /// Navigate to the Profiles route (`Ctrl+3`).
         NavigateProfiles,
+        /// Open the local YAML import sheet from Overview.
+        OpenLocalProfile,
         /// Navigate to the Activity route (`Ctrl+4`).
         NavigateActivity,
         /// Navigate to the Settings route (`Ctrl+5`).
