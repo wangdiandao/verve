@@ -11,7 +11,9 @@ use verve_ui_kit::SharedAxisTransition;
 
 use super::{ActiveAppShell, AppShell};
 use crate::shell::nav::{RouteId, route_registry};
-use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::sheet_host::{
+    ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ShellHandle, SideSheetHost,
+};
 
 #[derive(Clone)]
 enum Destination {
@@ -305,16 +307,48 @@ impl AppShell {
         let allowed = self.sheet_host.update(cx, |host, cx| {
             host.request_close_or_defer(
                 move |window, cx| {
-                    let _ =
-                        weak.update(cx, |shell, cx| shell.apply_navigation(deferred, window, cx));
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.after_sheet_close(deferred, window, cx)
+                    });
                 },
                 window,
                 cx,
             )
         });
         if allowed {
-            self.apply_navigation(target, window, cx);
+            self.after_sheet_close(target, window, cx);
         }
+    }
+
+    fn after_sheet_close(
+        &mut self,
+        target: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.route() != RouteId::Settings
+            && let Some(settings) = self.active_settings_view()
+            && let Some(categories) = settings.read(cx).unsaved_categories()
+        {
+            let source = settings.entity_id();
+            let shell = cx.weak_entity();
+            self.shell_handle.open_confirm(
+                ConfirmDialogSpec::discard_changes(categories, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell
+                            .active_settings_view()
+                            .is_some_and(|view| view.entity_id() == source)
+                        {
+                            shell.apply_navigation(target.clone(), window, cx);
+                        }
+                    });
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.apply_navigation(target, window, cx);
     }
 
     fn apply_navigation(

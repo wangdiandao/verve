@@ -504,8 +504,8 @@ impl SettingsView {
         self.maintenance.clear_dirty();
     }
 
-    const fn active_draft_status(&self) -> edits::DraftStatus {
-        match self.active_category {
+    const fn draft_status(&self, category: SettingsCategory) -> edits::DraftStatus {
+        match category {
             SettingsCategory::Network => self.network.draft_status(),
             SettingsCategory::Kernel => self.kernel.draft_status(),
             SettingsCategory::General => self.general.draft_status(),
@@ -513,16 +513,26 @@ impl SettingsView {
         }
     }
 
+    /// Includes drafts outside the visible category when the shell unmounts this page.
+    pub(crate) fn unsaved_categories(&self) -> Option<String> {
+        let labels = SettingsCategory::ALL
+            .into_iter()
+            .filter(|&category| self.draft_status(category).dirty)
+            .map(SettingsCategory::localized_label)
+            .collect::<Vec<_>>();
+        (!labels.is_empty()).then(|| labels.join(" · "))
+    }
+
     /// Returns `true` when the currently active Settings category has unsaved form changes.
     #[must_use]
     pub const fn has_active_dirty_changes(&self) -> bool {
-        self.active_draft_status().dirty
+        self.draft_status(self.active_category).dirty
     }
 
     /// Returns `true` while a dirty-bar save operation is in flight for the active category.
     #[must_use]
     pub const fn is_active_category_saving(&self) -> bool {
-        self.active_draft_status().saving
+        self.draft_status(self.active_category).saving
     }
 
     /// Discards unsaved form drafts in the currently active category and re-syncs inputs from store.

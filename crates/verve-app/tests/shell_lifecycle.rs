@@ -2224,6 +2224,19 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
             let _ = window.draw(cx);
         });
         vcx.simulate_keystrokes("enter");
+        if !local {
+            let discard = vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert_eq!(shell.read(cx).active_route(), RouteId::Settings);
+                assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+                gpui_base::test_support::find(window, &[], &gpui::ElementId::from("confirm"))
+                    .expect("discard settings confirmation")
+                    .bounds()
+                    .center()
+            });
+            vcx.simulate_click(discard, gpui::Modifiers::default());
+            vcx.run_until_parked();
+        }
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
             assert_eq!(shell.read(cx).active_route(), RouteId::Profiles, "{query}");

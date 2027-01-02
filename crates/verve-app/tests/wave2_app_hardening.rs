@@ -297,6 +297,38 @@ fn dirty_sheet_before_close_guards_navigate_replace_and_tray_quit(cx: &mut TestA
 
     let dirty = Arc::new(AtomicBool::new(true));
 
+    // A draft survives category switches and cancelled navigation, even when hidden.
+    cx.update_window(window, |_, window, cx| {
+        use verve_app::features::settings::SettingsCategory;
+        shell.update(cx, |s, cx| {
+            s.navigate_to_settings_category(SettingsCategory::Network, window, cx)
+        });
+        let settings = shell.read(cx).active_settings_view().unwrap();
+        settings.update(cx, |v, cx| v.set_mixed_port_draft("8123", window, cx));
+        shell.update(cx, |s, cx| {
+            s.navigate_to_settings_category(SettingsCategory::Kernel, window, cx)
+        });
+        assert!(!settings.read(cx).has_active_dirty_changes());
+        assert!(!shell.read(cx).confirm_host().read(cx).is_open(cx));
+        shell.update(cx, |s, cx| s.navigate_to_profile("p1", window, cx));
+        assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+        assert_eq!(shell.read(cx).active_route(), RouteId::Settings);
+        shell
+            .read(cx)
+            .shell_handle()
+            .clone()
+            .close_confirm(window, cx);
+        shell.update(cx, |s, cx| {
+            s.navigate_to_settings_category(SettingsCategory::Network, window, cx)
+        });
+        assert!(settings.read(cx).has_active_dirty_changes());
+        settings.update(cx, |v, cx| v.discard_active_dirty_changes(window, cx));
+        shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
+        assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
     // Open a dirty sheet with a standard before_close guard.
     cx.update_window(window, |_, window, cx| {
         let sh = shell.read(cx).shell_handle().clone();

@@ -118,6 +118,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Stop startup recovery if damaged settings or database files cannot be preserved. SQLite lock and I/O errors no longer trigger a rebuild. Saving also protects newer settings installed after startup.
 
+- Ask before discarding unsaved settings when leaving the page, including edits in other categories.
+
 - Pause scheduled updates before replacing a subscription with new or changed unapproved listeners or tunnels.
 - Reject static proxy dialer loops before replacing the active configuration.
 - Read FlClash SQLite profiles and rules with text sort keys, restore hyphenated rule names and identify the source dependencies of custom profiles during import.

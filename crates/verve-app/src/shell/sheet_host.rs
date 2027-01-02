@@ -92,6 +92,19 @@ pub struct ConfirmDialogSpec {
 }
 
 impl ConfirmDialogSpec {
+    pub(super) fn discard_changes(
+        description: impl Into<SharedString>,
+        on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::new(
+            rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+            description,
+            rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
+            on_confirm,
+        )
+        .destructive(true)
+    }
+
     /// Creates a confirmation dialog specification.
     pub fn new(
         title: impl Into<SharedString>,
@@ -804,16 +817,13 @@ impl ShellHandle {
         let shell_close = self.clone();
         let sheet_host_for_cancel = self.sheet_host.clone();
         self.open_confirm(
-            ConfirmDialogSpec::new(
-                rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+            ConfirmDialogSpec::discard_changes(
                 rust_i18n::t!("common.unsaved_changes.description").into_owned(),
-                rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
                 move |window, cx| {
                     on_discard(window, cx);
                     shell_close.close_sheet(window, cx);
                 },
             )
-            .destructive(true)
             .on_cancel(move |_, cx| {
                 let _ = sheet_host_for_cancel.update(cx, |host, _| {
                     host.clear_pending_after_close();
