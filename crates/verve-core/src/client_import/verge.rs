@@ -1282,6 +1282,8 @@ fn collect_nyanpasu_v2_transforms(
     (merge, script)
 }
 
+mod snapshots;
+
 fn plan_nyanpasu_v2_profiles(
     ctx: &mut ReadContext<'_>,
     index: &Mapping,
@@ -1346,14 +1348,6 @@ fn plan_nyanpasu_v2_profiles(
                         continue;
                     };
                     let cfg_type = get_str(cfg, "type").unwrap_or("file");
-                    if cfg_type.eq_ignore_ascii_case("composition") {
-                        ctx.notes.push(ClientImportNote::PartialMapping {
-                            detail: format!(
-                                "Nyanpasu composition profile `{name}` cannot be imported as a single YAML profile and was skipped"
-                            ),
-                        });
-                        continue;
-                    }
                     if !cfg_type.eq_ignore_ascii_case("file") {
                         continue;
                     }
@@ -1511,6 +1505,7 @@ fn plan_nyanpasu_v2_profiles(
             }
         }
     }
+    snapshots::append(ctx, index, plan, current_uid.as_deref());
 }
 
 // --- Nyanpasu v1 + v2 settings (`nyanpasu-config.yaml` / `application.yaml` + clash config) ---

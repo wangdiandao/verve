@@ -98,8 +98,10 @@ fn convert(
     let mut groups = Vec::new();
     let mut names = HashSet::new();
     let mut positions = HashSet::new();
+    let mut references = BTreeMap::new();
     let mut bindings: Vec<NodeSource> = Vec::new();
     let mut count = 0;
+    let mut constraints = Vec::new();
     while let Some(g) = cursor.next().ok()? {
         let name: String = g.get(0).ok()?;
         let kind: String = g.get(1).ok()?;
@@ -108,6 +110,7 @@ fn convert(
         if kind != "select"
             || name.trim() != name
             || name.is_empty()
+            || matches!(name.as_str(), "DIRECT" | "REJECT")
             || name.contains(',')
             || !names.insert(name.clone())
             || !positions.insert(order)
@@ -117,20 +120,31 @@ fn convert(
             return None;
         }
         let proxies = g.get::<_, Option<String>>(2).ok()?;
-        let proxies: Vec<String> = serde_json::from_str(proxies.as_deref().unwrap_or("[]")).ok()?;
-        if proxies
-            .iter()
-            .any(|p| !matches!(p.as_str(), "DIRECT" | "REJECT"))
-        {
+        if proxies.as_ref().is_some_and(|raw| raw.len() > 1024 * 1024) {
             return None;
         }
-        let raw: String = g.get(3).ok()?;
+        let proxies: Vec<String> = serde_json::from_str(proxies.as_deref().unwrap_or("[]")).ok()?;
+        if proxies.len() > 66 {
+            return None;
+        }
+        references.insert(
+            name.clone(),
+            proxies
+                .iter()
+                .filter(|p| !matches!(p.as_str(), "DIRECT" | "REJECT"))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let raw = g
+            .get::<_, Option<String>>(3)
+            .ok()?
+            .unwrap_or_else(|| "[]".into());
         if raw.len() > 1024 * 1024 {
             return None;
         }
         let uses: Vec<String> = serde_json::from_str(&raw).ok()?;
         count += uses.len();
-        if uses.is_empty() || count > 64 {
+        if (uses.is_empty() && proxies.is_empty()) || count > 64 {
             return None;
         }
         let mut last = None;
@@ -152,16 +166,41 @@ fn convert(
                     });
                     bindings.len() - 1
                 });
-            if last.is_some_and(|prev| prev >= pos) {
-                return None;
+            if let Some(prev) = last.replace(pos) {
+                constraints.push((prev, pos));
             }
-            last = Some(pos);
             bindings[pos].all_nodes.as_mut()?.groups.push(name.clone());
         }
         groups.push(json!({"name":name,"type":"select","proxies":proxies}));
     }
-    if groups.is_empty() || rules.is_empty() {
+    if bindings.is_empty() || rules.is_empty() {
         return None;
+    }
+    // Find one provider order that respects each group's local ordering.
+    // The first occurrence breaks ties between otherwise independent sources.
+    let mut emitted = HashSet::new();
+    let mut ordered = Vec::with_capacity(bindings.len());
+    let mut pending = bindings.into_iter().map(Some).collect::<Vec<_>>();
+    while ordered.len() < pending.len() {
+        let pos = (0..pending.len()).find(|i| {
+            pending[*i].is_some()
+                && !constraints
+                    .iter()
+                    .any(|(before, after)| after == i && !emitted.contains(before))
+        })?;
+        emitted.insert(pos);
+        ordered.push(pending[pos].take()?);
+    }
+    // Resolve leaves first. A remaining component has a cycle or an unknown member.
+    let mut resolved = HashSet::new();
+    while !references.is_empty() {
+        let leaf = references
+            .iter()
+            .find(|(_, members)| members.iter().all(|m| resolved.contains(m)))?
+            .0
+            .clone();
+        references.remove(&leaf);
+        resolved.insert(leaf);
     }
     for (idx, rule) in rules.iter().enumerate() {
         let parts = rule.split(',').collect::<Vec<_>>();
@@ -169,10 +208,23 @@ fn convert(
         let target = match parts.as_slice() {
             ["MATCH", target] if last => target,
             [
-                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD",
+                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME" | "PROCESS-PATH",
                 payload,
                 target,
             ] if !last && !payload.trim().is_empty() => target,
+            ["IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR", cidr, target]
+            | [
+                "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR",
+                cidr,
+                target,
+                "no-resolve",
+            ] if !last && valid_network(cidr, parts[0]) => target,
+            ["DST-PORT" | "SRC-PORT", port, target]
+                if !last && port.parse::<u16>().is_ok_and(|p| p > 0) =>
+            {
+                target
+            }
+            ["NETWORK", "TCP" | "UDP" | "tcp" | "udp", target] if !last => target,
             _ => return None,
         };
         if !matches!(*target, "DIRECT" | "REJECT") && !names.contains(*target) {
@@ -187,6 +239,19 @@ fn convert(
         rule_count: rules.len(),
         selected: false,
         yaml: serde_yaml_ng::to_string(&base).ok()?,
-        bindings,
+        bindings: ordered,
     })
+}
+
+fn valid_network(value: &str, kind: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let (Ok(ip), Ok(bits)) = (address.parse::<std::net::IpAddr>(), prefix.parse::<u8>()) else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(_) => kind != "IP-CIDR6" && bits <= 32,
+        std::net::IpAddr::V6(_) => bits <= 128,
+    }
 }
