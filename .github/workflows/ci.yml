@@ -84,6 +84,11 @@ jobs:
           shared-key: windows-checks
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Verify Cargo worktree isolation
+        if: steps.changes.outputs.rust == 'true'
+        shell: pwsh
+        run: ./scripts/tests/cargo-worktree.ps1
+
       - name: Check formatting
         if: steps.changes.outputs.rust == 'true'
         run: cargo fmt --all --check
