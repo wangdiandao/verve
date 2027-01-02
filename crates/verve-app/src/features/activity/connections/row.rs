@@ -128,7 +128,9 @@ pub(crate) fn render_table_header(
 
     div()
         .w_full()
+        .flex_none()
         .h(px(42.0))
+        .rounded_t(px(24.0))
         .px(px(20.0))
         .bg(tokens.surface_container)
         .flex()
@@ -583,7 +585,9 @@ pub(crate) fn render_stats_table_header(
 
     div()
         .w_full()
+        .flex_none()
         .h(px(42.0))
+        .rounded_t(px(24.0))
         .px(px(20.0))
         .bg(tokens.surface_container)
         .flex()

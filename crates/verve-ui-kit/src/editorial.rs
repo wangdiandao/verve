@@ -441,7 +441,87 @@ impl RenderOnce for EditorialSplitButton {
 // PageCanvas & EditorialHeader
 // ============================================================================
 
-/// Centered generous-margin editorial layout container (`max-width: 840px` or `940px` wide)
+/// Shared geometry for scrollable pages, fixed toolbars and virtual rows.
+#[derive(Clone, Copy)]
+pub struct PageLayout {
+    viewport: Pixels,
+    max_width: Pixels,
+    gutter: Pixels,
+    step: f32,
+}
+
+const PAGE_WIDTH: f32 = 920.0;
+const WIDE_PAGE_WIDTH: f32 = 1080.0;
+
+impl PageLayout {
+    /// Reads the same local density as the Material controls on this page.
+    pub fn current(window: &Window, cx: &App) -> Self {
+        Self::new(
+            window.viewport_size().width,
+            UiDensity::from_material_density(current_material_theme(window, cx).layout.density),
+        )
+    }
+
+    fn new(viewport: Pixels, density: UiDensity) -> Self {
+        let step = density.spacing_step();
+        let base = (16.0 + (f32::from(viewport) - 760.0) / 12.0).clamp(16.0, 28.0);
+        Self {
+            viewport,
+            max_width: px(PAGE_WIDTH),
+            gutter: px(base.round() + step * 4.0),
+            step,
+        }
+    }
+
+    /// Uses the wider column for node grids and data tables.
+    pub fn wide(mut self) -> Self {
+        self.max_width = px(WIDE_PAGE_WIDTH);
+        self
+    }
+
+    /// Available width inside both gutters.
+    pub fn content_width(self) -> Pixels {
+        (self.viewport.min(self.max_width) - self.gutter * 2.0).max(px(0.0))
+    }
+
+    /// Top inset shared by page navigation and content.
+    pub fn top(self) -> Pixels {
+        px(12.0 + self.step * 4.0)
+    }
+
+    /// A centered page column without vertical spacing.
+    pub fn column(self) -> gpui::Div {
+        div()
+            .w_full()
+            .max_w(self.max_width)
+            .mx_auto()
+            .px(self.gutter)
+    }
+}
+
+#[cfg(test)]
+mod page_layout_tests {
+    use super::*;
+
+    #[test]
+    fn content_width_tracks_gutters_density_and_column_limits() {
+        for (density, narrow, standard, wide) in [
+            (UiDensity::Compact, 736.0, 872.0, 1032.0),
+            (UiDensity::Standard, 728.0, 864.0, 1024.0),
+            (UiDensity::Comfortable, 720.0, 856.0, 1016.0),
+        ] {
+            let small = PageLayout::new(px(760.0), density);
+            assert_eq!(small.content_width(), px(narrow));
+            assert_eq!(small.wide().content_width(), px(narrow));
+            let large = PageLayout::new(px(1920.0), density);
+            assert_eq!(large.content_width(), px(standard));
+            assert_eq!(large.wide().content_width(), px(wide));
+            assert_eq!(PageLayout::new(px(0.0), density).content_width(), px(0.0));
+        }
+    }
+}
+
+/// Centered editorial layout container
 /// with bottom breathing clearance for [`FloatingActionDock`].
 #[derive(IntoElement)]
 pub struct PageCanvas {
@@ -459,11 +539,11 @@ impl Default for PageCanvas {
 }
 
 impl PageCanvas {
-    /// Creates a standard Editorial Sanctuary canvas (`max-width: 840px`, `24px` vertical rhythm,
+    /// Creates a standard Editorial Sanctuary canvas (`max-width: 920px`, `24px` vertical rhythm,
     /// `12px` top padding, `108px` bottom clearance for a floating action dock).
     pub fn new() -> Self {
         Self {
-            max_width: px(840.0),
+            max_width: px(PAGE_WIDTH),
             gap: px(24.0),
             padding_top: px(12.0),
             bottom_clearance: px(108.0),
@@ -471,9 +551,9 @@ impl PageCanvas {
         }
     }
 
-    /// Switches to the wider editorial column (`940px`) suited for node lists and data streams.
+    /// Switches to the wider editorial column (`1080px`) suited for node lists and data streams.
     pub fn wide(mut self) -> Self {
-        self.max_width = px(940.0);
+        self.max_width = px(WIDE_PAGE_WIDTH);
         self
     }
 
@@ -510,17 +590,12 @@ impl ParentElement for PageCanvas {
 
 impl RenderOnce for PageCanvas {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let step =
-            UiDensity::from_material_density(current_material_theme(window, cx).layout.density)
-                .spacing_step();
-        let pad_x = px(28.0 + step * 6.0);
-        let pad_top = (self.padding_top + px(step * 4.0)).max(px(4.0));
-        let gap = (self.gap + px(step * 6.0)).max(px(10.0));
-        div()
-            .w_full()
-            .max_w(self.max_width)
-            .mx_auto()
-            .px(pad_x)
+        let mut layout = PageLayout::current(window, cx);
+        layout.max_width = self.max_width;
+        let pad_top = (self.padding_top + px(layout.step * 4.0)).max(px(4.0));
+        let gap = (self.gap + px(layout.step * 4.0)).max(px(10.0));
+        layout
+            .column()
             .pt(pad_top)
             .pb(self.bottom_clearance)
             .flex()
@@ -2108,6 +2183,7 @@ pub struct EmptyCanvas {
     icon_shape: MaterialShape,
     action: Option<AnyElement>,
     secondary_action: Option<AnyElement>,
+    inline: bool,
 }
 
 impl EmptyCanvas {
@@ -2120,7 +2196,14 @@ impl EmptyCanvas {
             icon_shape: MaterialShape::SoftBurst,
             action: None,
             secondary_action: None,
+            inline: false,
         }
+    }
+
+    /// Keeps the title and actions together when vertical space is limited.
+    pub fn inline(mut self, inline: bool) -> Self {
+        self.inline = inline;
+        self
     }
 
     /// Assigns an explicit stable [`ElementId`] forwarded to [`gpui_material::EmptyView`].
@@ -2160,6 +2243,23 @@ impl RenderOnce for EmptyCanvas {
         let id = self.id.unwrap_or_else(|| {
             ElementId::Name(SharedString::from(format!("empty:{}", self.title)))
         });
+        if self.inline {
+            return div()
+                .id(id)
+                .w_full()
+                .px(px(12.0))
+                .py(px(16.0))
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .items_center()
+                .gap(px(12.0))
+                .children(self.icon)
+                .child(Text::title_medium(self.title))
+                .children(self.action)
+                .children(self.secondary_action)
+                .into_any_element();
+        }
         let mut view = EmptyView::new(id, self.title)
             .icon_container_shape(self.icon_shape)
             .icon_container_color_role(
@@ -2175,7 +2275,7 @@ impl RenderOnce for EmptyCanvas {
         if let Some(secondary) = self.secondary_action {
             view = view.secondary_action(secondary);
         }
-        div().w_full().py(px(16.0)).child(view)
+        div().w_full().child(view).into_any_element()
     }
 }
 

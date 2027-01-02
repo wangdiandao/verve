@@ -103,6 +103,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Changed
 
+- Align desktop pages, alerts and toolbars, and keep filters, table headers and sheet actions usable in smaller windows.
+
 - Reduce desktop worker threads on many-core machines, defer visual initialization on silent startup and skip unchanged tray menus.
 
 - Manage reusable fragments and review affected profiles from the Rules toolbar.

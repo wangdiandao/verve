@@ -1833,6 +1833,7 @@ impl AppShell {
 
         let nav_pills = self.render_top_nav_pills(compact_nav, tokens, window, cx);
         let split_slot = div()
+            .pl(px(12.0))
             .flex_none()
             .flex()
             .flex_row()
@@ -1862,6 +1863,7 @@ impl AppShell {
 
     fn render_runtime_alert_banner(
         &self,
+        window: &Window,
         runtime: &RuntimeSlice,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -1928,13 +1930,15 @@ impl AppShell {
                 });
             });
 
+        let layout = verve_ui_kit::PageLayout::current(window, cx);
+        let layout = match self.active_route() {
+            RouteId::Proxies | RouteId::Activity => layout.wide(),
+            _ => layout,
+        };
         Some(
-            div()
+            layout
+                .column()
                 .flex_none()
-                .w_full()
-                .max_w(px(840.0))
-                .mx_auto()
-                .px(px(28.0))
                 .pt(px(8.0))
                 .child(banner)
                 .into_any_element(),
@@ -2593,7 +2597,8 @@ impl Render for AppShell {
         {
             content_outlet = content_outlet.child(crash_banner);
         }
-        if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, &tokens, cx) {
+        if let Some(alert_banner) = self.render_runtime_alert_banner(window, &runtime, &tokens, cx)
+        {
             content_outlet = content_outlet.child(alert_banner);
         }
         content_outlet = content_outlet.child(

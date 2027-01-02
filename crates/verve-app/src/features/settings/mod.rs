@@ -634,23 +634,46 @@ impl SettingsView {
         cx.refresh_windows();
     }
 
-    fn render_category_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_category_switcher(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
         let active = self.active_category;
         let active_id = active.id_str();
         let nav_label = rust_i18n::t!("settings.category_nav_label").into_owned();
 
+        let english = crate::i18n::current_locale() == crate::i18n::AppLocale::EnUs;
+        let short =
+            english && verve_ui_kit::PageLayout::current(window, cx).content_width() < px(840.0);
+        let show_icons = !english || short;
         let switcher = ModeButtonGroup::new(
             "settings-category-tabs",
             nav_label,
             SettingsCategory::ALL.iter().map(|cat| {
                 let sym = cat.symbol();
                 let filled = *cat == active;
-                ModeOption::new(cat.id_str(), cat.localized_label())
-                    .icon(move || symbol_icon_state(sym, filled).size(px(16.0)))
+                let option = ModeOption::new(
+                    cat.id_str(),
+                    if short {
+                        cat.short_label()
+                    } else {
+                        cat.localized_label()
+                    },
+                );
+                if show_icons {
+                    option.icon(move || symbol_icon_state(sym, filled).size(px(16.0)))
+                } else {
+                    option
+                }
             }),
         )
-        .size(ControlSize::Small)
+        .size(if !show_icons {
+            ControlSize::ExtraSmall
+        } else {
+            ControlSize::Small
+        })
         .selected(active_id)
         .on_change(move |selected, _, cx| {
             if let Some(category) = SettingsCategory::from_id_str(selected.as_ref()) {
@@ -666,7 +689,6 @@ impl SettingsView {
             .flex()
             .flex_row()
             .justify_center()
-            .pt(px(4.0))
             .items_center()
             .flex_wrap()
             .gap(px(8.))
@@ -760,7 +782,7 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let notices = self.render_store_notices(cx);
-        let switcher = self.render_category_switcher(cx);
+        let switcher = self.render_category_switcher(window, cx);
         let form_body = match self.active_category {
             SettingsCategory::Network => {
                 self.render_network_category(window, cx).into_any_element()
@@ -778,8 +800,9 @@ impl Render for SettingsView {
         let has_dirty = self.has_active_dirty_changes();
         let dirty_dock = has_dirty.then(|| self.render_dirty_save_dock(cx));
 
-        let mut canvas =
-            PageCanvas::new().bottom_clearance(if has_dirty { px(108.0) } else { px(48.0) });
+        let mut canvas = PageCanvas::new()
+            .gap(px(16.0))
+            .bottom_clearance(if has_dirty { px(108.0) } else { px(48.0) });
         if !notices.is_empty() {
             canvas = canvas.child(
                 div()

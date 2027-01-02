@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Global, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, SharedString, Styled, Subscription, Window,
-    div, px,
+    IntoElement, KeyBinding, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::{
@@ -343,6 +343,7 @@ pub struct ActivityView {
     pub(crate) shell: ShellHandle,
     focus_handle: FocusHandle,
     active_tab: ActivityTab,
+    tab_scroll: gpui::ScrollHandle,
     tab_transition_dir: i8,
     tab_transition_gen: u64,
     active_lease: Option<UiTelemetryLease>,
@@ -386,6 +387,7 @@ impl ActivityView {
             shell,
             focus_handle,
             active_tab: ActivityTab::Connections,
+            tab_scroll: gpui::ScrollHandle::new(),
             tab_transition_dir: 0,
             tab_transition_gen: 0,
             active_lease: initial_lease,
@@ -443,6 +445,7 @@ impl ActivityView {
         self.tab_transition_dir = (next.tab_index() - self.active_tab.tab_index()).signum();
         self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.active_tab = next;
+        self.tab_scroll = gpui::ScrollHandle::new();
         // Drop previous lease before acquiring the new tab's lease.
         self.active_lease = None;
         match next {
@@ -1044,6 +1047,36 @@ impl ActivityView {
     }
 }
 
+// When alerts and an expanded search consume most of a short window, let the
+// filters scroll with the table rather than pushing rows behind the dock.
+fn tab_body(
+    scroll: &gpui::ScrollHandle,
+    header: impl IntoElement,
+    data: impl IntoElement,
+) -> AnyElement {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .id("activity-body")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(header)
+                .child(data),
+        )
+        .child(gpui_material::Scrollbar::vertical(
+            "activity-body-scrollbar",
+            scroll,
+        ))
+        .into_any_element()
+}
+
 impl Render for ActivityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
@@ -1102,6 +1135,7 @@ impl Render for ActivityView {
             ActivityTab::Logs => logs::render_logs_tab(self, &tokens, window, cx),
         };
 
+        let layout = verve_ui_kit::PageLayout::current(window, cx).wide();
         div()
             .id("activity-page")
             .key_context(ACTIVITY_KEY_CONTEXT)
@@ -1114,16 +1148,14 @@ impl Render for ActivityView {
             .overflow_hidden()
             .bg(tokens.surface)
             .child(
-                div()
-                    .size_full()
-                    .max_w(px(1080.0))
-                    .mx_auto()
-                    .px(px(28.0))
-                    .pt(px(10.0))
-                    .pb(px(88.0))
+                layout
+                    .column()
+                    .h_full()
+                    .pt(layout.top())
+                    .pb(px(96.0))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .w_full()

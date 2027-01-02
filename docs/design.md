@@ -40,6 +40,8 @@ Priority tiers:
 
 ### 2. Overview (formerly `Home`)
 
+All five pages share gutters that adapt to width and density. Overview, Profiles, and Settings use a 920 px maximum width. Proxies and Activity use 1080 px. Runtime alerts align with the current page. Narrow windows prioritize category names and primary actions, wrapping filters and metrics as groups. Short windows reserve space for headers, data, and bottom actions. Sheet actions can wrap. Overview groups transfer rates, the chart, totals and time controls in one panel. The status row omits unavailable readings.
+
 | Audited Feature | Tier | Rationale & Handling |
 | --- | :---: | --- |
 | Proxy mode selector (`Rule` / `Global` / `Direct`) | **P0** | Primary control card on Overview. |
