@@ -1182,6 +1182,8 @@ settings:
     startup_registration_failed_toast: "启动时有 %{count} 个全局快捷键注册失败，请前往「设置 → 常规」查看"
     cleared_toast: "已清空全部全局快捷键"
     conflict_windows_reserved: "系统保留快捷键"
+    duplicate: "与「%{action}」重复"
+    keep_only: "仅保留此项"
     conflict_ime: "输入法冲突"
     conflict_in_app: "与应用内快捷键冲突"
   panel:

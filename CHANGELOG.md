@@ -14,6 +14,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Check GitHub, YouTube, Netflix and ChatGPT endpoints over the system route or a proxy group’s current node, with per-host evidence and a timestamp.
 
+- Highlight duplicate global hotkeys before saving and keep a shortcut on one action with a single click.
+
 - Import a subscription from a local QR image after reviewing its origin, or show a remote subscription as a QR code after confirmation.
 
 - Inspect Windows UWP loopback permissions and the local proxy listener, then grant or revoke an exemption for a single app.

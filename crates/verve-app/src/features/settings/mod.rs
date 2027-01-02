@@ -585,6 +585,10 @@ impl SettingsView {
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
         .loading(saving)
+        .disabled(
+            self.active_category == SettingsCategory::General
+                && !self.duplicate_hotkeys().is_empty(),
+        )
         .on_activate(move |window, cx| {
             let _ = save_view.update(cx, |this, cx| {
                 this.save_active_dirty_changes(window, cx);

@@ -3683,6 +3683,77 @@ fn settings_hotkeys_surface_startup_errors_in_app_conflicts_and_f24_plus_parity(
             Some("shortcut already registered by another application")
         );
 
+        // Cancel keeps the system error. A duplicate draft marks both rows before any save.
+        settings_view.update(cx, |v, cx| {
+            v.start_hotkey_recording(HotkeyAction::ToggleWindow, window, cx);
+            v.cancel_hotkey_recording(cx);
+            assert!(v.hotkey_action_error(HotkeyAction::ToggleWindow).is_some());
+            v.start_hotkey_recording(HotkeyAction::ToggleSystemProxy, window, cx);
+            assert!(v.record_hotkey_keystroke(&gpui::Keystroke::parse("ctrl-k").unwrap(), cx));
+        });
+        let _ = window.draw(cx);
+        for id in [
+            "settings-hotkey-duplicate-toggle-system-proxy",
+            "settings-hotkey-duplicate-toggle-tun",
+        ] {
+            assert!(gpui_base::test_support::find(window, &[], &ElementId::from(id)).is_some());
+        }
+        assert!(!settings_view.update(cx, |v, cx| v.save_active_dirty_changes(window, cx)));
+        assert!(
+            store
+                .read(cx)
+                .settings()
+                .syncable
+                .hotkeys
+                .toggle_system_proxy
+                .is_none()
+        );
+
+        // Three equivalent shortcuts and a second independent duplicate group.
+        settings_view.update(cx, |v, cx| {
+            v.set_hotkey_inputs(
+                "Shift+Ctrl+V",
+                "Ctrl+Shift+V",
+                "ctrl+shift+v",
+                "Ctrl++",
+                "Ctrl+Plus",
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+        for id in [
+            "settings-hotkey-keep-toggle-system-proxy",
+            "settings-hotkey-duplicate-cycle-proxy-mode",
+        ] {
+            assert!(gpui_base::test_support::find(window, &[], &ElementId::from(id)).is_some());
+        }
+        settings_view.update(cx, |v, cx| {
+            v.keep_only_hotkey(HotkeyAction::ToggleSystemProxy, cx);
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleWindow), "");
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleTun), "");
+            assert_eq!(
+                v.hotkey_draft(HotkeyAction::ToggleSystemProxy),
+                "Ctrl+Shift+V"
+            );
+            assert_eq!(v.hotkey_draft(HotkeyAction::CycleProxyMode), "Ctrl++");
+            assert_eq!(v.hotkey_draft(HotkeyAction::RestartKernel), "Ctrl+Plus");
+            assert!(!v.apply_hotkeys_form(window, cx));
+            v.clear_hotkey_draft(HotkeyAction::RestartKernel, cx);
+        });
+        let _ = window.draw(cx);
+        for id in [
+            "settings-hotkey-duplicate-toggle-system-proxy",
+            "settings-hotkey-duplicate-cycle-proxy-mode",
+        ] {
+            assert!(gpui_base::test_support::find(window, &[], &ElementId::from(id)).is_none());
+        }
+        settings_view.update(cx, |v, cx| {
+            v.discard_active_dirty_changes(window, cx);
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleWindow), "Ctrl+F13");
+            assert!(!v.has_active_dirty_changes());
+        });
+
         // 3. Updating hotkeys to `Ctrl+F24` and `Ctrl+Plus` validates and saves cleanly.
         settings_view.update(cx, |v, cx| {
             v.set_hotkey_inputs("Ctrl+F24", "Ctrl+Plus", "", "", "", window, cx);

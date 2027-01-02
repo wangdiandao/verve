@@ -14,7 +14,7 @@ use gpui_material::{
     ControlSize, ListSection, SemanticTone, Switch, Text,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::config::HotkeysConfig;
+use verve_core::config::{HotkeysConfig, normalize_hotkey_shortcut};
 use verve_core::sys::{HotkeyAction, HotkeyConflictWarning, HotkeySpec, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
@@ -573,6 +573,37 @@ impl SettingsView {
             .unwrap_or("")
     }
 
+    pub(super) fn duplicate_hotkeys(&self) -> Vec<Vec<HotkeyAction>> {
+        let mut groups = BTreeMap::<String, Vec<HotkeyAction>>::new();
+        for (&action, draft) in &self.general.hotkey_drafts {
+            if !draft.is_empty()
+                && let Ok(binding) = normalize_hotkey_shortcut(draft)
+            {
+                groups.entry(binding).or_default().push(action);
+            }
+        }
+        groups
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .collect()
+    }
+
+    /// Clears other drafts with the same normalized shortcut, preserving unrelated bindings.
+    pub fn keep_only_hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        if let Some(group) = self
+            .duplicate_hotkeys()
+            .into_iter()
+            .find(|group| group.contains(&action))
+        {
+            self.general.recording_action = None;
+            for other in group {
+                if other != action {
+                    self.clear_hotkey_draft(other, cx);
+                }
+            }
+        }
+    }
+
     /// Enters live keystroke recording mode for `action` and focuses the recorder pill.
     pub fn start_hotkey_recording(
         &mut self,
@@ -588,7 +619,6 @@ impl SettingsView {
             .clone();
         self.general.recording_action = Some(action);
         self.general.hotkeys_form_error = None;
-        self.general.hotkey_action_errors.remove(&action);
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -1171,6 +1201,7 @@ impl SettingsView {
         });
 
         let mut revealed_list = ListSection::segmented("settings-hotkeys-form-list");
+        let duplicates = self.duplicate_hotkeys();
 
         for action in ALL_HOTKEY_ACTIONS {
             let slug = hotkey_action_id_slug(action);
@@ -1274,7 +1305,43 @@ impl SettingsView {
                         .emphasized(true)
                         .color(ColorRole::OnSurface),
                 );
-            if let Some(err) = action_error {
+            if let Some(other) = duplicates
+                .iter()
+                .find(|group| group.contains(&action))
+                .and_then(|group| group.iter().copied().find(|&other| other != action))
+            {
+                let keep_view = cx.weak_entity();
+                let message = rust_i18n::t!(
+                    "settings.hotkeys.duplicate",
+                    action = rust_i18n::t!(hotkey_action_label_key(other))
+                )
+                .into_owned();
+                label_col = label_col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            validation_error_pill(message).id(SharedString::from(format!(
+                                "settings-hotkey-duplicate-{slug}"
+                            ))),
+                        )
+                        .child(
+                            Button::tonal(
+                                SharedString::from(format!("settings-hotkey-keep-{slug}")),
+                                rust_i18n::t!("settings.hotkeys.keep_only").into_owned(),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .disabled(self.general.hotkeys_saving)
+                            .on_activate(move |_, cx| {
+                                let _ = keep_view.update(cx, |this, cx| {
+                                    this.keep_only_hotkey(action, cx);
+                                });
+                            }),
+                        ),
+                );
+            } else if let Some(err) = action_error {
                 label_col = label_col.child(
                     validation_error_pill(err)
                         .id(SharedString::from(format!("settings-hotkey-error-{slug}"))),
@@ -1343,6 +1410,7 @@ impl SettingsView {
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
         .loading(apply_busy)
+        .disabled(!duplicates.is_empty())
         .on_activate(move |window, cx| {
             let _ = apply_view.update(cx, |this, cx| {
                 this.apply_hotkeys_form(window, cx);
