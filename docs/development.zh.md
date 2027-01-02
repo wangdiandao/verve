@@ -146,6 +146,8 @@ Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.
 ./scripts/build-nsis-installer.ps1
 
 # 仅执行负载暂存与侧车校验（未安装 makensis 时也可验证打包管线）
+cargo build --locked -p verve-app -p verve-core -p verve-service
+./scripts/tests/windows-maintenance.ps1
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
 

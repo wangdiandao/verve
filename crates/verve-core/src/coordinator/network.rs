@@ -295,7 +295,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// the System Proxy Guard is enabled; the guard only controls whether drift is re-applied
     /// (on its own configurable interval).
     pub(super) async fn reconcile_runtime_state_if_due(&mut self) {
-        if !self.kernel_expected_running || !self.supervisor.is_running() {
+        if self.host_suspended() || !self.kernel_expected_running || !self.supervisor.is_running() {
             return;
         }
 
@@ -519,7 +519,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// counts, attempting bounded TUN self-heal when TUN died across sleep, refreshing proxies,
     /// clearing offline profile refresh backoffs, and asynchronously refreshing host netinfo.
     pub(super) async fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
-        self.system_suspended = false;
         if reason == "network_changed" {
             if self
                 .last_network_change_recovery

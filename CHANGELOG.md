@@ -28,6 +28,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Build named multi-hop routes from static nodes, reorder hops and select the routes in groups or rules without changing source nodes.
 
+- Protect other Windows installations and proxy settings during upgrades, uninstall and crash recovery. Defer network recovery until wake.
+
 - Edit nodes, groups, rules and both provider types in the raw profile workbench with reference checks and undo.
 
 - Verify new connections after saving a quick rule, inspect the matched route, close the original connection or undo the edit.

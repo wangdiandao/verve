@@ -35,6 +35,8 @@ Workspace 内全部 Crate 统一使用根清单 `[workspace.package]` 的语义�
 
 ## Windows 安装包方案（锁定 NSIS）
 
+构建时一并编译 `verve-recover.exe`，安装与卸载时从 NSIS 私有临时目录调用。它不进入便携压缩包。替换文件前核对应用进程与服务的路径，遇到其他目录的副本则停止维护。
+
 Windows 平台安装包统一锁定为 **NSIS 3.x（MUI2）** 方案，不引入 WiX/MSI 或多套并行安装包格式：
 
 - **安装脚本与图标**：[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi) 与多分辨率图标 [`packaging/windows/verve.ico`](../packaging/windows/verve.ico)。

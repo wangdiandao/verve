@@ -1,5 +1,6 @@
 //! Normalized host OS events and broadcast event bus.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ pub struct OsEventBus {
     tx: broadcast::Sender<OsEvent>,
     deep_link_tx: broadcast::Sender<String>,
     suspend_tx: broadcast::Sender<()>,
+    suspended: Arc<AtomicBool>,
     session_end_ack: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -53,12 +55,16 @@ impl OsEventBus {
             tx,
             deep_link_tx,
             suspend_tx,
+            suspended: Arc::default(),
             session_end_ack: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
     /// Emits `event` to all active subscribers and returns the number of notified receivers.
     pub fn emit(&self, event: OsEvent) -> usize {
+        if event == OsEvent::WakeUp {
+            self.suspended.store(false, Ordering::Release);
+        }
         self.tx.send(event).unwrap_or(0)
     }
 
@@ -70,7 +76,13 @@ impl OsEventBus {
     /// Emits a host power-suspend notification (e.g. Windows `PBT_APMSUSPEND` / S0ix entry)
     /// without breaking exhaustive matches on [`OsEvent`].
     pub fn emit_suspend(&self) -> usize {
+        self.suspended.store(true, Ordering::Release);
         self.suspend_tx.send(()).unwrap_or(0)
+    }
+
+    /// Latest host power state, independent of the order in which the two queues drain.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
     }
 
     /// Subscribes to host power-suspend notifications emitted on this bus.

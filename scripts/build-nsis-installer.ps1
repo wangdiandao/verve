@@ -5,10 +5,10 @@
 
 .DESCRIPTION
     1. Resolves workspace version from Cargo.toml (unless -Version is explicitly passed).
-    2. Builds `verve-app` and `verve-service` in release mode (unless -SkipBuild is set).
+    2. Builds `verve-app`, `verve-service` and `verve-recover` in release mode (unless -SkipBuild is set).
     3. Fetches and SHA-256 verifies the pinned Mihomo sidecar via `scripts/fetch-mihomo.ps1` and
        the default GeoData databases via `scripts/fetch-geodata.ps1`.
-    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `geodata\*`, `verve.ico`,
+    4. Stages `verve-app.exe`, `verve-service.exe`, `verve-recover.exe`, `mihomo.exe`, `geodata\*`, `verve.ico`,
        `LICENSE`, and `THIRD-PARTY-LICENSES.txt`.
     5. Compiles `packaging/windows/nsis/verve.nsi` with `makensis.exe` (unless -StageOnly is set).
     6. Packs the portable zip: a top-level `Verve\` folder with the same binaries and notices plus an
@@ -26,7 +26,7 @@
     Destination directory for the compiled NSIS installer and SHA-256 manifests. Defaults to `target/nsis`.
 
 .PARAMETER ReleaseDir
-    Directory containing compiled `verve-app.exe` and `verve-service.exe`. Defaults to `target/release`.
+    Directory containing compiled `verve-app.exe`, `verve-service.exe` and `verve-recover.exe`. Defaults to `target/release`.
 
 .PARAMETER SkipBuild
     Skip `cargo build --release` and reuse existing binaries in `-ReleaseDir`.
@@ -89,10 +89,10 @@ $portableName = "Verve-$Version-windows-$Arch-portable.zip"
 $portablePath = Join-Path $OutDir $portableName
 
 if (-not $SkipBuild) {
-    Write-Host "Building verve-app and verve-service (release)..."
+    Write-Host "Building verve-app, verve-service and verve-recover (release)..."
     Push-Location $repoRoot
     try {
-        & cargo build --locked --release -p verve-app -p verve-service
+        & cargo build --locked --release -p verve-app -p verve-service -p verve-core
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
         }
@@ -101,10 +101,11 @@ if (-not $SkipBuild) {
     }
 }
 
+$recoverExe = Join-Path $ReleaseDir "verve-recover.exe"
 $appExe = Join-Path $ReleaseDir "verve-app.exe"
 $serviceExe = Join-Path $ReleaseDir "verve-service.exe"
 
-foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $thirdPartyFile, $fetchMihomo, $fetchGeodata)) {
+foreach ($required in @($appExe, $serviceExe, $recoverExe, $nsisScript, $iconFile, $licenseFile, $thirdPartyFile, $fetchMihomo, $fetchGeodata)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required packaging input not found: $required"
     }
@@ -117,6 +118,7 @@ if (Test-Path -LiteralPath $stagingDir) {
 New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
 Write-Host "Staging NSIS payload in $stagingDir..."
+Copy-Item -LiteralPath $recoverExe -Destination (Join-Path $stagingDir "verve-recover.exe") -Force
 Copy-Item -LiteralPath $appExe -Destination (Join-Path $stagingDir "verve-app.exe") -Force
 Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $stagingDir "verve-service.exe") -Force
 Copy-Item -LiteralPath $iconFile -Destination (Join-Path $stagingDir "verve.ico") -Force

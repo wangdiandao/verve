@@ -988,6 +988,23 @@ impl<B: SystemProxyBackend + Default> SystemProxyManager<B> {
     }
 }
 
+#[cfg(windows)]
+impl SystemProxyManager<OsSystemProxyBackend> {
+    /// Recover the current user's proxy during installer maintenance.
+    /// A user-owned marker cannot authorize an elevated write to machine policy.
+    pub fn recover_for_maintenance(&self) -> Result<(), SysError> {
+        if !self.marker_path.try_exists()? {
+            return Ok(());
+        }
+        if !crate::platform::sysproxy::is_proxy_settings_per_user() {
+            return Err(SysError::Proxy(
+                "machine-wide proxy policy requires a normal app exit".into(),
+            ));
+        }
+        self.heal_if_crashed().map(|_| ())
+    }
+}
+
 impl<B: SystemProxyBackend> SystemProxyManager<B> {
     /// Creates a manager backed by `backend` and storing its marker in `runtime_dir`.
     pub fn with_backend(runtime_dir: impl AsRef<Path>, backend: B) -> Self {
@@ -1206,22 +1223,20 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
         let own_lan = marker.is_live_takeover(&current);
         let mut restore = marker.original_state();
         let mut changed = own_lan;
-        if marker.takeover_pac_url.is_some() {
-            if !own_lan {
-                restore = SystemProxyState {
-                    connections: restore.connections,
-                    ..current.clone()
-                };
-            }
-            for (name, conn) in current.connections {
-                if marker.is_live_takeover(&conn.to_state()) {
-                    changed = true;
-                    restore.connections.entry(name).or_insert_with(|| {
-                        SystemProxyConnectionState::from_state(&marker.original_state())
-                    });
-                } else {
-                    restore.connections.insert(name, conn);
-                }
+        if !own_lan {
+            restore = SystemProxyState {
+                connections: restore.connections,
+                ..current.clone()
+            };
+        }
+        for (name, conn) in current.connections {
+            if marker.is_live_takeover(&conn.to_state()) {
+                changed = true;
+                restore.connections.entry(name).or_insert_with(|| {
+                    SystemProxyConnectionState::from_state(&marker.original_state())
+                });
+            } else {
+                restore.connections.insert(name, conn);
             }
         }
         if changed {
@@ -1383,6 +1398,37 @@ mod tests {
 
     fn read_marker(manager: &SystemProxyManager<ScriptedBackend>) -> TakeoverMarker {
         serde_json::from_slice(&std::fs::read(manager.marker_path()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn fixed_proxy_heal_checks_lan_and_each_vpn_independently() {
+        let dir = TempDir::new().unwrap();
+        let mut original = corp_original();
+        let vpn = SystemProxyConnectionState {
+            auto_detect: true,
+            ..Default::default()
+        };
+        original.connections.insert("vpn".into(), vpn.clone());
+        let backend = InMemorySystemProxyBackend::new_detailed(original);
+        let manager = SystemProxyManager::with_backend(dir.path(), backend.clone());
+        manager.enable("127.0.0.1", 7897, &[]).unwrap();
+        let owned = SystemProxyConnectionState::from_state(&backend.detailed_snapshot());
+        let mut current = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 7898,
+            ..Default::default()
+        };
+        current.connections.insert("vpn".into(), owned);
+        current.connections.insert(
+            "other".into(),
+            SystemProxyConnectionState::from_state(&current),
+        );
+        backend.apply_detailed(&current).unwrap();
+        assert!(manager.heal_if_crashed().unwrap());
+        current.connections.insert("vpn".into(), vpn);
+        assert_eq!(backend.detailed_snapshot(), current);
+        assert!(!manager.heal_if_crashed().unwrap());
     }
 
     #[test]
@@ -2015,9 +2061,13 @@ mod tests {
             "newly connected RAS/VPN entry missing takeover must trigger drift"
         );
 
-        // Disable restores LAN + CorpVPN's original PAC!
+        // Restore LAN and CorpVPN while preserving the newly added connection.
         manager.disable().unwrap();
-        assert_eq!(backend.detailed_snapshot(), original);
+        let mut expected = original;
+        expected
+            .connections
+            .insert("NewVPN".into(), SystemProxyConnectionState::default());
+        assert_eq!(backend.detailed_snapshot(), expected);
     }
 
     #[test]

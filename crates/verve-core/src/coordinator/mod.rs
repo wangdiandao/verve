@@ -335,8 +335,6 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) update_check_in_flight: bool,
     /// Pending debounced OS wake/network transition `(reason, fire_at)`.
     pub(super) pending_os_transition: Option<(&'static str, tokio::time::Instant)>,
-    /// Whether the OS recently signalled a suspend transition (`PBT_APMSUSPEND`).
-    pub(super) system_suspended: bool,
     /// Last time wake/network recovery attempted a bounded TUN self-heal.
     pub(super) last_tun_wake_recovery: Option<Instant>,
     /// Last time a `network_changed` recovery ran, used to coalesce rapid back-to-back OS bursts.
@@ -680,7 +678,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             webdav_restore_in_flight: false,
             update_check_in_flight: false,
             pending_os_transition: None,
-            system_suspended: false,
             last_tun_wake_recovery: None,
             last_network_change_recovery: None,
             shutdown_completed: false,
@@ -779,8 +776,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.resume_usage().await;
         self.schedule_local_backup();
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
-        self.observe_network();
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
+        self.observe_network();
         let auto_update_interval = self
             .config
             .auto_update_tick_interval_override
@@ -844,16 +841,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 suspend_evt = recv_optional_suspend(&mut suspend_rx), if suspend_rx.is_some() => {
                     match suspend_evt {
-                        Ok(()) => {
-                            tracing::info!("received OS suspend signal; deferring network transitions until wake");
-                            self.system_suspended = true;
-                            self.bindings.invalidate();
-                            self.pending_os_transition = None;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            self.system_suspended = true;
-                            self.bindings.invalidate();
-                            self.pending_os_transition = None;
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if self.host_suspended() {
+                                self.bindings.invalidate();
+                                self.pending_os_transition = None;
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             suspend_rx = None;
@@ -861,7 +853,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 }
                 () = sleep_until_optional(self.pending_os_transition.map(|(_, at)| at)), if self.pending_os_transition.is_some() => {
-                    if let Some((reason, _)) = self.pending_os_transition.take() {
+                    if let Some((reason, _)) = self.pending_os_transition.take()
+                        && !self.host_suspended() {
                         self.handle_os_wake_or_network_change(reason).await;
                         self.observe_network();
                     }
@@ -980,10 +973,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    fn host_suspended(&self) -> bool {
+        self.os_events
+            .as_ref()
+            .is_some_and(OsEventBus::is_suspended)
+    }
+
     fn queue_os_transition(&mut self, reason: &'static str) {
         self.bindings.invalidate();
-        if reason == "wake_up" {
-            self.system_suspended = false;
+        if self.host_suspended() {
+            self.pending_os_transition = None;
+            return;
         }
         let merged_reason = match self.pending_os_transition {
             Some(("wake_up", _)) => "wake_up",

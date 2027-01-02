@@ -63,7 +63,9 @@ Verve 在启动时及之后每 12 小时检查一次 GitHub Releases（在 **设
 
 ### 卸载
 
-在 **Windows 设置 → 应用 → 安装的应用 → Verve → 卸载** 中卸载，或运行 `C:\Program Files\Verve\Uninstall.exe`（加 `/S` 静默卸载）。卸载程序会停止 Verve、删除 Verve 服务及其防火墙规则、关闭仍指向 `127.0.0.1` / `localhost` 的系统代理，并删除程序文件、快捷方式与链接协议注册。
+在 **Windows 设置 → 应用 → 安装的应用 → Verve → 卸载** 中卸载，或运行 `C:\Program Files\Verve\Uninstall.exe`（加 `/S` 静默卸载）。卸载程序会停止 Verve、删除 Verve 服务及其防火墙规则、按接管记录恢复系统代理，并删除程序文件、快捷方式与链接协议注册。
+
+升级与卸载前，请退出其他目录的 Verve。若便携版注册了同名服务，请先从该副本卸载服务。安装程序仅停止目标目录的客户端。当前用户默认数据目录有接管记录时，恢复工具分别检查局域网与 VPN 的固定代理或 PAC，保留后来改用其他代理的连接。使用自定义数据目录或其他账号提权时，请先在原账号正常退出 Verve。
 
 卸载会保留你的数据，重新安装后可直接继续使用。如需彻底删除，请手动删除以下内容：
 
@@ -71,7 +73,7 @@ Verve 在启动时及之后每 12 小时检查一次 GitHub Releases（在 **设
 | --- | --- |
 | `%LOCALAPPDATA%\Verve\Verve\data` | 配置、覆写、设置、日志、备份 |
 | `%ProgramData%\Verve` | 服务日志与运行文件（仅在安装过 TUN 服务时存在） |
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Verve` | 开机自启项（仅在开启 **开机自启** 时存在；卸载前在 Verve 中关闭即可避免残留） |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Verve` | 自启项（卸载时仅清除指向本安装目录的标准启动命令） |
 
 <a id="portable"></a>
 

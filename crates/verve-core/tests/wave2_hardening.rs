@@ -661,6 +661,27 @@ async fn wake_and_network_change_preserve_fakeip_and_cooldown_coalesces_network_
     handle.bus().activate_profile(&profile.id).await.unwrap();
     handle.bus().start_kernel().await.unwrap();
 
+    // An adapter disappearing during sleep is not a wake signal.
+    os_events.emit_suspend();
+    os_events.emit(OsEvent::NetworkChanged);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(kernel.state.flush_dns_calls.load(Ordering::SeqCst), 0);
+    assert!(kernel.state.closed_connections.lock().unwrap().is_empty());
+
+    // Queued suspend notifications cannot undo a later wake.
+    os_events.emit_suspend();
+    os_events.emit(OsEvent::WakeUp);
+    os_events.emit(OsEvent::NetworkChanged);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while kernel.state.flush_dns_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    kernel.state.flush_dns_calls.store(0, Ordering::SeqCst);
+    kernel.state.closed_connections.lock().unwrap().clear();
+
     // 1. First genuine NetworkChanged closes stale sockets and flushes regular DNS,
     //    but MUST NOT flush Fake-IP mappings.
     os_events.emit(OsEvent::NetworkChanged);
