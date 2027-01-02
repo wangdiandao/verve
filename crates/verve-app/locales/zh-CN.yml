@@ -177,6 +177,7 @@ editor:
   severity_hint: "提示"
 
 tray:
+  go_to: "前往"
   show_window: "显示 Verve"
   hide_window: "隐藏 Verve"
   mode_rule: "模式：规则"

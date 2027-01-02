@@ -196,6 +196,9 @@ impl Default for TrayMenuLabels {
 pub struct TrayMenuState {
     /// Whether the main application window is currently visible.
     pub window_visible: bool,
+    /// Stable page identifier reported by the visible window.
+    #[serde(default)]
+    pub active_page: Option<String>,
     /// Active proxy mode label (`"rule"`, `"global"`, `"direct"`).
     pub proxy_mode: String,
     /// Whether OS system proxy takeover is enabled.
@@ -300,6 +303,10 @@ fn default_copy_terminal_proxy_label() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayDynamicMenu {
+    /// Localized label for the page navigation submenu.
+    pub pages_label: String,
+    /// Registered page identifiers and localized menu labels, in display order.
+    pub pages: Vec<(String, String)>,
     /// Profiles listed inside the `Profiles` submenu (hidden when empty).
     pub profiles: Vec<TrayProfileItem>,
     /// Number of additional profiles omitted beyond [`MAX_TRAY_PROFILES`].
@@ -336,6 +343,8 @@ pub struct TrayDynamicMenu {
 impl Default for TrayDynamicMenu {
     fn default() -> Self {
         Self {
+            pages_label: "Go to".into(),
+            pages: Vec::new(),
             profiles: Vec::new(),
             omitted_profiles: 0,
             outbound_groups: Vec::new(),
@@ -376,7 +385,7 @@ impl TrayDynamicMenu {
     /// represented by this menu snapshot.
     #[must_use]
     pub fn total_dynamic_items(&self) -> usize {
-        let mut total = 0usize;
+        let mut total = self.pages.len() + usize::from(!self.pages.is_empty());
         if !self.profiles.is_empty() {
             total += 1 + self.profiles.len() + usize::from(self.omitted_profiles > 0);
         }
@@ -432,6 +441,8 @@ pub enum TrayAction {
 /// Extended tray actions covering both core [`TrayAction`] items and dynamic menu actions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrayRichAction {
+    /// Focus the main window and navigate to a registered page.
+    OpenPage(String),
     /// Core legacy tray action.
     Basic(TrayAction),
     /// Switch active profile from the dynamic `Profiles` submenu.
@@ -961,6 +972,7 @@ mod tests {
         };
         let state = TrayMenuState {
             window_visible: true,
+            active_page: Some("settings".into()),
             proxy_mode: "global".into(),
             system_proxy_enabled: false,
             tun_enabled: true,

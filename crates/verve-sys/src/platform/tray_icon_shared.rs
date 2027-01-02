@@ -272,6 +272,7 @@ pub(crate) struct TrayObjects {
 pub(crate) fn build_tray_objects() -> Result<TrayObjects, SysError> {
     let initial_state = TrayMenuState {
         window_visible: false,
+        active_page: None,
         proxy_mode: "rule".into(),
         system_proxy_enabled: false,
         tun_enabled: false,
@@ -421,8 +422,30 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
     );
 
     let menu = Menu::new();
+    menu.append(&toggle_window)
+        .map_err(|err| SysError::Tray(err.to_string()))?;
+    let generation = MENU_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut next_dynamic_map: HashMap<String, TrayRichAction> = HashMap::new();
+    if !dynamic.pages.is_empty() {
+        let pages = Submenu::new(format_menu_label(&dynamic.pages_label, false), true);
+        for (idx, (page, label)) in dynamic.pages.iter().enumerate() {
+            let id = format!("verve.tray.g{generation}.page.{idx}");
+            next_dynamic_map.insert(id.clone(), TrayRichAction::OpenPage(page.clone()));
+            // A native checkbox would toggle before the shell can approve navigation.
+            let label = format_menu_label(label, false);
+            let label = if state.active_page.as_ref() == Some(page) {
+                format!("✓ {label}")
+            } else {
+                label
+            };
+            pages
+                .append(&MenuItem::with_id(id, label, true, None))
+                .map_err(|err| SysError::Tray(err.to_string()))?;
+        }
+        menu.append(&pages)
+            .map_err(|err| SysError::Tray(err.to_string()))?;
+    }
     menu.append_items(&[
-        &toggle_window,
         &PredefinedMenuItem::separator(),
         &mode_rule,
         &mode_global,
@@ -433,8 +456,6 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
     ])
     .map_err(|err| SysError::Tray(err.to_string()))?;
 
-    let generation = MENU_GENERATION.fetch_add(1, Ordering::Relaxed);
-    let mut next_dynamic_map: HashMap<String, TrayRichAction> = HashMap::new();
     let non_empty_groups: Vec<&TrayOutboundGroup> = dynamic
         .outbound_groups
         .iter()
@@ -451,7 +472,9 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
             .map_err(|err| SysError::Tray(err.to_string()))?;
     }
 
-    let mut reserved_items = usize::from(dynamic.show_copy_terminal_proxy)
+    let mut reserved_items = dynamic.pages.len()
+        + usize::from(!dynamic.pages.is_empty())
+        + usize::from(dynamic.show_copy_terminal_proxy)
         + usize::from(dynamic.show_restart_kernel)
         + if dynamic.more.is_empty() {
             0
@@ -888,6 +911,7 @@ mod tests {
                 })
                 .collect();
             let dynamic = TrayDynamicMenu {
+                pages: vec![("activity".into(), "Activity".into())],
                 profiles,
                 outbound_groups: groups,
                 show_copy_terminal_proxy: true,
@@ -911,6 +935,11 @@ mod tests {
                 registered.len() <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS,
                 "group_count={group_count} registered {} dynamic items (> 400)",
                 registered.len()
+            );
+            assert!(
+                registered
+                    .values()
+                    .any(|action| action == &TrayRichAction::OpenPage("activity".into()))
             );
             let shown_groups = group_count.min(MAX_TRAY_GROUPS);
             for g in 0..shown_groups {

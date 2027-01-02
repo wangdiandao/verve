@@ -177,6 +177,7 @@ editor:
   severity_hint: "Hint"
 
 tray:
+  go_to: "Go to"
   show_window: "Show Verve"
   hide_window: "Hide Verve"
   mode_rule: "Mode: Rule"
