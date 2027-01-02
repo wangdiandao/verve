@@ -100,7 +100,7 @@ Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in 
 | macOS (Apple Silicon / x64) | Planned | Xcode Command Line Tools. |
 | Linux (Ubuntu 24.04 x64) | Planned | Standard Rust/C build essentials, Wayland/X11 development headers required by GPUI, and `dbus` / `libcap` tooling for tray/TUN checks. |
 
-When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts. When several worktrees build the same crate in turn, Cargo may reuse another branch's artifacts; if test results don't match your change, run `cargo clean -p <crate>` and verify again.
+For concurrent Git worktrees use PowerShell 7 and run `./scripts/cargo-worktree.ps1 test --locked --workspace` from each checkout. Use the same wrapper for build, Clippy and Rustdoc. It pins `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to the checkout’s ignored `target/` for the command, overriding shared shell settings. Each worktree reuses its own incremental artifacts and binaries. Cargo still shares registry and Git downloads. After processes exit, remove only the retiring worktree’s `target/`. Use a fresh worktree for each task.
 
 <a id="safe-local-testing"></a>
 

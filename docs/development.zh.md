@@ -100,7 +100,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 | macOS（Apple Silicon / x64） | 规划中 | Xcode 命令行工具。 |
 | Linux（Ubuntu 24.04 x64） | 规划中 | 标准 Rust/C 编译工具链、GPUI 所需的 Wayland/X11 开发头文件，以及托盘/TUN 所需的 `dbus` / `libcap` 环境。 |
 
-在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。多个 worktree 交替构建同一 crate 时，Cargo 可能复用另一分支的产物；若测试结果与改动不符，先 `cargo clean -p <crate>` 再重新验证。
+多个 Git worktree 并行开发时，在各自检出目录中使用 PowerShell 7 执行 `./scripts/cargo-worktree.ps1 test --locked --workspace`。构建、测试、Clippy 和 Rustdoc 都使用这个入口。脚本仅在命令运行期间将 `CARGO_TARGET_DIR` 和 `CARGO_BUILD_BUILD_DIR` 固定到当前检出目录下已忽略的 `target/`，覆盖终端继承的共享路径。每个工作区独立复用自己的增量产物和可执行文件，Cargo 仍共享注册表和 Git 下载缓存。退出相关进程后只清理该工作区的 `target/`，新任务使用新的工作区。
 
 <a id="safe-local-testing"></a>
 
