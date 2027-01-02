@@ -6,6 +6,7 @@ pub mod composition;
 mod error;
 mod local;
 mod manager;
+mod quarantine;
 mod recovery;
 pub mod rule_library;
 pub mod rule_preview;
