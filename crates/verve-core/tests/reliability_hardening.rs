@@ -2010,6 +2010,80 @@ async fn service_mode_startup_crash_clears_stale_pid_and_allows_mode_switch_and_
 }
 
 #[tokio::test]
+async fn service_switch_after_remote_exit_drops_stale_revision_and_preserves_proxy_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let cm = ConfigManager::open(temp.path()).unwrap();
+    let mut local = cm.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cm.save_local(&local).unwrap();
+    let ipc = Arc::new(StatefulMockServiceIpc::new(
+        RemoteKernelStatus::default(),
+        Vec::new(),
+    ));
+    let proxy = InMemorySystemProxyBackend::default();
+    let endpoint = ControlEndpoint::default_for_session("service-switch-revision");
+    let mut handle = AppCoordinator::spawn(
+        cm,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            endpoint.as_str_lossy().into_owned(),
+        )),
+        Arc::new(ReliabilityMockKernel::new()),
+        CoordinatorConfig {
+            control_endpoint: endpoint,
+            kernel_binary_path: Some(create_dummy_file(temp.path(), "fake-mihomo", b"fake")),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(proxy.clone())),
+            // The mode switch must observe the exit before the watchdog can handle it.
+            kernel_watchdog_interval: Duration::from_secs(3600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let bus = handle.bus();
+    bus.import_local_profile(
+        "main",
+        "Main",
+        "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+        None,
+    )
+    .await
+    .unwrap();
+    bus.activate_profile("main").await.unwrap();
+    bus.start_kernel().await.unwrap();
+    bus.set_system_proxy(true).await.unwrap();
+    let report = bus
+        .save_override_content(
+            verve_core::OverrideTarget::ProfileMerge("main".into()),
+            "proxies: [broken: yaml: :\n",
+        )
+        .await
+        .unwrap();
+    assert!(!report.diagnostics.is_empty());
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .running_previous_revision
+            .is_some()
+    );
+    assert!(handle.snapshot().runtime.system_proxy_enabled);
+
+    ipc.crash_remote(Vec::new());
+    bus.set_service_mode(false).await.unwrap();
+    let snapshot = handle.snapshot();
+    assert!(!snapshot.runtime.kernel_running);
+    assert_eq!(snapshot.runtime.kernel_pid, None);
+    assert_eq!(snapshot.runtime.running_previous_revision, None);
+    assert!(snapshot.runtime.system_proxy_enabled);
+    assert!(proxy.snapshot().enable);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn service_mode_adopts_preexisting_live_kernel_and_watchdog_detects_remote_crash() {
     let dir = tempfile::TempDir::new().unwrap();
     let fake_bin = dir.path().join("fake-mihomo");

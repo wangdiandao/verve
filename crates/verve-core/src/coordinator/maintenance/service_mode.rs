@@ -4,7 +4,7 @@ use verve_kernel::{KernelSupervisor, ProxyKernel};
 use verve_sys::is_process_elevated;
 
 use crate::coordinator::AppCoordinator;
-use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
+use crate::coordinator::lifecycle::{clear_kernel_identity, flush_dns_cache_best_effort};
 use crate::coordinator::network::probe_service_status_detailed;
 use crate::error::CoreError;
 use crate::service_ipc::ServiceErrorKind;
@@ -121,17 +121,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         error = %recovery_err,
                         "Service Mode rollback kernel start also failed after Direct Mode switch failure"
                     );
-                    self.disable_os_sysproxy_best_effort("direct_mode_rollback_failed")
+                    self.stop_after_failed_rollback("direct_mode_rollback_failed")
                         .await;
-                    self.clear_proxies_slice();
-                    self.snapshots.publish_runtime(|runtime| {
-                        runtime.kernel_running = false;
-                        runtime.kernel_pid = None;
-                        runtime.kernel_version = None;
-                        runtime.kernel_started_at_unix_secs = None;
-                        runtime.system_proxy_enabled = false;
-                        runtime.tun_enabled = false;
-                    });
                 }
                 self.snapshots
                     .publish_runtime(|r| r.set_core_error(&start_err));
@@ -141,13 +132,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.local.service_mode_enabled = enabled;
             if !was_running && self.snapshots.snapshot().runtime.kernel_running {
                 self.kernel_expected_running = false;
-                self.snapshots.publish_runtime(|runtime| {
-                    runtime.kernel_running = false;
-                    runtime.kernel_pid = None;
-                    runtime.kernel_version = None;
-                    runtime.kernel_started_at_unix_secs = None;
-                    runtime.tun_enabled = false;
-                });
+                self.snapshots.publish_runtime(clear_kernel_identity);
             }
             self.sync_supervisor_kind(enabled);
         }
