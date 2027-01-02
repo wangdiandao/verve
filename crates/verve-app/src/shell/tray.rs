@@ -22,9 +22,10 @@ use crate::bridge::{
     CommandDispatcher, DomainChanged, LOOPBACK_PROXY_HOST, TerminalShell, UiStore,
     UiTelemetryLease, format_terminal_proxy_command,
 };
+use crate::shell::nav::{RouteId, route_registry};
 use crate::shell::os_open::open_path;
 use crate::shell::sheet_host::ConfirmDialogSpec;
-use crate::shell::window::{ActiveAppShell, persist_window_geometry};
+use crate::shell::window::{ActiveAppShell, AppShell, persist_window_geometry};
 
 const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
 /// Minimum interval between two tray tooltip speed updates.
@@ -55,6 +56,8 @@ pub struct TrayController {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     main_window: Option<AnyWindowHandle>,
+    route_watch: Option<(WeakEntity<AppShell>, Subscription)>,
+    pending_route: Option<RouteId>,
     open_window: WindowOpener,
     on_quit: QuitCallback,
     quitting: bool,
@@ -112,6 +115,7 @@ impl TrayController {
             crate::i18n::apply_locale(locale);
             let state = TrayMenuState {
                 window_visible: false,
+                active_page: None,
                 proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
                 system_proxy_enabled: runtime.system_proxy_enabled,
                 tun_enabled: runtime.tun_enabled,
@@ -195,6 +199,8 @@ impl TrayController {
             store,
             commands,
             main_window: None,
+            route_watch: None,
+            pending_route: None,
             open_window,
             on_quit: on_quit.unwrap_or_else(|| Rc::new(|cx| cx.quit())),
             quitting: false,
@@ -291,6 +297,21 @@ impl TrayController {
     pub fn attach_window(&mut self, handle: AnyWindowHandle, cx: &mut Context<Self>) {
         self.pending_trim_task = None;
         self.main_window = Some(handle);
+        self.state.active_page = None;
+        self.route_watch = cx
+            .try_global::<ActiveAppShell>()
+            .and_then(|active| active.0.upgrade())
+            .map(|shell| {
+                self.state.active_page = Some(shell.read(cx).active_route().id_str().to_owned());
+                let watch = cx.observe(&shell, |this, shell, cx| {
+                    let page = shell.read(cx).active_route().id_str();
+                    if this.state.active_page.as_deref() != Some(page) {
+                        this.state.active_page = Some(page.to_owned());
+                        this.push_tray_state();
+                    }
+                });
+                (shell.downgrade(), watch)
+            });
         self.state.window_visible = true;
         self.push_tray_state();
         cx.notify();
@@ -392,6 +413,8 @@ impl TrayController {
                 window.remove_window();
             });
         }
+        self.route_watch = None;
+        self.state.active_page = None;
         self.state.window_visible = false;
         self.push_tray_state();
         cx.notify();
@@ -487,9 +510,48 @@ impl TrayController {
         }
     }
 
+    fn open_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(page) = RouteId::from_id_str(id) else {
+            return;
+        };
+        if self.quitting || self.pending_route.replace(page).is_some() {
+            return;
+        }
+        let task = self.show_or_focus_window(cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |tray, cx| {
+                let route = tray.pending_route.take();
+                let handle = match result {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open page from tray");
+                        return;
+                    }
+                };
+                if !tray.quitting
+                    && tray
+                        .main_window
+                        .is_some_and(|current| current.window_id() == handle.window_id())
+                    && let Some(route) = route
+                    && let Some(shell) = tray
+                        .route_watch
+                        .as_ref()
+                        .and_then(|(shell, _)| shell.upgrade())
+                {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.update(cx, |shell, cx| shell.navigate(route, window, cx));
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Processes a rich dynamic [`TrayRichAction`] (profile switch, outbound switch, kernel restart).
     pub fn handle_rich_action(&mut self, action: TrayRichAction, cx: &mut Context<Self>) {
         match action {
+            TrayRichAction::OpenPage(id) => self.open_page(&id, cx),
             TrayRichAction::Basic(basic) => self.handle_action(basic, cx),
             TrayRichAction::SelectProfile(profile_id) => {
                 self.commands.activate_profile(profile_id);
@@ -634,6 +696,8 @@ impl TrayController {
             .is_some_and(|handle| handle.window_id() == closed_id)
         {
             self.main_window = None;
+            self.route_watch = None;
+            self.state.active_page = None;
             self.state.window_visible = false;
             self.push_tray_state();
             cx.notify();
@@ -655,6 +719,7 @@ impl TrayController {
             crate::i18n::apply_locale(locale);
             let next_state = TrayMenuState {
                 window_visible: self.state.window_visible,
+                active_page: self.state.active_page.clone(),
                 proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
                 system_proxy_enabled: runtime.system_proxy_enabled,
                 tun_enabled: runtime.tun_enabled,
@@ -761,7 +826,9 @@ fn is_delay_only_dynamic_change(current: &TrayDynamicMenu, next: &TrayDynamicMen
     if current == next {
         return false;
     }
-    if current.profiles != next.profiles
+    if current.pages != next.pages
+        || current.pages_label != next.pages_label
+        || current.profiles != next.profiles
         || current.omitted_profiles != next.omitted_profiles
         || current.omitted_groups != next.omitted_groups
         || current.profiles_label != next.profiles_label
@@ -882,7 +949,13 @@ fn build_dynamic_menu(
             1 + n * 2 + usize::from(omitted_groups > 0)
         }
     };
-    let reserved_items = profile_items_cost
+    let pages: Vec<_> = route_registry()
+        .iter()
+        .map(|page| (page.id.to_owned(), label(page.route.label_key())))
+        .collect();
+    let reserved_items = 1
+        + pages.len()
+        + profile_items_cost
         + usize::from(show_copy_terminal_proxy)
         + usize::from(show_restart_kernel)
         + more_items_cost
@@ -925,6 +998,8 @@ fn build_dynamic_menu(
         .collect();
 
     TrayDynamicMenu {
+        pages,
+        pages_label: label("tray.go_to"),
         profiles: profile_items,
         omitted_profiles,
         outbound_groups,

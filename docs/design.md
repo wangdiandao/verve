@@ -25,7 +25,7 @@ Priority tiers:
 | Title bar & collapsible sidebar navigation | **P0** | Adaptive `NavigationDrawer` / `NavigationRail`. |
 | Sidebar live telemetry pod (throughput + mini sparkline + RAM) | **P1** | Compact footer card; drop click-to-toggle filled/outline style gimmick. |
 | Light / Dark / System appearance & dynamic accent color | **P0** | Driven by `gpui-material` seed schemes. |
-| Resident system tray & release GPU resources on window close | **P0** | Closing main window destroys the GPUI window; tray menu exposes Mode / SysProxy / TUN / Quit. |
+| Resident system tray & release GPU resources on window close | **P0** | Closing main window destroys the GPUI window; tray menu exposes Mode / SysProxy / TUN / Quit. Go to uses the main route registry and marks the current page until the window closes. |
 | Single instance, auto-launch, silent start | **P1** | Built into `verve-sys` and General settings. |
 | Bilingual UI (`zh-CN` / `en-US`) | **P0** | Managed via `rust-i18n` across desktop UI and tray menu with instant switching and no inline `if zh {} else {}` branching. |
 | Global hotkeys (System Proxy / TUN / Mode / Toggle Window) | **P2** | Restricted to 4–5 core actions; drop obscure actions like reactivate profile. |

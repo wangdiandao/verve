@@ -13,7 +13,7 @@ This guide covers the everyday workflow. See [Installing Verve](install.md) to g
 3. On **Overview**, turn on **System Proxy** so browsers and most apps use Verve, or **TUN Mode** to capture all traffic.
 4. Choose nodes on **Proxies** and switch between **Rule**, **Global** and **Direct** mode as needed.
 
-Closing the window keeps Verve running in the system tray with a light background core. Use the tray menu to reopen the window, switch the system proxy, TUN, mode, profile or outbound node, or to quit Verve.
+Closing the window keeps Verve running in the system tray with a light background core. Right-click the tray icon and choose **Go to** to open Overview, Proxies, Profiles, Activity or Settings. A marker identifies the current page. Navigation reuses the existing window and respects unsaved changes prompts. Use the tray menu to reopen the window, switch the system proxy, TUN, mode, profile or outbound node, or to quit Verve.
 
 <a id="profiles"></a>
 

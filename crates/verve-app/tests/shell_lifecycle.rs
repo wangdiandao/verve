@@ -710,6 +710,10 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
     let win = foreground.block_test(open_task).expect("open window");
     let shell = shell_ref.borrow().clone().expect("shell captured");
 
+    assert_eq!(
+        cx.read(|cx| tray.read(cx).dynamic_menu().pages_label.clone()),
+        "前往"
+    );
     // 1. Default startup locale is zh-CN.
     assert_eq!(RouteId::Overview.localized_label(), "概览");
     assert_eq!(
@@ -910,6 +914,12 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     assert!(
         initial_dynamic.show_restart_kernel,
         "Restart Kernel is promoted to top level"
+    );
+    assert_eq!(initial_dynamic.pages_label, "Go to");
+    assert_eq!(initial_dynamic.pages.len(), RouteId::ALL.len());
+    assert_eq!(
+        initial_dynamic.pages[4],
+        ("settings".into(), "Settings".into())
     );
     assert_eq!(initial_dynamic.more_label, "More");
     let more_actions: Vec<TrayRichAction> = initial_dynamic
@@ -1328,7 +1338,34 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         |cx| cx.read(|cx| tray.read(cx).active_window().is_none()),
     );
 
-    // Reopen, occlude again, and verify explicit HideWindow still hides unconditionally.
+    assert!(cx.read(|cx| tray.read(cx).menu_state().active_page.is_none()));
+    tray.update(cx, |ctrl, cx| {
+        ctrl.handle_rich_action(TrayRichAction::OpenPage("unknown".into()), cx);
+        assert!(ctrl.active_window().is_none());
+        ctrl.handle_rich_action(TrayRichAction::OpenPage("profiles".into()), cx);
+        ctrl.handle_rich_action(TrayRichAction::OpenPage("settings".into()), cx);
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "latest tray page wins on reopen",
+        |cx| cx.read(|cx| tray.read(cx).menu_state().active_page.as_deref() == Some("settings")),
+    );
+    let reopened = cx.read(|cx| tray.read(cx).active_window().unwrap());
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_rich_action(TrayRichAction::OpenPage("activity".into()))
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "tray navigates existing window",
+        |cx| cx.read(|cx| tray.read(cx).menu_state().active_page.as_deref() == Some("activity")),
+    );
+    assert_eq!(cx.read(|cx| tray.read(cx).active_window()), Some(reopened));
+
+    // Occlude again and verify explicit HideWindow still hides unconditionally.
     let (foreground, open_task2) = cx.update(|cx| {
         (
             cx.foreground_executor().clone(),

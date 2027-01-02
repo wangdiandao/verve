@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Added
 
+- Jump to any main page from the Windows tray, with a marker for the active page and the same unsaved changes prompts as in the main window.
+
 - Import an external Sub-Store subscription, collection or existing download link as a refreshable Mihomo profile.
 
 - Check GitHub, YouTube, Netflix and ChatGPT endpoints over the system route or a proxy group’s current node, with per-host evidence and a timestamp.
