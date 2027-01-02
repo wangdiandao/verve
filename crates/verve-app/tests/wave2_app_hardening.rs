@@ -1,7 +1,7 @@
 //! Headless `#[gpui::test]` and unit integration coverage for Wave 2 `verve-app` edge-case
 //! hardening:
 //! 1. Deferred crash-notice acknowledgement (never swallowed by `silent_start`).
-//! 2. Unsaved-changes `before_close` enforcement across navigate, navigate_to_proxy_group,
+//! 2. Unsaved-changes `before_close` guards for routes, proxy groups, profiles, settings,
 //!    sheet replacement, tray quit, and starter template overwrite.
 //! 3. OverrideWorkbenchSheet remote raw YAML warning, large-doc soft-wrap guard, and external
 //!    disk modification detection + reload.
@@ -333,6 +333,25 @@ fn dirty_sheet_before_close_guards_navigate_replace_and_tray_quit(cx: &mut TestA
         });
         assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
         assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+        sh.close_confirm(window, cx);
+
+        // Deep links and settings shortcuts must consult the same guard before mounting.
+        shell.update(cx, |s, cx| s.navigate_to_profile("profile-id", window, cx));
+        assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
+        assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+        assert!(shell.read(cx).active_profiles_view().is_none());
+        sh.close_confirm(window, cx);
+
+        shell.update(cx, |s, cx| {
+            s.navigate_to_settings_category(
+                verve_app::features::settings::SettingsCategory::Kernel,
+                window,
+                cx,
+            );
+        });
+        assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
+        assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+        assert!(shell.read(cx).active_settings_view().is_none());
         sh.close_confirm(window, cx);
 
         // 3. SideSheetHost::open replacing an already-open dirty sheet must be intercepted.
