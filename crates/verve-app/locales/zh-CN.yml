@@ -1015,6 +1015,9 @@ settings:
   appearance:
     title: "主题与外观"
     theme_mode: "主题模式"
+    contrast: "对比度"
+    high: "高对比度"
+    reset: "还原外观"
     ui_density: "界面密度"
   density:
     compact: "紧凑"

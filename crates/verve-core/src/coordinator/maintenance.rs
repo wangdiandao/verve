@@ -318,6 +318,30 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_set_theme_seed_color(seed_argb);
                 send_reply("set_theme_seed_color", reply, res);
             }
+            SettingsCommand::SetHighContrast { enabled, reply } => {
+                let mut local = self.local.clone();
+                local.high_contrast = enabled;
+                send_reply(
+                    "set_high_contrast",
+                    reply,
+                    self.save_appearance(local, None),
+                );
+            }
+            SettingsCommand::ResetAppearance { reply } => {
+                let mut local = self.local.clone();
+                local.high_contrast = false;
+                local.ui_density = verve_config::LocalMachineConfig::default().ui_density;
+                let mut sync = self.syncable.clone();
+                sync.theme_mode = SyncableConfig::default().theme_mode;
+                sync.theme_seed_color = None;
+                let changed = sync.theme_mode != self.syncable.theme_mode
+                    || self.syncable.theme_seed_color.is_some();
+                send_reply(
+                    "reset_appearance",
+                    reply,
+                    self.save_appearance(local, changed.then_some(sync)),
+                );
+            }
             SettingsCommand::SetUiDensity { density, reply } => {
                 let res = self.handle_set_ui_density(density);
                 send_reply("set_ui_density", reply, res);
@@ -706,24 +730,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
 
-        self.syncable.theme_mode = normalized;
-        self.config_manager.save_syncable(&self.syncable)?;
-        self.snapshots.publish_settings(|settings| {
-            settings.syncable = self.syncable.clone();
-        });
-        Ok(())
+        let mut sync = self.syncable.clone();
+        sync.theme_mode = normalized;
+        self.save_appearance(self.local.clone(), Some(sync))
     }
 
     pub(super) fn handle_set_theme_seed_color(
         &mut self,
         seed_argb: Option<u32>,
     ) -> Result<(), CoreError> {
-        self.syncable.theme_seed_color = seed_argb;
-        self.config_manager.save_syncable(&self.syncable)?;
-        self.snapshots.publish_settings(|settings| {
-            settings.syncable = self.syncable.clone();
-        });
-        Ok(())
+        let mut sync = self.syncable.clone();
+        sync.theme_seed_color = seed_argb;
+        self.save_appearance(self.local.clone(), Some(sync))
     }
 
     pub(super) fn handle_set_locale(&mut self, locale: String) -> Result<(), CoreError> {
@@ -1026,10 +1044,45 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let mut candidate = self.local.clone();
         candidate.ui_density = density;
         candidate.normalize_and_validate()?;
-        self.local = candidate;
-        self.config_manager.save_local(&self.local)?;
+        self.save_appearance(candidate, None)
+    }
+
+    fn save_appearance(
+        &mut self,
+        local: verve_config::LocalMachineConfig,
+        sync: Option<SyncableConfig>,
+    ) -> Result<(), CoreError> {
+        use verve_config::{SaveOutcome, SchemaDomain};
+        let changed = local.ui_density != self.local.ui_density
+            || local.high_contrast != self.local.high_contrast;
+        let save_local = |value: &verve_config::LocalMachineConfig| match self
+            .config_manager
+            .save_local_checked(value)?
+        {
+            SaveOutcome::Saved => Ok(()),
+            SaveOutcome::SkippedReadOnly => {
+                Err(CoreError::InvalidInput("local.toml is read-only".into()))
+            }
+        };
+        if sync.is_some() && self.config_manager.is_read_only(SchemaDomain::Syncable) {
+            return Err(CoreError::InvalidInput("settings.toml is read-only".into()));
+        }
+        if changed {
+            save_local(&local)?;
+        }
+        if let Some(sync) = sync {
+            if let Err(error) = self.config_manager.save_syncable(&sync) {
+                if changed {
+                    save_local(&self.local)?;
+                }
+                return Err(error.into());
+            }
+            self.syncable = sync;
+        }
+        self.local = local;
         self.snapshots.publish_settings(|settings| {
             settings.local = self.local.clone();
+            settings.syncable = self.syncable.clone();
         });
         Ok(())
     }

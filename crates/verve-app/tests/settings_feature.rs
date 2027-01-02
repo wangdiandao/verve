@@ -354,6 +354,23 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
                 cx.update_window(window, |_, window, cx| {
                     settings_view.update(cx, |v, cx| v.select_category(category, cx));
                     let _ = window.draw(cx);
+                    if category == SettingsCategory::General {
+                        for scale in [1.25, 1.5, 1.75, 2.0, 1.0] {
+                            window.set_scale_factor(scale);
+                            let _ = window.draw(cx);
+                            for id in ["settings-contrast", "settings-reset-appearance"] {
+                                assert!(
+                                    gpui_base::test_support::find(
+                                        window,
+                                        &[],
+                                        &ElementId::from(id)
+                                    )
+                                    .is_some(),
+                                    "{locale}: {id} at {scale}"
+                                );
+                            }
+                        }
+                    }
                 })
                 .expect("settings draw must succeed");
                 assert_eq!(
@@ -951,6 +968,33 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
             })
         },
     );
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        let id = ElementId::from((
+            ElementId::from("settings-contrast"),
+            SharedString::from("high"),
+        ));
+        click_observed_element(window, id, cx);
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(2), "high contrast enabled", |cx| {
+        cx.read(|cx| store.read(cx).settings().local.high_contrast)
+    });
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "settings-reset-appearance", cx);
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(2), "appearance reset", |cx| {
+        cx.read(|cx| {
+            let store = store.read(cx);
+            let s = store.settings();
+            !s.local.high_contrast
+                && s.local.ui_density == "standard"
+                && s.syncable.theme_seed_color.is_none()
+        })
+    });
 
     cx.update_window(window, |_, window, _| {
         window.remove_window();
