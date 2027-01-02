@@ -89,13 +89,90 @@ struct TelemetryHubInner<K> {
     closed_connections_capacity: usize,
     root_token: CancellationToken,
     slots: Mutex<[StreamSlot; 4]>,
-    /// Preserved across [`TelemetryHub::reconnect`] so reconnecting the `/connections` WebSocket
-    /// does not lose byte baselines or falsely mark live connections as newly opened.
-    prev_conns: Mutex<HashMap<String, (ConnectionInfo, Instant)>>,
-    /// Session-scoped per-process and per-domain traffic aggregator updated on every
-    /// `TelemetryKind::Connections` frame and cleared immediately when the last lease drops.
-    conn_agg: Mutex<ConnectionAggregator>,
+    /// Shared across stream reconnects and discarded with the last lease.
+    connections: Mutex<ConnectionSession>,
     usage: crate::usage::UsageFeed,
+}
+
+struct ConnectionSession {
+    previous: Option<ConnectionFrame>,
+    stats: ConnectionAggregator,
+}
+
+struct ConnectionFrame {
+    rows: Arc<Vec<ConnectionInfo>>,
+    received_at: Instant,
+    generation: u64,
+}
+
+impl ConnectionFrame {
+    fn diff(
+        &self,
+        generation: u64,
+        now: Instant,
+        current: &mut [ConnectionInfo],
+        deltas: &mut Vec<(u64, u64, bool)>,
+        capacity: usize,
+    ) -> Vec<&ConnectionInfo> {
+        let same_kernel = self.generation == generation;
+        let elapsed = now
+            .saturating_duration_since(self.received_at)
+            .as_secs_f64();
+        let mut remaining: HashMap<_, _> = self.rows.iter().map(|c| (c.id.as_str(), c)).collect();
+        for conn in current {
+            if same_kernel
+                && let std::collections::hash_map::Entry::Occupied(entry) =
+                    remaining.entry(conn.id.as_str())
+                && entry.get().start_unix_ms == conn.start_unix_ms
+            {
+                let prev = entry.remove();
+                let up = conn.upload_bytes.saturating_sub(prev.upload_bytes);
+                let down = conn.download_bytes.saturating_sub(prev.download_bytes);
+                if (MIN_BPS_ELAPSED_SECS..=MAX_BPS_ELAPSED_SECS).contains(&elapsed) {
+                    conn.upload_bps = (up as f64 / elapsed).round() as u64;
+                    conn.download_bps = (down as f64 / elapsed).round() as u64;
+                }
+                deltas.push((up, down, false));
+            } else {
+                deltas.push((conn.upload_bytes, conn.download_bytes, true));
+            }
+        }
+        if capacity == 0 || remaining.is_empty() {
+            return Vec::new();
+        }
+        let mut closed: Vec<_> = remaining.into_values().collect();
+        let compare = |a: &&ConnectionInfo, b: &&ConnectionInfo| {
+            a.start_unix_ms
+                .cmp(&b.start_unix_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        };
+        // Keep exactly the suffix that would survive a full sort and bounded insertion.
+        if closed.len() > capacity {
+            let offset = closed.len() - capacity;
+            closed.select_nth_unstable_by(offset, compare);
+            closed.drain(..offset);
+        }
+        closed.sort_unstable_by(compare);
+        closed
+    }
+}
+
+impl<K> TelemetryHubInner<K> {
+    fn clear_connections(&self) {
+        let mut session = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        session.previous = None;
+        session.stats.clear();
+        let current = self.snapshots.snapshot();
+        if !current.activity.connections.is_empty()
+            || !current.activity.connection_stats.is_empty()
+            || current.activity.connection_stats.started_at_unix_secs != 0
+        {
+            self.snapshots.publish_activity(|activity| {
+                activity.connections = Arc::new(Vec::new());
+                activity.connection_stats = Arc::new(ConnectionStatsSnapshot::default());
+            });
+        }
+    }
 }
 
 impl<K> Drop for TelemetryHubInner<K> {
@@ -106,37 +183,16 @@ impl<K> Drop for TelemetryHubInner<K> {
 
 impl<K: ProxyKernel> LeaseReleaser for TelemetryHubInner<K> {
     fn release(&self, kind: TelemetryKind) {
-        let should_clear_connections = {
-            let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-            let slot = &mut slots[kind_index(kind)];
-            slot.ref_count = slot.ref_count.saturating_sub(1);
-            if slot.ref_count == 0 {
-                if let Some(cancel) = slot.cancel.take() {
-                    cancel.cancel();
-                }
-                kind == TelemetryKind::Connections
-            } else {
-                false
+        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = &mut slots[kind_index(kind)];
+        slot.ref_count = slot.ref_count.saturating_sub(1);
+        if slot.ref_count == 0 {
+            if let Some(cancel) = slot.cancel.take() {
+                cancel.cancel();
             }
-        };
-
-        if should_clear_connections {
-            self.prev_conns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
-            self.conn_agg
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
-            let current = self.snapshots.snapshot();
-            if !current.activity.connections.is_empty()
-                || !current.activity.connection_stats.is_empty()
-            {
-                self.snapshots.publish_activity(|activity| {
-                    activity.connections = Arc::new(Vec::new());
-                    activity.connection_stats = Arc::new(ConnectionStatsSnapshot::default());
-                });
+            if kind == TelemetryKind::Connections {
+                // Do not let a new lease inherit the previous session's accounting.
+                self.clear_connections();
             }
         }
     }
@@ -215,8 +271,10 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 closed_connections_capacity,
                 root_token: CancellationToken::new(),
                 slots: Mutex::new(Default::default()),
-                prev_conns: Mutex::new(HashMap::new()),
-                conn_agg: Mutex::new(ConnectionAggregator::new()),
+                connections: Mutex::new(ConnectionSession {
+                    previous: None,
+                    stats: ConnectionAggregator::new(),
+                }),
                 usage: Default::default(),
             }),
         }
@@ -277,15 +335,13 @@ impl<K: ProxyKernel> TelemetryHub<K> {
     /// publishes the cleared [`ConnectionStatsSnapshot`] into `ActivitySlice`.
     pub fn reset_connection_stats(&self) {
         let now_secs = (now_unix_ms() / 1_000) as i64;
-        let fresh = {
-            let mut agg = self
-                .inner
-                .conn_agg
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            agg.reset(now_secs);
-            Arc::new(agg.snapshot())
-        };
+        let mut session = self
+            .inner
+            .connections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        session.stats.reset(now_secs);
+        let fresh = Arc::new(session.stats.snapshot());
         self.inner.snapshots.publish_activity(|activity| {
             activity.connection_stats = fresh;
         });
@@ -366,11 +422,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 .collect()
         };
 
-        self.inner
-            .prev_conns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.inner.clear_connections();
 
         for mut task in tasks {
             if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut task)
@@ -626,84 +678,83 @@ fn apply_telemetry_event<K: ProxyKernel>(
             download_total,
             mut connections,
         } => {
+            let mut session = inner.connections.lock().unwrap_or_else(|p| p.into_inner());
+            if cancel.is_cancelled() {
+                return;
+            }
             let now = Instant::now();
             let now_ms = now_unix_ms();
-            let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
-            let mut deltas: Vec<(u64, u64, bool)> = Vec::with_capacity(connections.len());
+            let counters = Some((upload_total, download_total));
+            if connections.is_empty()
+                && session
+                    .previous
+                    .as_ref()
+                    .is_some_and(|p| p.generation == kernel_generation && p.rows.is_empty())
             {
-                let mut prev_conns = inner.prev_conns.lock().unwrap_or_else(|p| p.into_inner());
-                let mut next_conns = HashMap::with_capacity(connections.len());
-                let same_kernel =
-                    inner.snapshots.snapshot().activity.connection_generation == kernel_generation;
-                for conn in &mut connections {
-                    if same_kernel
-                        && prev_conns
-                            .get(&conn.id)
-                            .is_some_and(|(prev, _)| prev.start_unix_ms == conn.start_unix_ms)
-                        && let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id)
-                    {
-                        let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
-                        let ddown = conn.download_bytes.saturating_sub(prev_info.download_bytes);
-                        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
-                        if (MIN_BPS_ELAPSED_SECS..=MAX_BPS_ELAPSED_SECS).contains(&elapsed) {
-                            conn.upload_bps = (dup as f64 / elapsed).round() as u64;
-                            conn.download_bps = (ddown as f64 / elapsed).round() as u64;
-                        }
-                        deltas.push((dup, ddown, false));
-                    } else {
-                        deltas.push((conn.upload_bytes, conn.download_bytes, true));
-                    }
-                    next_conns.insert(conn.id.clone(), (conn.clone(), now));
-                }
-
-                if !prev_conns.is_empty() && inner.closed_connections_capacity > 0 {
-                    newly_closed.reserve(prev_conns.len());
-                    for (_, (mut closed_info, _)) in prev_conns.drain() {
-                        closed_info.upload_bps = 0;
-                        closed_info.download_bps = 0;
-                        newly_closed.push(ClosedConnectionInfo {
-                            info: closed_info,
-                            closed_unix_ms: now_ms,
-                        });
-                    }
-                    newly_closed.sort_by(|a, b| {
-                        a.info
-                            .start_unix_ms
-                            .cmp(&b.info.start_unix_ms)
-                            .then_with(|| a.info.id.cmp(&b.info.id))
-                    });
+                inner
+                    .usage
+                    .publish(cancel, kernel_generation, now_ms, counters, &[], &[]);
+            } else {
+                let mut deltas = Vec::with_capacity(connections.len());
+                let previous = session.previous.take();
+                let closed = if let Some(frame) = &previous {
+                    frame.diff(
+                        kernel_generation,
+                        now,
+                        &mut connections,
+                        &mut deltas,
+                        inner.closed_connections_capacity,
+                    )
                 } else {
-                    prev_conns.clear();
-                }
-
-                *prev_conns = next_conns;
-            }
-
-            inner.usage.publish(
-                cancel,
-                kernel_generation,
-                now_ms,
-                Some((upload_total, download_total)),
-                &connections,
-                &deltas,
-            );
-            let stats_snapshot = {
-                let mut agg = inner.conn_agg.lock().unwrap_or_else(|p| p.into_inner());
-                agg.ingest_frame(&connections, &deltas, now_ms);
-                Arc::new(agg.snapshot())
-            };
-
-            inner.snapshots.publish_activity(|activity| {
-                activity.connection_generation = kernel_generation;
-                activity.connections = Arc::new(connections);
-                activity.connection_stats = stats_snapshot;
-                if !newly_closed.is_empty() && inner.closed_connections_capacity > 0 {
-                    let ring = Arc::make_mut(&mut activity.closed_connections);
-                    for item in newly_closed {
-                        push_bounded(ring, item, inner.closed_connections_capacity);
+                    deltas.extend(
+                        connections
+                            .iter()
+                            .map(|conn| (conn.upload_bytes, conn.download_bytes, true)),
+                    );
+                    Vec::new()
+                };
+                inner.usage.publish(
+                    cancel,
+                    kernel_generation,
+                    now_ms,
+                    counters,
+                    &connections,
+                    &deltas,
+                );
+                session.stats.ingest_frame(&connections, &deltas, now_ms);
+                let stats_snapshot = Arc::new(session.stats.snapshot());
+                let rows = Arc::new(connections);
+                session.previous = Some(ConnectionFrame {
+                    rows: Arc::clone(&rows),
+                    received_at: now,
+                    generation: kernel_generation,
+                });
+                inner.snapshots.publish_activity(|activity| {
+                    activity.connection_generation = kernel_generation;
+                    activity.connections = rows;
+                    activity.connection_stats = stats_snapshot;
+                    if !closed.is_empty() {
+                        if closed.len() == inner.closed_connections_capacity {
+                            activity.closed_connections =
+                                Arc::new(VecDeque::with_capacity(closed.len()));
+                        }
+                        let ring = Arc::make_mut(&mut activity.closed_connections);
+                        for conn in closed {
+                            let mut info = conn.clone();
+                            info.upload_bps = 0;
+                            info.download_bps = 0;
+                            push_bounded(
+                                ring,
+                                ClosedConnectionInfo {
+                                    info,
+                                    closed_unix_ms: now_ms,
+                                },
+                                inner.closed_connections_capacity,
+                            );
+                        }
                     }
-                }
-            });
+                });
+            }
 
             let current = inner.snapshots.snapshot();
             if current.telemetry.total_upload_bytes != upload_total
@@ -1266,6 +1317,176 @@ mod tests {
             upload_bps: 0,
             download_bps: 0,
             start_unix_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_frame_keeps_only_the_ordered_closed_tail_and_releases_live_rows() {
+        let snapshots = Arc::new(SnapshotStore::default());
+        let hub = TelemetryHub::with_all_capacities(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            snapshots.clone(),
+            0,
+            0,
+            2,
+        );
+        let lease = hub.acquire(TelemetryKind::Connections);
+        let emit = |connections| {
+            apply_telemetry_event(
+                &hub.inner,
+                &hub.inner.root_token,
+                TelemetryEvent::Connections {
+                    connections,
+                    upload_total: 0,
+                    download_total: 0,
+                },
+                1,
+            )
+        };
+        let row = |id, start| {
+            let mut c = make_conn(id, 10, 20);
+            c.start_unix_ms = start;
+            c.upload_bps = 25;
+            c
+        };
+        emit(vec![
+            row("x", 1),
+            row("d", 2),
+            row("b", 2),
+            row("c", 2),
+            row("a", 3),
+        ]);
+        let first = snapshots.snapshot().activity.connections.clone();
+        assert!(Arc::ptr_eq(
+            &first,
+            &hub.inner
+                .connections
+                .lock()
+                .unwrap()
+                .previous
+                .as_ref()
+                .unwrap()
+                .rows
+        ));
+        emit(vec![row("a", 3), row("c", 4)]);
+        let last = Arc::downgrade(&snapshots.snapshot().activity.connections);
+        let closed = snapshots.snapshot().activity.closed_connections.clone();
+        assert_eq!(
+            closed
+                .iter()
+                .map(|c| c.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "d"]
+        );
+        assert_eq!(closed[0].info.start_unix_ms, 2);
+        assert!(closed.iter().all(|c| c.info.upload_bps == 0));
+        assert!(first.iter().all(|c| c.upload_bps == 25));
+        assert_eq!(
+            snapshots
+                .snapshot()
+                .activity
+                .connection_stats
+                .total_upload_bytes,
+            60
+        );
+        drop(lease);
+        assert!(last.upgrade().is_none());
+        assert!(snapshots.snapshot().activity.connection_stats.is_empty());
+        assert_eq!(snapshots.snapshot().activity.closed_connections, closed);
+    }
+
+    #[tokio::test]
+    async fn idle_frames_preserve_usage_and_generation_without_republishing_empty_rows() {
+        let snapshots = Arc::new(SnapshotStore::default());
+        let hub = TelemetryHub::new(
+            Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+            snapshots.clone(),
+        );
+        let mut recorder = hub.subscribe_usage().unwrap();
+        recorder.set_details(true, true);
+        let emit = |generation, n| {
+            apply_telemetry_event(
+                &hub.inner,
+                &hub.inner.root_token,
+                TelemetryEvent::Connections {
+                    connections: vec![],
+                    upload_total: n,
+                    download_total: n,
+                },
+                generation,
+            )
+        };
+        emit(1, 100);
+        let first = snapshots.snapshot();
+        emit(1, 105);
+        let second = snapshots.snapshot();
+        assert!(Arc::ptr_eq(&first.activity, &second.activity));
+        assert_eq!(second.telemetry.total_upload_bytes, 105);
+        let sample = recorder.flush_detailed().pop().unwrap();
+        assert_eq!(sample.totals.upload_bytes, 5);
+        assert!(sample.processes.is_empty() && sample.domains.is_empty());
+        emit(2, 1);
+        assert_eq!(snapshots.snapshot().activity.connection_generation, 2);
+        drop(recorder);
+        assert!(hub.inner.connections.lock().unwrap().previous.is_none());
+    }
+
+    // Measures delivery after decoding. Frame construction is outside the timed region.
+    #[test]
+    #[ignore = "manual telemetry measurements"]
+    fn measure_connection_frames() {
+        let runs = std::env::var("VERVE_SAMPLE_COUNT")
+            .map_or(1, |v| v.parse::<usize>().expect("sample count"));
+        for domains in [100, 10_000] {
+            let hub = TelemetryHub::new(
+                Arc::new(ScriptedTelemetryKernel::new(Vec::new())),
+                Arc::new(SnapshotStore::default()),
+            );
+            let emit = |connections: Vec<ConnectionInfo>| {
+                let started = Instant::now();
+                apply_telemetry_event(
+                    &hub.inner,
+                    &hub.inner.root_token,
+                    TelemetryEvent::Connections {
+                        upload_total: 0,
+                        download_total: 0,
+                        connections,
+                    },
+                    1,
+                );
+                started.elapsed().as_micros()
+            };
+            for round in 0..=runs {
+                let conns = (0..10_000)
+                    .map(|id| {
+                        let mut conn = make_conn(&id.to_string(), round as u64, 2 * round as u64);
+                        conn.host = format!("site-{}.test", id % domains);
+                        conn.process = format!("proc-{}.exe", id % 50);
+                        conn
+                    })
+                    .collect();
+                let micros = emit(conns);
+                let snapshot = hub.inner.snapshots.snapshot();
+                assert_eq!(snapshot.activity.connections.len(), 10_000);
+                assert_eq!(
+                    snapshot.activity.connection_stats.total_upload_bytes,
+                    10_000 * round as u64
+                );
+                if round > 0 {
+                    println!("frame domains={domains} run={round} us={micros}");
+                }
+            }
+            let closed = emit(Vec::new());
+            let initial = hub.inner.snapshots.snapshot().activity.connections_rev;
+            let start = Instant::now();
+            for _ in 0..100 {
+                emit(Vec::new());
+            }
+            let elapsed = start.elapsed().as_micros();
+            let published = hub.inner.snapshots.snapshot().activity.connections_rev - initial;
+            println!(
+                "tail domains={domains} close_us={closed} idle100_us={elapsed} revisions={published}"
+            );
         }
     }
 

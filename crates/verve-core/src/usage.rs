@@ -163,7 +163,7 @@ impl Channel {
             return None;
         }
         let previous = self.last_ms.swap(now_ms, Ordering::Relaxed);
-        if previous == 0 || now_ms < previous {
+        if previous == 0 || now_ms < previous || connections.is_empty() {
             return None;
         }
         let mut rows = Details::default();

@@ -291,36 +291,25 @@ impl ConnectionAggregator {
             self.started_at_unix_secs = (now_unix_ms / 1_000) as i64;
         }
 
-        for bucket in self.by_process.values_mut() {
-            bucket.reset_frame_active();
-        }
-        for bucket in self.by_domain.values_mut() {
-            bucket.reset_frame_active();
-        }
+        let mut processes = FrameBuckets::new(&mut self.by_process, self.max_process_buckets);
+        let mut domains = FrameBuckets::new(&mut self.by_domain, self.max_domain_buckets);
 
         for (conn, &(dup, ddown, is_new)) in connections.iter().zip(deltas.iter()) {
             self.total_upload_bytes = self.total_upload_bytes.saturating_add(dup);
             self.total_download_bytes = self.total_download_bytes.saturating_add(ddown);
 
-            let (proc_key, proc_label) = normalize_process_key(&conn.process);
-            if let Some(bucket) = get_or_insert_bounded(
-                &mut self.by_process,
-                proc_key,
-                proc_label,
-                now_unix_ms,
-                self.max_process_buckets,
-            ) {
+            let process = conn.process.trim();
+            let key = if process.is_empty() {
+                UNKNOWN_PROCESS_KEY
+            } else {
+                process
+            };
+            if let Some(bucket) = processes.get(key, Some(process), now_unix_ms) {
                 bucket.record_connection(conn, dup, ddown, is_new, now_unix_ms, true, false);
             }
 
-            if let Some(domain_key) = normalize_domain_key(conn)
-                && let Some(bucket) = get_or_insert_bounded(
-                    &mut self.by_domain,
-                    domain_key.clone(),
-                    domain_key,
-                    now_unix_ms,
-                    self.max_domain_buckets,
-                )
+            if let Some(domain) = domain_label(conn)
+                && let Some(bucket) = domains.get(domain, None, now_unix_ms)
             {
                 bucket.record_connection(conn, dup, ddown, is_new, now_unix_ms, false, true);
             }
@@ -372,54 +361,76 @@ impl ConnectionAggregator {
     }
 }
 
-fn get_or_insert_bounded(
-    map: &mut HashMap<String, BucketAccum>,
-    key: String,
-    label: String,
-    now_unix_ms: u64,
+/// Once a bucket becomes active it stays active for the rest of this frame.
+/// Only inactive entries can be evicted, and their ranking stays fixed until use.
+struct FrameBuckets<'a> {
+    map: &'a mut HashMap<String, BucketAccum>,
     limit: usize,
-) -> Option<&mut BucketAccum> {
-    if limit == 0 {
-        return None;
+    victims: Option<Vec<(u64, u64, String)>>,
+}
+
+impl<'a> FrameBuckets<'a> {
+    fn new(map: &'a mut HashMap<String, BucketAccum>, limit: usize) -> Self {
+        for bucket in map.values_mut() {
+            bucket.reset_frame_active();
+        }
+        Self {
+            map,
+            limit,
+            victims: None,
+        }
     }
-    if map.contains_key(&key) {
-        return map.get_mut(&key);
-    }
-    if map.len() >= limit {
-        let victim_key = map
-            .iter()
-            .filter(|(_, bucket)| bucket.active_connections == 0)
-            .min_by(|(a_key, a), (b_key, b)| {
-                a.last_seen_unix_ms
-                    .cmp(&b.last_seen_unix_ms)
-                    .then_with(|| {
-                        a.upload_bytes
-                            .saturating_add(a.download_bytes)
-                            .cmp(&b.upload_bytes.saturating_add(b.download_bytes))
+
+    fn get(&mut self, raw: &str, label: Option<&str>, now: u64) -> Option<&mut BucketAccum> {
+        if self.limit == 0 {
+            return None;
+        }
+        let normalized;
+        let key = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            normalized = raw.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            raw
+        };
+        if self.map.contains_key(key) {
+            return self.map.get_mut(key);
+        }
+        if self.map.len() >= self.limit {
+            let victims = self.victims.get_or_insert_with(|| {
+                let mut inactive: Vec<_> = self
+                    .map
+                    .values()
+                    .filter(|b| b.active_connections == 0)
+                    .map(|b| {
+                        (
+                            b.last_seen_unix_ms,
+                            b.upload_bytes.saturating_add(b.download_bytes),
+                            b.key.clone(),
+                        )
                     })
-                    .then_with(|| a_key.cmp(b_key))
-            })
-            .map(|(k, _)| k.clone());
-        let victim = victim_key?;
-        map.remove(&victim);
+                    .collect();
+                inactive.sort_unstable_by(|a, b| b.cmp(a));
+                inactive
+            });
+            loop {
+                let (_, _, name) = victims.pop()?;
+                if self
+                    .map
+                    .get(&name)
+                    .is_some_and(|b| b.active_connections == 0)
+                {
+                    self.map.remove(&name);
+                    break;
+                }
+            }
+        }
+        Some(self.map.entry(key.to_owned()).or_insert_with(|| {
+            BucketAccum::new(key.to_owned(), label.unwrap_or(key).to_owned(), now)
+        }))
     }
-    map.insert(
-        key.clone(),
-        BucketAccum::new(key.clone(), label, now_unix_ms),
-    );
-    map.get_mut(&key)
 }
 
-fn normalize_process_key(raw: &str) -> (String, String) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        (UNKNOWN_PROCESS_KEY.to_owned(), String::new())
-    } else {
-        (trimmed.to_ascii_lowercase(), trimmed.to_owned())
-    }
-}
-
-fn normalize_domain_key(conn: &ConnectionInfo) -> Option<String> {
+fn domain_label(conn: &ConnectionInfo) -> Option<&str> {
     let raw = if !conn.sniff_host.trim().is_empty() {
         conn.sniff_host.trim()
     } else if !conn.host.trim().is_empty() {
@@ -430,7 +441,7 @@ fn normalize_domain_key(conn: &ConnectionInfo) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())?
     };
-    let normalized = raw.trim_end_matches('.').to_ascii_lowercase();
+    let normalized = raw.trim_end_matches('.');
     (!normalized.is_empty()).then_some(normalized)
 }
 
@@ -588,6 +599,24 @@ mod tests {
         assert!(snap.by_domain.iter().any(|b| b.key == "cdn.github.com"));
         assert!(snap.by_domain.iter().any(|b| b.key == "1.1.1.1"));
         assert!(!snap.by_domain.iter().any(|b| b.key == "raw.example.com"));
+    }
+
+    #[test]
+    fn overflow_skips_buckets_reactivated_after_eviction_order_was_built() {
+        let mut agg = ConnectionAggregator::with_limits(3, 3);
+        let frame =
+            |keys: [&str; 3]| keys.map(|key| sample_conn(key, key, key, "", None, 1, 1, "DIRECT"));
+        agg.ingest_frame(&frame(["a", "b", "c"]), &[(1, 1, true); 3], 1_000);
+        // d evicts a by the name tie-breaker. b becomes active before e arrives.
+        agg.ingest_frame(&frame(["d", "b", "e"]), &[(1, 1, true); 3], 2_000);
+        let stats = agg.snapshot();
+        for buckets in [stats.by_process, stats.by_domain] {
+            assert_eq!(
+                buckets.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
+                ["b", "d", "e"]
+            );
+            assert_eq!(buckets[0].upload_bytes, 2);
+        }
     }
 
     #[test]
