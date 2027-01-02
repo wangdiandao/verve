@@ -102,6 +102,8 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 多个 Git worktree 并行开发时，在各自检出目录中使用 PowerShell 7 执行 `./scripts/cargo-worktree.ps1 test --locked --workspace`。构建、测试、Clippy 和 Rustdoc 都使用这个入口。脚本仅在命令运行期间将 `CARGO_TARGET_DIR` 和 `CARGO_BUILD_BUILD_DIR` 固定到当前检出目录下已忽略的 `target/`，覆盖终端继承的共享路径。每个工作区独立复用自己的增量产物和可执行文件，Cargo 仍共享注册表和 Git 下载缓存。退出相关进程后只清理该工作区的 `target/`，新任务使用新的工作区。
 
+直接调用脚本时，给参数分隔符加引号以便 PowerShell 将它传给 Cargo，例如 `./scripts/cargo-worktree.ps1 clippy --locked --workspace '--' -D warnings`。通过新进程调用时可以直接使用分隔符，例如 `pwsh -NoProfile -File scripts/cargo-worktree.ps1 test --locked --workspace -- --include-ignored`。
+
 <a id="safe-local-testing"></a>
 
 ### 本地测试与运行的隔离

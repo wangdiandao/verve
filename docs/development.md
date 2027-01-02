@@ -102,6 +102,8 @@ Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in 
 
 For concurrent Git worktrees use PowerShell 7 and run `./scripts/cargo-worktree.ps1 test --locked --workspace` from each checkout. Use the same wrapper for build, Clippy and Rustdoc. It pins `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to the checkout’s ignored `target/` for the command, overriding shared shell settings. Each worktree reuses its own incremental artifacts and binaries. Cargo still shares registry and Git downloads. After processes exit, remove only the retiring worktree’s `target/`. Use a fresh worktree for each task.
 
+When invoking the script directly, quote the argument separator so PowerShell passes it to Cargo, for example `./scripts/cargo-worktree.ps1 clippy --locked --workspace '--' -D warnings`. An external invocation also preserves a bare separator, as in `pwsh -NoProfile -File scripts/cargo-worktree.ps1 test --locked --workspace -- --include-ignored`.
+
 <a id="safe-local-testing"></a>
 
 ### Isolating local tests and runs
